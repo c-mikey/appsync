@@ -53,10 +53,7 @@ jobs:
           path: dist/AppSync-${{ github.ref_name }}-windows-amd64.exe
 
   build-macos:
-    runs-on: macos-latest
-    strategy:
-      matrix:
-        arch: [arm64, amd64]
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -99,22 +96,25 @@ jobs:
           sips -z 1024 1024 src/build/appicon.png --out /tmp/AppSync.iconset/icon_512x512@2x.png
           iconutil -c icns /tmp/AppSync.iconset -o /tmp/AppSync.icns
 
-      - name: Build macOS .app bundle, .zip (for auto-update) and .dmg
-        env:
-          CGO_ENABLED: "1"
-          GOOS: darwin
-          GOARCH: ${{ matrix.arch }}
+      - name: Build macOS arm64 & amd64 .app bundles, .zip and .dmg
         run: |
+          set -euo pipefail
           TAG="${{ github.ref_name }}"
           VER="${TAG#v}"
-          mkdir -p dist /tmp/bundle/AppSync.app/Contents/MacOS /tmp/bundle/AppSync.app/Contents/Resources
+          mkdir -p dist
 
-          pushd src
-          go build -ldflags "-s -w -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=${TAG}" -o /tmp/bundle/AppSync.app/Contents/MacOS/appsync .
-          popd
+          for ARCH in arm64 amd64; do
+            BUNDLE_ROOT="/tmp/bundle-${ARCH}"
+            DMG_STAGE="/tmp/dmg-stage-${ARCH}"
+            rm -rf "${BUNDLE_ROOT}" "${DMG_STAGE}"
+            mkdir -p "${BUNDLE_ROOT}/AppSync.app/Contents/MacOS" "${BUNDLE_ROOT}/AppSync.app/Contents/Resources"
 
-          cp /tmp/AppSync.icns /tmp/bundle/AppSync.app/Contents/Resources/AppSync.icns
-          cat > /tmp/bundle/AppSync.app/Contents/Info.plist <<EOF
+            pushd src
+            CGO_ENABLED=1 GOOS=darwin GOARCH="${ARCH}" go build -ldflags "-s -w -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=${TAG}" -o "${BUNDLE_ROOT}/AppSync.app/Contents/MacOS/appsync" .
+            popd
+
+            cp /tmp/AppSync.icns "${BUNDLE_ROOT}/AppSync.app/Contents/Resources/AppSync.icns"
+            cat > "${BUNDLE_ROOT}/AppSync.app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -143,25 +143,25 @@ jobs:
           </plist>
           EOF
 
-          codesign --force --deep --sign - /tmp/bundle/AppSync.app
+            codesign --force --deep --sign - "${BUNDLE_ROOT}/AppSync.app"
 
-          # .zip 用于客户端内置自更新；.dmg 用于日常拖拽安装
-          ZIP_NAME="AppSync-${TAG}-darwin-${{ matrix.arch }}.zip"
-          DMG_NAME="AppSync-${TAG}-darwin-${{ matrix.arch }}.dmg"
-          ditto -c -k --sequesterRsrc --keepParent /tmp/bundle/AppSync.app "dist/${ZIP_NAME}"
+            ZIP_NAME="AppSync-${TAG}-darwin-${ARCH}.zip"
+            DMG_NAME="AppSync-${TAG}-darwin-${ARCH}.dmg"
+            ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_ROOT}/AppSync.app" "dist/${ZIP_NAME}"
 
-          mkdir -p /tmp/dmg-stage
-          cp -R /tmp/bundle/AppSync.app /tmp/dmg-stage/
-          ln -s /Applications /tmp/dmg-stage/Applications
-          hdiutil create -volname "AppSync ${TAG}" -srcfolder /tmp/dmg-stage -ov -format UDZO "dist/${DMG_NAME}"
+            mkdir -p "${DMG_STAGE}"
+            cp -R "${BUNDLE_ROOT}/AppSync.app" "${DMG_STAGE}/"
+            ln -s /Applications "${DMG_STAGE}/Applications"
+            hdiutil create -volname "AppSync ${TAG}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "dist/${DMG_NAME}"
+          done
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist-macos-${{ matrix.arch }}
+          name: dist-macos
           path: |
-            dist/AppSync-${{ github.ref_name }}-darwin-${{ matrix.arch }}.zip
-            dist/AppSync-${{ github.ref_name }}-darwin-${{ matrix.arch }}.dmg
+            dist/AppSync-${{ github.ref_name }}-darwin-*.zip
+            dist/AppSync-${{ github.ref_name }}-darwin-*.dmg
 
   publish-release:
     needs: [build-windows, build-macos]

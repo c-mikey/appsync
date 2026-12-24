@@ -41,7 +41,7 @@ jobs:
         run: go build -ldflags "-s -w -H windowsgui" -o ../bin/appsync.exe .
 
   build-and-test-macos:
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
