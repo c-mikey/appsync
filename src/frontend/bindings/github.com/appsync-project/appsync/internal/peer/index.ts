@@ -3,6 +3,7 @@
 
 export {
     DiscoveredPeer,
+    IncomingPeerEvent,
     PairedPeerInfo,
     ShareStatus
 } from "./models.js";

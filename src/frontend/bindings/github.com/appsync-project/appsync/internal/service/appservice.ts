@@ -143,7 +143,7 @@ export function GetAPIPresets(): $CancellablePromise<ai$0.APIPreset[]> {
 }
 
 /**
- * GetAppIcons 异步批量返回本机已扫描软件的真实 .exe 图标（data:image/png;base64,...），带本地磁盘缓存
+ * GetAppIcons 异步批量返回「已配对远端软件真实图标 + 本机软件真实 .exe 图标」（本机高清图标优先）
  */
 export function GetAppIcons(): $CancellablePromise<{ [_ in string]?: string }> {
     return $Call.ByID(2556838196).then(($result: any) => {

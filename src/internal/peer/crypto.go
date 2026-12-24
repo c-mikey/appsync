@@ -49,10 +49,17 @@ func NormalizeCode(code string) string {
 	return s
 }
 
-// DeriveRelayTopic 从配对码单向派生匿名中继频道名（中继服务器无法反推配对码）
+// DeriveRelayTopic 从配对码单向派生匿名中继频道名（创建方 -> 加入方，中继服务器无法反推配对码）
 func DeriveRelayTopic(code string) string {
 	norm := NormalizeCode(code)
 	sum := sha256.Sum256([]byte("appsync-relay-topic-v1:" + norm))
+	return "appsync-" + hex.EncodeToString(sum[:12])
+}
+
+// DeriveRelayReplyTopic 从配对码派生双向回传频道名（加入方 -> 创建方，共享同一配对码 E2EE 密钥）
+func DeriveRelayReplyTopic(code string) string {
+	norm := NormalizeCode(code)
+	sum := sha256.Sum256([]byte("appsync-relay-reply-v1:" + norm))
 	return "appsync-" + hex.EncodeToString(sum[:12])
 }
 

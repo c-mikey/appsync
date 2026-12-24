@@ -54,6 +54,58 @@ export class DiscoveredPeer {
 }
 
 /**
+ * IncomingPeerEvent 记录另一台电脑主动连入并完成双向握手时的事件（供前端实时刷新与提示）
+ */
+export class IncomingPeerEvent {
+    "seq": number;
+    "machineId": string;
+    "machineName": string;
+    "appCount": number;
+    "iconCount": number;
+
+    /**
+     * lan_direct | public_relay
+     */
+    "mode": string;
+    "pairedAt": string;
+
+    /** Creates a new IncomingPeerEvent instance. */
+    constructor($$source: Partial<IncomingPeerEvent> = {}) {
+        if (!("seq" in $$source)) {
+            this["seq"] = 0;
+        }
+        if (!("machineId" in $$source)) {
+            this["machineId"] = "";
+        }
+        if (!("machineName" in $$source)) {
+            this["machineName"] = "";
+        }
+        if (!("appCount" in $$source)) {
+            this["appCount"] = 0;
+        }
+        if (!("iconCount" in $$source)) {
+            this["iconCount"] = 0;
+        }
+        if (!("mode" in $$source)) {
+            this["mode"] = "";
+        }
+        if (!("pairedAt" in $$source)) {
+            this["pairedAt"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new IncomingPeerEvent instance from a string or object.
+     */
+    static createFrom($$source: any = {}): IncomingPeerEvent {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new IncomingPeerEvent($$parsedSource as Partial<IncomingPeerEvent>);
+    }
+}
+
+/**
  * PairedPeerInfo 已成功配对的对方电脑连接信息（用于后续直接流式拉取绿色软件 ZIP）
  */
 export class PairedPeerInfo {
@@ -120,6 +172,16 @@ export class ShareStatus {
     "publicRelayUrl": string;
     "publicReadyAt"?: string;
 
+    /**
+     * 是否正在后台等待对方输入配对码并自动完成双向连接
+     */
+    "waitingForPeer": boolean;
+
+    /**
+     * 最近一次对方主动连入完成双向握手的记录
+     */
+    "lastIncomingPeer"?: IncomingPeerEvent | null;
+
     /** Creates a new ShareStatus instance. */
     constructor($$source: Partial<ShareStatus> = {}) {
         if (!("hosting" in $$source)) {
@@ -143,6 +205,9 @@ export class ShareStatus {
         if (!("publicRelayUrl" in $$source)) {
             this["publicRelayUrl"] = "";
         }
+        if (!("waitingForPeer" in $$source)) {
+            this["waitingForPeer"] = false;
+        }
 
         Object.assign(this, $$source);
     }
@@ -152,9 +217,13 @@ export class ShareStatus {
      */
     static createFrom($$source: any = {}): ShareStatus {
         const $$createField2_0 = $$createType0;
+        const $$createField9_0 = $$createType2;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("lanIps" in $$parsedSource) {
             $$parsedSource["lanIps"] = $$createField2_0($$parsedSource["lanIps"]);
+        }
+        if ("lastIncomingPeer" in $$parsedSource) {
+            $$parsedSource["lastIncomingPeer"] = $$createField9_0($$parsedSource["lastIncomingPeer"]);
         }
         return new ShareStatus($$parsedSource as Partial<ShareStatus>);
     }
@@ -162,3 +231,5 @@ export class ShareStatus {
 
 // Private type creation functions
 const $$createType0 = $Create.Array($Create.Any);
+const $$createType1 = IncomingPeerEvent.createFrom;
+const $$createType2 = $Create.Nullable($$createType1);

@@ -277,6 +277,16 @@ export interface CleanResult {
   details: CleanItemResult[];
 }
 
+export interface IncomingPeerEvent {
+  seq: number;
+  machineId: string;
+  machineName: string;
+  appCount: number;
+  iconCount: number;
+  mode: "lan_direct" | "public_relay";
+  pairedAt: string;
+}
+
 export interface ShareStatus {
   hosting: boolean;
   port: number;
@@ -286,6 +296,8 @@ export interface ShareStatus {
   publicPairCode: string;
   publicRelayUrl: string;
   publicReadyAt?: string;
+  waitingForPeer?: boolean;
+  lastIncomingPeer?: IncomingPeerEvent;
 }
 
 export interface DiscoveredPeer {
@@ -312,6 +324,7 @@ export interface PeerConnectResult {
   machineId: string;
   machineName: string;
   appCount: number;
+  iconCount?: number;
   mode: "lan_direct" | "public_relay";
   peerInfo?: PairedPeerInfo;
 }

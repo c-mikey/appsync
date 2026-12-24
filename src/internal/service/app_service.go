@@ -44,12 +44,13 @@ type BatchIdentifyState struct {
 
 // PeerConnectResult 通过配对码连接对方电脑后的返回结果
 type PeerConnectResult struct {
-	Success     bool                `json:"success"`
-	Message     string              `json:"message"`
-	MachineID   string              `json:"machineId"`
-	MachineName string              `json:"machineName"`
-	AppCount    int                 `json:"appCount"`
-	Mode        string              `json:"mode"` // lan_direct | public_relay
+	Success     bool                 `json:"success"`
+	Message     string               `json:"message"`
+	MachineID   string               `json:"machineId"`
+	MachineName string               `json:"machineName"`
+	AppCount    int                  `json:"appCount"`
+	IconCount   int                  `json:"iconCount"`
+	Mode        string               `json:"mode"` // lan_direct | public_relay
 	PeerInfo    *peer.PairedPeerInfo `json:"peerInfo,omitempty"`
 }
 
@@ -59,6 +60,7 @@ type AppService struct {
 	store         *config.Store
 	lastScan      *model.ScanResult
 	localMeta     map[string]scanner.LocalAppMeta // 仅存内存，绝不同步至 GitHub
+	peerIcons     map[string]map[string]string    // machineId -> appId -> data:image/png;base64,...
 	peerMgr       *peer.Manager
 	installMgr    *installer.Manager
 	watchEng      *watcher.Engine
@@ -70,9 +72,11 @@ func NewAppService(store *config.Store) *AppService {
 	svc := &AppService{
 		store:      store,
 		localMeta:  make(map[string]scanner.LocalAppMeta),
+		peerIcons:  make(map[string]map[string]string),
 		installMgr: installer.NewManager(filepath.Join(store.DataDir(), "downloads")),
 		watchEng:   watcher.NewEngine(store.DataDir()),
 	}
+	svc.loadAllPeerIconsFromDisk()
 	// 默认启动低功耗后台事件监听（多下载目录 ADS + 浏览器历史 + 网盘链接记忆 + 新解压绿色目录 + 新装软件）
 	if cfg, err := store.Load(); err == nil {
 		svc.watchEng.Start(cfg.PortableDirs, cfg.ExtraDownloadDirs, cfg.EnableCloudLinkClip)
@@ -98,6 +102,19 @@ func NewAppService(store *config.Store) *AppService {
 		}
 		svc.mu.RUnlock()
 		return filtered, metaCopy, nil
+	})
+	svc.peerMgr.SetIconProvider(func() map[string]string {
+		localIcons := svc.extractLocalAppIconsOnly()
+		return scanner.CompactIconsForTransfer(localIcons, 48, 260)
+	})
+	svc.peerMgr.SetOnIncomingPeer(func(bundle peer.PeerBundle, info peer.PairedPeerInfo) {
+		if bundle.Manifest.MachineID == "" {
+			return
+		}
+		_, _ = syncer.SaveLocalManifest(svc.store.SyncRepoDir(), bundle.Manifest)
+		if len(bundle.Icons) > 0 {
+			svc.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
+		}
 	})
 	return svc
 }
@@ -191,8 +208,68 @@ func (s *AppService) ScanLocalApps() (*model.ScanResult, error) {
 	return &res, nil
 }
 
-// GetAppIcons 异步批量返回本机已扫描软件的真实 .exe 图标（data:image/png;base64,...），带本地磁盘缓存
-func (s *AppService) GetAppIcons() map[string]string {
+func (s *AppService) peerIconsDir() string {
+	return filepath.Join(s.store.DataDir(), "peer-icons")
+}
+
+func (s *AppService) savePeerIcons(machineID string, icons map[string]string) {
+	if machineID == "" || len(icons) == 0 {
+		return
+	}
+	clean := make(map[string]string, len(icons))
+	for k, v := range icons {
+		if strings.HasPrefix(v, "data:image/png;base64,") {
+			clean[k] = v
+		}
+	}
+	if len(clean) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.peerIcons == nil {
+		s.peerIcons = make(map[string]map[string]string)
+	}
+	s.peerIcons[machineID] = clean
+	s.mu.Unlock()
+
+	dir := s.peerIconsDir()
+	_ = os.MkdirAll(dir, 0o755)
+	safeName := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "..", "_").Replace(machineID) + ".json"
+	if raw, err := json.Marshal(clean); err == nil {
+		_ = os.WriteFile(filepath.Join(dir, safeName), raw, 0o644)
+	}
+}
+
+func (s *AppService) loadAllPeerIconsFromDisk() {
+	entries, err := os.ReadDir(s.peerIconsDir())
+	if err != nil {
+		return
+	}
+	loaded := make(map[string]map[string]string)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(s.peerIconsDir(), e.Name()))
+		if err != nil {
+			continue
+		}
+		var m map[string]string
+		if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+			machineID := strings.TrimSuffix(e.Name(), ".json")
+			loaded[machineID] = m
+		}
+	}
+	if len(loaded) > 0 {
+		s.mu.Lock()
+		for k, v := range loaded {
+			s.peerIcons[k] = v
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *AppService) extractLocalAppIconsOnly() map[string]string {
 	s.mu.RLock()
 	metaCopy := make(map[string]scanner.LocalAppMeta, len(s.localMeta))
 	for k, v := range s.localMeta {
@@ -209,6 +286,29 @@ func (s *AppService) GetAppIcons() map[string]string {
 	}
 	cacheDir := filepath.Join(s.store.DataDir(), "icons")
 	return scanner.ExtractAppIconsBatch(context.Background(), cacheDir, metaCopy)
+}
+
+// GetAppIcons 异步批量返回「已配对远端软件真实图标 + 本机软件真实 .exe 图标」（本机高清图标优先）
+func (s *AppService) GetAppIcons() map[string]string {
+	localIcons := s.extractLocalAppIconsOnly()
+	merged := make(map[string]string, len(localIcons)+64)
+
+	s.mu.RLock()
+	for _, iconMap := range s.peerIcons {
+		for appID, dataURL := range iconMap {
+			if dataURL != "" {
+				merged[appID] = dataURL
+			}
+		}
+	}
+	s.mu.RUnlock()
+
+	for appID, dataURL := range localIcons {
+		if dataURL != "" {
+			merged[appID] = dataURL
+		}
+	}
+	return merged
 }
 
 // GetLastScan 返回最近一次扫描缓存（无缓存则自动触发一次扫描）
@@ -545,42 +645,50 @@ func (s *AppService) CreatePublicPairCode(customRelayURL string) (peer.ShareStat
 }
 
 func (s *AppService) ConnectByLANPeer(ips []string, port int, pin string) (*PeerConnectResult, error) {
-	manifest, info, err := s.peerMgr.ConnectByLANTarget(context.Background(), ips, port, pin)
+	bundle, info, err := s.peerMgr.ConnectByLANTarget(context.Background(), ips, port, pin)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := syncer.SaveLocalManifest(s.store.SyncRepoDir(), *manifest); err != nil {
+	if _, err := syncer.SaveLocalManifest(s.store.SyncRepoDir(), bundle.Manifest); err != nil {
 		return nil, err
+	}
+	if len(bundle.Icons) > 0 {
+		s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
 	}
 	return &PeerConnectResult{
 		Success:     true,
-		Message:     fmt.Sprintf("已直连「%s」（同步 %d 款软件，绿色版支持局域网极速直传）", manifest.MachineName, len(manifest.Apps)),
-		MachineID:   manifest.MachineID,
-		MachineName: manifest.MachineName,
-		AppCount:    len(manifest.Apps),
+		Message:     fmt.Sprintf("已与「%s」完成局域网双向配对（同步 %d 款软件、%d 个真实图标）", bundle.Manifest.MachineName, len(bundle.Manifest.Apps), len(bundle.Icons)),
+		MachineID:   bundle.Manifest.MachineID,
+		MachineName: bundle.Manifest.MachineName,
+		AppCount:    len(bundle.Manifest.Apps),
+		IconCount:   len(bundle.Icons),
 		Mode:        info.Mode,
 		PeerInfo:    info,
 	}, nil
 }
 
 func (s *AppService) ConnectByPairCode(code string, customRelayURL string) (*PeerConnectResult, error) {
-	manifest, info, err := s.peerMgr.ConnectByAnyCode(context.Background(), code, customRelayURL)
+	bundle, info, err := s.peerMgr.ConnectByAnyCode(context.Background(), code, customRelayURL)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := syncer.SaveLocalManifest(s.store.SyncRepoDir(), *manifest); err != nil {
+	if _, err := syncer.SaveLocalManifest(s.store.SyncRepoDir(), bundle.Manifest); err != nil {
 		return nil, err
 	}
-	modeTip := "端到端加密拉取成功"
+	if len(bundle.Icons) > 0 {
+		s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
+	}
+	modeTip := "双方已端到端加密双向同步"
 	if info.Mode == "lan_direct" {
-		modeTip = "局域网/虚拟局域网直连成功（绿色版支持点对点直传）"
+		modeTip = "双方已局域网双向直连（绿色版支持点对点直传）"
 	}
 	return &PeerConnectResult{
 		Success:     true,
-		Message:     fmt.Sprintf("已连接「%s」（%d 款软件 · %s）", manifest.MachineName, len(manifest.Apps), modeTip),
-		MachineID:   manifest.MachineID,
-		MachineName: manifest.MachineName,
-		AppCount:    len(manifest.Apps),
+		Message:     fmt.Sprintf("已与「%s」完成双向连接（%d 款软件 · %s）", bundle.Manifest.MachineName, len(bundle.Manifest.Apps), modeTip),
+		MachineID:   bundle.Manifest.MachineID,
+		MachineName: bundle.Manifest.MachineName,
+		AppCount:    len(bundle.Manifest.Apps),
+		IconCount:   len(bundle.Icons),
 		Mode:        info.Mode,
 		PeerInfo:    info,
 	}, nil

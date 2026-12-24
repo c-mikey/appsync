@@ -71,6 +71,7 @@ export class PeerConnectResult {
     "machineId": string;
     "machineName": string;
     "appCount": number;
+    "iconCount": number;
 
     /**
      * lan_direct | public_relay
@@ -95,6 +96,9 @@ export class PeerConnectResult {
         if (!("appCount" in $$source)) {
             this["appCount"] = 0;
         }
+        if (!("iconCount" in $$source)) {
+            this["iconCount"] = 0;
+        }
         if (!("mode" in $$source)) {
             this["mode"] = "";
         }
@@ -106,10 +110,10 @@ export class PeerConnectResult {
      * Creates a new PeerConnectResult instance from a string or object.
      */
     static createFrom($$source: any = {}): PeerConnectResult {
-        const $$createField6_0 = $$createType2;
+        const $$createField7_0 = $$createType2;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("peerInfo" in $$parsedSource) {
-            $$parsedSource["peerInfo"] = $$createField6_0($$parsedSource["peerInfo"]);
+            $$parsedSource["peerInfo"] = $$createField7_0($$parsedSource["peerInfo"]);
         }
         return new PeerConnectResult($$parsedSource as Partial<PeerConnectResult>);
     }

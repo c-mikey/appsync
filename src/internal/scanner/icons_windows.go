@@ -313,3 +313,72 @@ func sampleBilinearNRGBA(img image.Image, fx, fy float64) color.NRGBA {
 		A: uint8(math.Min(255, math.Round(aSum))),
 	}
 }
+
+// CompactIconsForTransfer 将本地提取的 96x96 PNG 图标批量缩放为紧凑高清版（如 48x48），
+// 单图标约 2~3KB，既能保证配对后对方界面清晰呈现所有真实 Logo，又能秒级通过局域网或加密中继传输。
+func CompactIconsForTransfer(icons map[string]string, targetSize int, maxIcons int) map[string]string {
+	if len(icons) == 0 {
+		return nil
+	}
+	if targetSize <= 0 {
+		targetSize = 48
+	}
+	out := make(map[string]string, len(icons))
+	count := 0
+	for appID, dataURL := range icons {
+		if maxIcons > 0 && count >= maxIcons {
+			break
+		}
+		if compact := resizePNGDataURL(dataURL, targetSize); compact != "" {
+			out[appID] = compact
+			count++
+		}
+	}
+	return out
+}
+
+func resizePNGDataURL(dataURL string, outSize int) string {
+	const prefix = "data:image/png;base64,"
+	if !strings.HasPrefix(dataURL, prefix) {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, prefix))
+	if err != nil || len(raw) < 32 {
+		return ""
+	}
+	src, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return ""
+	}
+	b := src.Bounds()
+	if b.Dx() <= outSize && b.Dy() <= outSize {
+		return dataURL
+	}
+
+	dst := image.NewNRGBA(image.Rect(0, 0, outSize, outSize))
+	bw := float64(b.Dx() - 1)
+	bh := float64(b.Dy() - 1)
+	if bw < 0 {
+		bw = 0
+	}
+	if bh < 0 {
+		bh = 0
+	}
+	for y := 0; y < outSize; y++ {
+		sy := float64(b.Min.Y) + (float64(y)+0.5)/float64(outSize)*bh
+		for x := 0; x < outSize; x++ {
+			sx := float64(b.Min.X) + (float64(x)+0.5)/float64(outSize)*bw
+			dst.SetNRGBA(x, y, sampleBilinearNRGBA(src, sx, sy))
+		}
+	}
+
+	var buf bytes.Buffer
+	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	if err := enc.Encode(&buf, dst); err != nil {
+		return dataURL
+	}
+	if buf.Len() >= len(raw) {
+		return dataURL
+	}
+	return prefix + base64.StdEncoding.EncodeToString(buf.Bytes())
+}

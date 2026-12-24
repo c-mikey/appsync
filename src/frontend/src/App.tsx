@@ -147,6 +147,7 @@ export default function App() {
   const [confirmModalItems, setConfirmModalItems] = useState<DiffItem[] | null>(null);
   const [installBatch, setInstallBatch] = useState<InstallBatchState | null>(null);
   const [showInstallModal, setShowInstallModal] = useState(false);
+  const lastIncomingSeqRef = useRef<number>(0);
 
   // Settings & AI Engine State
   const [cfg, setCfg] = useState<PublicConfig | null>(null);
@@ -188,6 +189,36 @@ export default function App() {
 
   useEffect(() => {
     void bootstrap();
+  }, []);
+
+  // 轻量监听另一台电脑的双向握手回传（纯本地内存状态查询，零网络开销）：
+  // 一旦对方在它的电脑上输入了本机的配对码，本机在 2 秒内自动显示「已连接」并载入对方软件与真实图标！
+  useEffect(() => {
+    const timer = setInterval(async () => {
+      try {
+        const st = await api.getShareStatus();
+        const inc = st.lastIncomingPeer;
+        if (inc && inc.seq > lastIncomingSeqRef.current) {
+          lastIncomingSeqRef.current = inc.seq;
+          setShowPeerSheet(false);
+          const [m, mergedIcons] = await Promise.all([
+            api.listSyncedMachines(),
+            api.getAppIcons(),
+          ]);
+          setMachines(m);
+          setIcons(mergedIcons);
+          await handleCompare(inc.machineId);
+          setStage("sync");
+          showToast(
+            "ok",
+            `「${inc.machineName}」已与本机完成双向连接（同步 ${inc.appCount} 款软件）`
+          );
+        }
+      } catch {
+        // ignore
+      }
+    }, 2500);
+    return () => clearInterval(timer);
   }, []);
 
   // Poll batch AI identification
@@ -357,8 +388,12 @@ export default function App() {
 
   async function handlePairedSuccess(res: PeerConnectResult) {
     showToast("ok", res.message);
-    const m = await api.listSyncedMachines();
+    const [m, mergedIcons] = await Promise.all([
+      api.listSyncedMachines(),
+      api.getAppIcons(),
+    ]);
     setMachines(m);
+    setIcons(mergedIcons);
     await handleCompare(res.machineId);
     setStage("sync");
   }
@@ -1394,7 +1429,14 @@ export default function App() {
                           }}
                         >
                           <div className="flex min-w-0 items-center gap-3.5">
-                            <AppIcon name={it.displayName} iconDataUrl={icons[it.appId]} />
+                            <AppIcon
+                              name={it.displayName}
+                              iconDataUrl={
+                                icons[it.appId] ||
+                                (it.remoteApp ? icons[it.remoteApp.appId] : undefined) ||
+                                (it.localApp ? icons[it.localApp.appId] : undefined)
+                              }
+                            />
                             <div className="min-w-0">
                               <div className="truncate text-[13.5px] font-semibold">
                                 {it.displayName}

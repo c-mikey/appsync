@@ -41,14 +41,16 @@ type beaconPacket struct {
 
 // ShareStatus 本机共享与配对状态
 type ShareStatus struct {
-	Hosting        bool     `json:"hosting"`
-	Port           int      `json:"port"`
-	LANIPs         []string `json:"lanIps"`
-	LANPin         string   `json:"lanPin"`
-	DirectShareKey string   `json:"directShareKey"` // 含 IP/端口/PIN 的短分享码，可用于局域网或 Tailscale 直连
-	PublicPairCode string   `json:"publicPairCode"` // 公网零服务器端到端加密配对码
-	PublicRelayURL string   `json:"publicRelayUrl"`
-	PublicReadyAt  string   `json:"publicReadyAt,omitempty"`
+	Hosting          bool               `json:"hosting"`
+	Port             int                `json:"port"`
+	LANIPs           []string           `json:"lanIps"`
+	LANPin           string             `json:"lanPin"`
+	DirectShareKey   string             `json:"directShareKey"` // 含 IP/端口/PIN 的短分享码，可用于局域网或 Tailscale 直连
+	PublicPairCode   string             `json:"publicPairCode"` // 公网零服务器端到端加密配对码
+	PublicRelayURL   string             `json:"publicRelayUrl"`
+	PublicReadyAt    string             `json:"publicReadyAt,omitempty"`
+	WaitingForPeer   bool               `json:"waitingForPeer"`             // 是否正在后台等待对方输入配对码并自动完成双向连接
+	LastIncomingPeer *IncomingPeerEvent `json:"lastIncomingPeer,omitempty"` // 最近一次对方主动连入完成双向握手的记录
 }
 
 // PairedPeerInfo 已成功配对的对方电脑连接信息（用于后续直接流式拉取绿色软件 ZIP）
@@ -113,18 +115,32 @@ func GetLocalIPs() []string {
 
 // LANHost 负责本机局域网/Tailscale HTTP 对等服务与 UDP 广播发现
 type LANHost struct {
-	mu           sync.RWMutex
-	server       *http.Server
-	listener     net.Listener
-	cancel       context.CancelFunc
-	pin          string
-	authToken    string
-	port         int
-	getManifest  func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
+	mu          sync.RWMutex
+	server      *http.Server
+	listener    net.Listener
+	cancel      context.CancelFunc
+	pin         string
+	authToken   string
+	port        int
+	getManifest func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
+	getIcons    func() map[string]string
+	onExchange  func(bundle PeerBundle, remoteAddr string)
 }
 
 func NewLANHost(getManifest func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)) *LANHost {
 	return &LANHost{getManifest: getManifest}
+}
+
+func (h *LANHost) SetIconProvider(fn func() map[string]string) {
+	h.mu.Lock()
+	h.getIcons = fn
+	h.mu.Unlock()
+}
+
+func (h *LANHost) SetOnExchange(fn func(bundle PeerBundle, remoteAddr string)) {
+	h.mu.Lock()
+	h.onExchange = fn
+	h.mu.Unlock()
 }
 
 func (h *LANHost) Start() (int, string, error) {
@@ -151,6 +167,7 @@ func (h *LANHost) Start() (int, string, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/ping", h.handlePing)
 	mux.HandleFunc("/api/manifest", h.handleManifest)
+	mux.HandleFunc("/api/exchange", h.handleExchange)
 	mux.HandleFunc("/api/portable-zip", h.handlePortableZip)
 
 	h.server = &http.Server{
@@ -233,6 +250,45 @@ func (h *LANHost) handleManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(manifest)
+}
+
+// handleExchange 局域网/Tailscale 一步双向握手：接收对方清单与图标，同时回传本机清单与图标
+func (h *LANHost) handleExchange(w http.ResponseWriter, r *http.Request) {
+	if !h.checkAuth(r) {
+		http.Error(w, "invalid pairing PIN", http.StatusUnauthorized)
+		return
+	}
+	if r.Method == http.MethodPost {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 25<<20))
+		if err == nil && len(raw) > 0 {
+			if incoming, err := UnmarshalPeerBundle(raw); err == nil && incoming.Manifest.MachineID != "" {
+				h.mu.RLock()
+				cb := h.onExchange
+				h.mu.RUnlock()
+				if cb != nil {
+					cb(*incoming, r.RemoteAddr)
+				}
+			}
+		}
+	}
+
+	manifest, _, err := h.getManifest()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	h.mu.RLock()
+	iconFn := h.getIcons
+	h.mu.RUnlock()
+	var icons map[string]string
+	if iconFn != nil {
+		icons = iconFn()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(PeerBundle{
+		Manifest: manifest,
+		Icons:    icons,
+	})
 }
 
 // handlePortableZip 将本机绿色免安装软件目录实时打包为 ZIP 流式传给已配对的对方电脑（零中转、局域网满速）

@@ -17,14 +17,46 @@ import (
 
 const DefaultPublicRelayURL = "https://ntfy.sh"
 
-// PublishManifestToPublicRelay 将本机清单用配对码端到端 AES-256-GCM 加密后发布到免费零服务器公共中继
-// 中继节点只能看到随机密文，完全无法读取软件名称或设备信息。
+// PublishManifestToPublicRelay 兼容旧接口：仅发布纯清单到主频道
 func PublishManifestToPublicRelay(ctx context.Context, relayBaseURL, pairCode string, manifest model.MachineManifest) error {
+	return PublishBundleToPublicRelay(ctx, relayBaseURL, pairCode, PeerBundle{Manifest: manifest})
+}
+
+// FetchManifestFromPublicRelay 兼容旧接口：拉取并解密纯清单
+func FetchManifestFromPublicRelay(ctx context.Context, relayBaseURL, pairCode string) (*model.MachineManifest, error) {
+	bundle, err := FetchBundleFromPublicRelay(ctx, relayBaseURL, pairCode)
+	if err != nil {
+		return nil, err
+	}
+	return &bundle.Manifest, nil
+}
+
+// PublishBundleToPublicRelay 将「软件清单 + 真实图标」用配对码端到端 AES-256-GCM 加密后发布到主频道
+func PublishBundleToPublicRelay(ctx context.Context, relayBaseURL, pairCode string, bundle PeerBundle) error {
+	return publishBundleToTopic(ctx, relayBaseURL, DeriveRelayTopic(pairCode), pairCode, bundle)
+}
+
+// FetchBundleFromPublicRelay 从主频道拉取并解密对方电脑的「软件清单 + 真实图标」
+func FetchBundleFromPublicRelay(ctx context.Context, relayBaseURL, pairCode string) (*PeerBundle, error) {
+	return fetchBundleFromTopic(ctx, relayBaseURL, DeriveRelayTopic(pairCode), pairCode)
+}
+
+// PublishReplyBundleToPublicRelay 加入方输入配对码后，反向把本机的「软件清单 + 真实图标」加密回传给生成方
+func PublishReplyBundleToPublicRelay(ctx context.Context, relayBaseURL, pairCode string, bundle PeerBundle) error {
+	return publishBundleToTopic(ctx, relayBaseURL, DeriveRelayReplyTopic(pairCode), pairCode, bundle)
+}
+
+// FetchReplyBundleFromPublicRelay 生成方后台轮询回传频道，一旦另一台电脑输入配对码即可自动完成双向连接
+func FetchReplyBundleFromPublicRelay(ctx context.Context, relayBaseURL, pairCode string) (*PeerBundle, error) {
+	return fetchBundleFromTopic(ctx, relayBaseURL, DeriveRelayReplyTopic(pairCode), pairCode)
+}
+
+func publishBundleToTopic(ctx context.Context, relayBaseURL, topic, pairCode string, bundle PeerBundle) error {
 	relayBaseURL = strings.TrimRight(strings.TrimSpace(relayBaseURL), "/")
 	if relayBaseURL == "" {
 		relayBaseURL = DefaultPublicRelayURL
 	}
-	rawJSON, err := json.Marshal(manifest)
+	rawJSON, err := MarshalPeerBundle(bundle.Manifest, bundle.Icons)
 	if err != nil {
 		return err
 	}
@@ -33,10 +65,9 @@ func PublishManifestToPublicRelay(ctx context.Context, relayBaseURL, pairCode st
 		return err
 	}
 
-	topic := DeriveRelayTopic(pairCode)
 	endpoint := relayBaseURL + "/" + topic
 
-	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, endpoint, bytes.NewBufferString(ciphertext))
 	if err != nil {
@@ -46,10 +77,10 @@ func PublishManifestToPublicRelay(ctx context.Context, relayBaseURL, pairCode st
 	req.Header.Set("Cache", "yes")
 	// ntfy.sh 对超过 4KB 的消息体会自动转为附件保存，显式声明安全文件名确保兼容性
 	if len(ciphertext) > 3800 {
-		req.Header.Set("Filename", "appsync-manifest.txt")
+		req.Header.Set("Filename", "appsync-bundle.txt")
 	}
 
-	client := &http.Client{Timeout: 25 * time.Second}
+	client := &http.Client{Timeout: 35 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("连接零服务器公共中继 (%s) 失败: %w", relayBaseURL, err)
@@ -62,9 +93,10 @@ func PublishManifestToPublicRelay(ctx context.Context, relayBaseURL, pairCode st
 	return nil
 }
 
-// FetchManifestFromPublicRelay 根据配对码从公共中继拉取并端到端解密对方电脑的最新清单
-// 同时兼容小清单（内联 message）与大清单（>4KB 时 ntfy.sh 自动转为同源 attachment 附件）。
-func FetchManifestFromPublicRelay(ctx context.Context, relayBaseURL, pairCode string) (*model.MachineManifest, error) {
+// ErrRelayNotFound 表示频道内尚无任何密文消息（用于区分「尚未有对方回传」与网络故障）
+var ErrRelayNotFound = errors.New("未找到该配对码对应的清单（请确认对方电脑已点击「生成公网配对码」且输入无误）")
+
+func fetchBundleFromTopic(ctx context.Context, relayBaseURL, topic, pairCode string) (*PeerBundle, error) {
 	relayBaseURL = strings.TrimRight(strings.TrimSpace(relayBaseURL), "/")
 	if relayBaseURL == "" {
 		relayBaseURL = DefaultPublicRelayURL
@@ -74,18 +106,17 @@ func FetchManifestFromPublicRelay(ctx context.Context, relayBaseURL, pairCode st
 		return nil, fmt.Errorf("无效的中继地址: %w", err)
 	}
 
-	topic := DeriveRelayTopic(pairCode)
 	// 读取最近缓存的消息（poll=1 立即返回不阻塞）
 	endpoint := fmt.Sprintf("%s/%s/json?poll=1&since=24h", relayBaseURL, topic)
 
-	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	client := &http.Client{Timeout: 25 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("连接公共中继失败: %w", err)
@@ -95,14 +126,11 @@ func FetchManifestFromPublicRelay(ctx context.Context, relayBaseURL, pairCode st
 		return nil, fmt.Errorf("公共中继返回 HTTP %d", resp.StatusCode)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
 	if err != nil {
 		return nil, err
 	}
 
-	// ntfy json poll 返回按行分隔的 JSON 事件：
-	// 1) <=4KB：密文直接在 ev.Message 中；
-	// 2) >4KB：ntfy 会将密文存入同源附件 ev.Attachment.URL。
 	var latestCipher string
 	var latestAttachmentURL string
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
@@ -146,7 +174,7 @@ func FetchManifestFromPublicRelay(ctx context.Context, relayBaseURL, pairCode st
 		if err != nil {
 			return nil, fmt.Errorf("下载加密清单附件失败: %w", err)
 		}
-		attBytes, readErr := io.ReadAll(io.LimitReader(attResp.Body, 20<<20))
+		attBytes, readErr := io.ReadAll(io.LimitReader(attResp.Body, 25<<20))
 		attResp.Body.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("读取加密清单附件失败: %w", readErr)
@@ -161,16 +189,12 @@ func FetchManifestFromPublicRelay(ctx context.Context, relayBaseURL, pairCode st
 	}
 
 	if latestCipher == "" {
-		return nil, errors.New("未找到该配对码对应的清单（请确认对方电脑已点击「生成公网配对码」且输入无误）")
+		return nil, ErrRelayNotFound
 	}
 
 	plain, err := DecryptPayload(pairCode, latestCipher)
 	if err != nil {
 		return nil, err
 	}
-	var manifest model.MachineManifest
-	if err := json.Unmarshal(plain, &manifest); err != nil {
-		return nil, fmt.Errorf("解析对方清单 JSON 失败: %w", err)
-	}
-	return &manifest, nil
+	return UnmarshalPeerBundle(plain)
 }

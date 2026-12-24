@@ -38,6 +38,14 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
     void api.getShareStatus().then(setShare).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (!share?.waitingForPeer && !share?.hosting) return;
+    const timer = setInterval(() => {
+      void api.getShareStatus().then(setShare).catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [share?.waitingForPeer, share?.hosting]);
+
   function copyText(label: string, text: string) {
     if (!text) return;
     void navigator.clipboard.writeText(text);
@@ -184,18 +192,33 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
                   家里 ↔ 公司跨网互通，AES-256-GCM 端到端加密。
                 </p>
                 {share?.publicPairCode && (
-                  <div className="mt-3 flex items-center justify-between rounded-[11px] px-3 py-2.5" style={{ background: "var(--bg-surface-alt)" }}>
-                    <span className="font-mono text-base font-bold tracking-wider" style={{ color: "var(--ink-primary)" }}>
-                      {share.publicPairCode}
-                    </span>
-                    <button
-                      onClick={() => copyText("公网配对码", share.publicPairCode)}
-                      className="apple-press inline-flex items-center gap-1 text-[11px] font-semibold"
-                      style={{ color: "var(--accent)" }}
-                    >
-                      {copiedKey === "公网配对码" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                      复制
-                    </button>
+                  <div className="mt-3 space-y-2">
+                    <div className="flex items-center justify-between rounded-[11px] px-3 py-2.5" style={{ background: "var(--bg-surface-alt)" }}>
+                      <span className="font-mono text-base font-bold tracking-wider" style={{ color: "var(--ink-primary)" }}>
+                        {share.publicPairCode}
+                      </span>
+                      <button
+                        onClick={() => copyText("公网配对码", share.publicPairCode)}
+                        className="apple-press inline-flex items-center gap-1 text-[11px] font-semibold"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        {copiedKey === "公网配对码" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                        复制
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10.5px]" style={{ color: share.waitingForPeer ? "var(--accent)" : "var(--ok)" }}>
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${share.waitingForPeer ? "animate-pulse" : ""}`}
+                        style={{ background: share.waitingForPeer ? "var(--accent)" : "var(--ok)" }}
+                      />
+                      <span>
+                        {share.waitingForPeer
+                          ? "等待对方输入配对码，连接后双方自动同步"
+                          : share.lastIncomingPeer
+                          ? `已与「${share.lastIncomingPeer.machineName}」完成双向连接`
+                          : "双向通道就绪"}
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>
