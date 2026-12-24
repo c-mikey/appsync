@@ -79,7 +79,7 @@ export function WelcomeGuideSheet({
               className="mt-1.5 max-w-[420px] text-[12.5px] leading-relaxed"
               style={{ color: "var(--ink-secondary)" }}
             >
-              一款零服务器、开源的 Windows 跨电脑软件同步工具。帮你把常用软件安全同步到另一台电脑，随时查更新、记来源、彻底卸载不留残渣。
+              一款零服务器的跨电脑软件同步工具。帮你把常用软件安全同步到另一台电脑，随时查更新、记来源、彻底卸载不留残渣。
             </p>
           </div>
 
