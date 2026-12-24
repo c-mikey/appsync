@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
@@ -112,7 +111,7 @@ func (p *LocalCLIProvider) Name() string       { return p.name }
 func (p *LocalCLIProvider) Kind() ProviderKind { return p.kind }
 
 func (p *LocalCLIProvider) resolveBinary() (string, string) {
-	return findBinaryWindows(p.binCandidates)
+	return findBinaryPlatform(p.binCandidates)
 }
 
 func (p *LocalCLIProvider) HealthCheck(ctx context.Context) HealthStatus {
@@ -134,7 +133,7 @@ func (p *LocalCLIProvider) HealthCheck(ctx context.Context) HealthStatus {
 	defer cancel()
 	cmd := exec.CommandContext(cctx, path, "--version")
 	cmd.Env = buildEnhancedEnv(filepath.Dir(path))
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	ver := firstLine(string(out))
 	if err != nil && ver == "" {
@@ -258,7 +257,7 @@ func (p *LocalCLIProvider) runPrompt(ctx context.Context, prompt string, timeout
 	}
 
 	cmd.Env = buildEnhancedEnv(filepath.Dir(path))
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	hideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

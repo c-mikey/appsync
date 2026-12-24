@@ -39,3 +39,48 @@ jobs:
       - name: Build Windows desktop binary
         working-directory: src
         run: go build -ldflags "-s -w -H windowsgui" -o ../bin/appsync.exe .
+
+  build-and-test-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: src/frontend/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "src/go.mod"
+          cache-dependency-path: src/go.sum
+
+      - name: Install and build frontend
+        working-directory: src/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go tests on macOS
+        working-directory: src
+        run: go test -v ./...
+
+      - name: Build macOS Apple Silicon (arm64) binary
+        working-directory: src
+        env:
+          CGO_ENABLED: "1"
+          GOOS: darwin
+          GOARCH: arm64
+        run: go build -ldflags "-s -w" -o ../bin/appsync-darwin-arm64 .
+
+      - name: Build macOS Intel (amd64) binary
+        working-directory: src
+        env:
+          CGO_ENABLED: "1"
+          GOOS: darwin
+          GOARCH: amd64
+        run: go build -ldflags "-s -w" -o ../bin/appsync-darwin-amd64 .

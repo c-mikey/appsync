@@ -98,7 +98,7 @@ export function SettingsSheet(p: Props) {
               偏好设置
             </h2>
             <p className="text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-              零服务器架构 · 所有凭据经 Windows DPAPI 加密存于本机，绝不同步云端
+              零服务器架构 · 所有凭据经本机硬件加密（DPAPI / macOS 硬件密钥）保存，绝不同步云端
             </p>
           </div>
           <button

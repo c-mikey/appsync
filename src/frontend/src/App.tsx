@@ -63,7 +63,13 @@ type StageTab = "sync" | "apps" | "watcher";
 type AppsLayout = "list" | "grid";
 
 export default function App() {
-  // Theme (Apple Light default, persisted) & Frameless Window State
+  // Theme (Apple Light default, persisted) & Platform / Frameless Window State
+  const isMac = useMemo(
+    () =>
+      typeof navigator !== "undefined" &&
+      /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent),
+    []
+  );
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem("appsync_theme") === "dark");
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -793,7 +799,9 @@ export default function App() {
           if ((e.target as HTMLElement).closest(".wails-no-drag")) return;
           void handleToggleMaximize();
         }}
-        className="wails-drag flex h-[54px] shrink-0 items-center justify-between border-b pl-5 pr-3"
+        className={`wails-drag flex h-[54px] shrink-0 items-center justify-between border-b pr-3 ${
+          isMac ? "pl-20" : "pl-5"
+        }`}
         style={{
           background: "var(--bg-glass)",
           backdropFilter: "blur(18px)",
@@ -921,35 +929,39 @@ export default function App() {
             <Settings className="h-3.5 w-3.5" />
           </button>
 
-          <div
-            className="mx-1 h-4 w-px"
-            style={{ background: "var(--border-strong)" }}
-          />
+          {!isMac && (
+            <>
+              <div
+                className="mx-1 h-4 w-px"
+                style={{ background: "var(--border-strong)" }}
+              />
 
-          <button
-            onClick={() => void Window.Minimise().catch(() => {})}
-            className="apple-press flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
-            style={{ color: "var(--ink-secondary)" }}
-            title="最小化"
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            onClick={() => void handleToggleMaximize()}
-            className="apple-press flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
-            style={{ color: "var(--ink-secondary)" }}
-            title={isMaximized ? "还原窗口" : "最大化"}
-          >
-            {isMaximized ? <Copy className="h-3 w-3" /> : <Square className="h-3 w-3" />}
-          </button>
-          <button
-            onClick={() => void Window.Close().catch(() => {})}
-            className="apple-press flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-[#ff3b30] hover:text-white"
-            style={{ color: "var(--ink-secondary)" }}
-            title={cfg?.minimizeToTrayOnClose ? "最小化到托盘" : "关闭窗口"}
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+              <button
+                onClick={() => void Window.Minimise().catch(() => {})}
+                className="apple-press flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
+                style={{ color: "var(--ink-secondary)" }}
+                title="最小化"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={() => void handleToggleMaximize()}
+                className="apple-press flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-black/[0.06] dark:hover:bg-white/[0.09]"
+                style={{ color: "var(--ink-secondary)" }}
+                title={isMaximized ? "还原窗口" : "最大化"}
+              >
+                {isMaximized ? <Copy className="h-3 w-3" /> : <Square className="h-3 w-3" />}
+              </button>
+              <button
+                onClick={() => void Window.Close().catch(() => {})}
+                className="apple-press flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-[#ff3b30] hover:text-white"
+                style={{ color: "var(--ink-secondary)" }}
+                title={cfg?.minimizeToTrayOnClose ? "最小化到托盘" : "关闭窗口"}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
         </div>
       </header>
 

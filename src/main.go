@@ -5,6 +5,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 
 	"github.com/appsync-project/appsync/internal/config"
@@ -53,23 +55,30 @@ func main() {
 		},
 	})
 
-	// 无边框透明合成窗口：在 Windows 10 与 Windows 11 上均可呈现真抗锯齿外框圆角，
-	// 并与顶部 Apple Continuity 桥接栏合二为一（支持原生拖拽、双击最大化与八方向缩放）。
-	mainWindow := app.Window.NewWithOptions(application.WebviewWindowOptions{
+	// 跨平台原生无边框透明窗口配置：
+	// - Windows：无边框 DirectComposition 透明合成真圆角 + 自定义右上角窗口控制；
+	// - macOS：原生隐藏标题栏内嵌交通灯（HiddenInset）+ 系统毛玻璃底板。
+	winOpts := application.WebviewWindowOptions{
 		Title:            "AppSync",
 		Width:            1160,
 		Height:           780,
 		MinWidth:         880,
 		MinHeight:        600,
 		Hidden:           startMinimized,
-		Frameless:        true,
+		Frameless:        runtime.GOOS == "windows",
 		BackgroundType:   application.BackgroundTypeTransparent,
 		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
 		Windows: application.WindowsWindow{
 			DisableFramelessWindowDecorations: true,
 		},
+		Mac: application.MacWindow{
+			TitleBar:                application.MacTitleBarHiddenInsetUnified,
+			Backdrop:                application.MacBackdropTranslucent,
+			InvisibleTitleBarHeight: 54,
+		},
 		URL: "/",
-	})
+	}
+	mainWindow := app.Window.NewWithOptions(winOpts)
 
 	var realQuit atomic.Bool
 	service.RegisterQuitHandler(appSvc, func() {
@@ -118,7 +127,9 @@ func main() {
 	}
 }
 
-// resolveLocalDataDir 将本地数据保存在项目根目录的 .localdata 下（开发模式）或可执行文件同级 data 目录（发布便携模式），不越界污染系统目录
+// resolveLocalDataDir 开发模式保存在项目根目录 .localdata；
+// Windows 发布便携模式保存在 appsync.exe 同级 data 目录；
+// macOS .app 打包模式保存在标准 ~/Library/Application Support/AppSync（避免 .app 只读权限问题）。
 func resolveLocalDataDir() string {
 	if wd, err := os.Getwd(); err == nil {
 		if filepath.Base(wd) == "src" {
@@ -128,8 +139,15 @@ func resolveLocalDataDir() string {
 			return filepath.Join(wd, ".localdata")
 		}
 	}
+	if runtime.GOOS == "darwin" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, "Library", "Application Support", "AppSync")
+		}
+	}
 	if exe, err := os.Executable(); err == nil {
-		return filepath.Join(filepath.Dir(exe), "data")
+		if !strings.Contains(exe, ".app/Contents/MacOS") {
+			return filepath.Join(filepath.Dir(exe), "data")
+		}
 	}
 	return ".localdata"
 }

@@ -1,4 +1,4 @@
-name: Release Windows Binary
+name: Release Windows & macOS Binaries
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  release-windows:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -38,21 +38,170 @@ jobs:
         working-directory: src
         run: go test ./...
 
-      - name: Compile Windows release executable & SHA-256
+      - name: Compile Windows release executable
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Push-Location src
           go build -ldflags "-s -w -H windowsgui -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=${{ github.ref_name }}" -o "../dist/AppSync-${{ github.ref_name }}-windows-amd64.exe" .
           Pop-Location
-          $exe = Get-Item "dist/AppSync-${{ github.ref_name }}-windows-amd64.exe"
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $exe.FullName).Hash.ToLower()
-          "$hash  $($exe.Name)" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding utf8
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/AppSync-${{ github.ref_name }}-windows-amd64.exe
+
+  build-macos:
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: src/frontend/package-lock.json
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "src/go.mod"
+          cache-dependency-path: src/go.sum
+
+      - name: Build frontend
+        working-directory: src/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go tests
+        working-directory: src
+        run: go test ./...
+
+      - name: Generate AppSync.icns icon
+        run: |
+          mkdir -p /tmp/AppSync.iconset
+          sips -z 16 16     src/build/appicon.png --out /tmp/AppSync.iconset/icon_16x16.png
+          sips -z 32 32     src/build/appicon.png --out /tmp/AppSync.iconset/icon_16x16@2x.png
+          sips -z 32 32     src/build/appicon.png --out /tmp/AppSync.iconset/icon_32x32.png
+          sips -z 64 64     src/build/appicon.png --out /tmp/AppSync.iconset/icon_32x32@2x.png
+          sips -z 128 128   src/build/appicon.png --out /tmp/AppSync.iconset/icon_128x128.png
+          sips -z 256 256   src/build/appicon.png --out /tmp/AppSync.iconset/icon_128x128@2x.png
+          sips -z 256 256   src/build/appicon.png --out /tmp/AppSync.iconset/icon_256x256.png
+          sips -z 512 512   src/build/appicon.png --out /tmp/AppSync.iconset/icon_256x256@2x.png
+          sips -z 512 512   src/build/appicon.png --out /tmp/AppSync.iconset/icon_512x512.png
+          sips -z 1024 1024 src/build/appicon.png --out /tmp/AppSync.iconset/icon_512x512@2x.png
+          iconutil -c icns /tmp/AppSync.iconset -o /tmp/AppSync.icns
+
+      - name: Build macOS .app bundle, .zip (for auto-update) and .dmg
+        env:
+          CGO_ENABLED: "1"
+          GOOS: darwin
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          VER="${TAG#v}"
+          mkdir -p dist /tmp/bundle/AppSync.app/Contents/MacOS /tmp/bundle/AppSync.app/Contents/Resources
+
+          pushd src
+          go build -ldflags "-s -w -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=${TAG}" -o /tmp/bundle/AppSync.app/Contents/MacOS/appsync .
+          popd
+
+          cp /tmp/AppSync.icns /tmp/bundle/AppSync.app/Contents/Resources/AppSync.icns
+          cat > /tmp/bundle/AppSync.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>AppSync</string>
+            <key>CFBundleDisplayName</key>
+            <string>AppSync</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.appsync.app</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>appsync</string>
+            <key>CFBundleIconFile</key>
+            <string>AppSync</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - /tmp/bundle/AppSync.app
+
+          # .zip 用于客户端内置自更新；.dmg 用于日常拖拽安装
+          ZIP_NAME="AppSync-${TAG}-darwin-${{ matrix.arch }}.zip"
+          DMG_NAME="AppSync-${TAG}-darwin-${{ matrix.arch }}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent /tmp/bundle/AppSync.app "dist/${ZIP_NAME}"
+
+          mkdir -p /tmp/dmg-stage
+          cp -R /tmp/bundle/AppSync.app /tmp/dmg-stage/
+          ln -s /Applications /tmp/dmg-stage/Applications
+          hdiutil create -volname "AppSync ${TAG}" -srcfolder /tmp/dmg-stage -ov -format UDZO "dist/${DMG_NAME}"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: |
+            dist/AppSync-${{ github.ref_name }}-darwin-${{ matrix.arch }}.zip
+            dist/AppSync-${{ github.ref_name }}-darwin-${{ matrix.arch }}.dmg
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt & Release Body
+        run: |
+          cd dist
+          sha256sum AppSync-* | tee SHA256SUMS.txt
+
+          cat > ../release_body.md <<'HEADER'
+          ## AppSync ${{ github.ref_name }} (Windows & macOS)
+
+          零服务器、不收账号密码的跨设备软件清单同步工具，现已同时支持 **Windows 10/11 (x64)** 与 **macOS (Apple Silicon M1-M4 / Intel)**。
+
+          ### 下载说明
+          - **Windows (x64)**：`AppSync-${{ github.ref_name }}-windows-amd64.exe`（单文件绿色版，双击即用）
+          - **macOS Apple Silicon (M1 / M2 / M3 / M4)**：`AppSync-${{ github.ref_name }}-darwin-arm64.dmg`（或 `.zip`）
+          - **macOS Intel**：`AppSync-${{ github.ref_name }}-darwin-amd64.dmg`（或 `.zip`）
+
+          > **macOS 首次打开提示**：因当前未接入付费 Apple Developer 公证证书，若 macOS 提示“无法验证开发者”，在「系统设置 → 隐私与安全性」点击 **仍要打开**，或终端执行 `xattr -cr /Applications/AppSync.app` 即可。
+
+          ### SHA-256 校验值（由 CI 自动计算，与 SHA256SUMS.txt 完全一致）
+          ```text
+          HEADER
+          cat SHA256SUMS.txt >> ../release_body.md
+          echo '```' >> ../release_body.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: AppSync ${{ github.ref_name }}
+          body_path: release_body.md
           generate_release_notes: true
           files: |
-            dist/AppSync-${{ github.ref_name }}-windows-amd64.exe
+            dist/AppSync-*
             dist/SHA256SUMS.txt

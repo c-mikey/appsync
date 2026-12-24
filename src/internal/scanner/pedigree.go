@@ -173,6 +173,7 @@ func SanitizePath(p string) string {
 		{os.Getenv("LOCALAPPDATA"), "%LOCALAPPDATA%"},
 		{os.Getenv("APPDATA"), "%APPDATA%"},
 		{os.Getenv("USERPROFILE"), "%USERPROFILE%"},
+		{os.Getenv("HOME"), "$HOME"},
 		{os.Getenv("ProgramFiles"), "%PROGRAMFILES%"},
 		{os.Getenv("ProgramFiles(x86)"), "%PROGRAMFILES(X86)%"},
 	}
