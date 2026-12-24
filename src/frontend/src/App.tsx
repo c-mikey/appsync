@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Window } from "@wailsio/runtime";
 import {
   ArrowLeftRight,
-  ArrowUpCircle,
+  Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   CloudUpload,
   Copy,
@@ -130,10 +131,12 @@ export default function App() {
     setTimeout(() => setToast((cur) => (cur?.text === clean ? null : cur)), 4200);
   };
 
-  // Omnibox (Search + Paste Pair Code)
+  // Omnibox (Search + Paste Pair Code) & Custom Device Switcher
   const omniRef = useRef<HTMLInputElement>(null);
+  const deviceMenuRef = useRef<HTMLDivElement>(null);
+  const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
   const [omniText, setOmniText] = useState("");
-  const [kindFilter, setKindFilter] = useState<"all" | "installer" | "portable" | "msix">("all");
+  const [kindFilter, setKindFilter] = useState<"all" | "installer" | "portable" | "msix" | "upgradable">("all");
   const [onlyUsed, setOnlyUsed] = useState(true);
 
   // Local Scan & Real Icons
@@ -146,8 +149,8 @@ export default function App() {
   const [uninstallTarget, setUninstallTarget] = useState<AppEntry | null>(null);
   const [batchAI, setBatchAI] = useState<BatchIdentifyState | null>(null);
   const [pendingEnrollPath, setPendingEnrollPath] = useState("");
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updatesRes, setUpdatesRes] = useState<CheckAllUpdatesResult | null>(null);
+  const lastSilentAppCheckRef = useRef<number>(0);
 
   // Cross-Device Diff & Install
   const [machines, setMachines] = useState<MachineSummary[]>([]);
@@ -203,19 +206,38 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // Click outside closes custom device switcher popover
+  useEffect(() => {
+    if (!deviceMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (deviceMenuRef.current && !deviceMenuRef.current.contains(e.target as Node)) {
+        setDeviceMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [deviceMenuOpen]);
+
   useEffect(() => {
     void bootstrap();
     void api.getAppVersion().then(setAppVersion).catch(() => {});
-    // 启动 3.5 秒后静默检查 AppSync 客户端本体更新（无新版不打扰，有新版仅在左上角 AppSync 旁亮出更新徽章）
-    const autoCheck = setTimeout(() => {
+
+    const runSilentSelfCheck = () => {
       void api
         .checkAppSelfUpdate()
         .then((info) => {
           setSelfUpdateInfo(info);
         })
         .catch(() => {});
-    }, 3500);
-    return () => clearTimeout(autoCheck);
+    };
+
+    // 启动 3.5 秒后静默检查一次 AppSync 客户端更新；若长期后台运行，每 24 小时最多复查一次，绝不频繁打扰
+    const autoCheck = setTimeout(runSilentSelfCheck, 3500);
+    const dailyCheck = setInterval(runSilentSelfCheck, 24 * 60 * 60 * 1000);
+    return () => {
+      clearTimeout(autoCheck);
+      clearInterval(dailyCheck);
+    };
   }, []);
 
   // 自更新下载/校验/重启阶段实时轮询进度
@@ -351,6 +373,10 @@ export default function App() {
       }
       // 后台异步加载真实 .exe 图标（首次 <0.8s，后续 0ms 读本地缓存）
       void api.getAppIcons().then(setIcons).catch(() => {});
+      // 延迟 2.8 秒后后台静默检测第三方软件是否有官方新版本（零限流重定向通道，不打扰用户）
+      setTimeout(() => {
+        void runSilentAppUpdatesCheck(true);
+      }, 2800);
     } catch (e: unknown) {
       showToast("err", `初始化失败: ${String(e)}`);
     } finally {
@@ -376,15 +402,30 @@ export default function App() {
     setFormGitHubToken("");
   }
 
+  async function runSilentAppUpdatesCheck(force = false) {
+    const now = Date.now();
+    if (!force && now - lastSilentAppCheckRef.current < 30 * 60 * 1000) {
+      return;
+    }
+    lastSilentAppCheckRef.current = now;
+    try {
+      const r = await api.checkAllUpdates();
+      setUpdatesRes(r);
+    } catch {
+      // 静默检测不打扰用户
+    }
+  }
+
   async function handleRescan() {
     setScanning(true);
     try {
       const s = await api.scanLocalApps();
       setScan(s);
       void api.getAppIcons().then(setIcons).catch(() => {});
-      showToast("ok", `已刷新本机清单（${s.summary.actuallyUsed} 款常用软件 · ${s.summary.durationMs}ms）`);
+      void runSilentAppUpdatesCheck(false);
+      showToast("ok", `已刷新软件列表（${s.summary.actuallyUsed} 款常用软件 · ${s.summary.durationMs}ms）`);
     } catch (e: unknown) {
-      showToast("err", `扫描失败: ${String(e)}`);
+      showToast("err", `刷新列表失败: ${String(e)}`);
     } finally {
       setScanning(false);
     }
@@ -468,19 +509,6 @@ export default function App() {
       showToast("ok", `正在后台识别 ${st.total} 款软件来源...`);
     } catch (e: unknown) {
       showToast("err", String(e));
-    }
-  }
-
-  async function handleCheckUpdates() {
-    setCheckingUpdates(true);
-    try {
-      const r = await api.checkAllUpdates();
-      setUpdatesRes(r);
-      showToast("ok", `检测完成：发现 ${r.updatesFound} 款官方新版（已保护 ${r.skippedLocked} 款自定义版）`);
-    } catch (e: unknown) {
-      showToast("err", String(e));
-    } finally {
-      setCheckingUpdates(false);
     }
   }
 
@@ -697,7 +725,35 @@ export default function App() {
         showToast("ok", `AppSync 已是最新版（v${info.currentVersion}）`);
       }
     } catch (err: unknown) {
-      showToast("err", `检查客户端更新失败：${formatErr(err)}`);
+      const msg = formatErr(err);
+      const st = await api.getAppSelfUpdateState().catch(() => null);
+      if (st?.info) {
+        setSelfUpdateInfo(st.info);
+      }
+      setSelfUpdateState(
+        st && st.stage === "error"
+          ? st
+          : {
+              stage: "error",
+              progress: 0,
+              message: msg,
+              downloaded: 0,
+              totalBytes: 0,
+              error: msg,
+              info: selfUpdateInfo || {
+                currentVersion: appVersion,
+                latestVersion: "",
+                hasUpdate: false,
+                releaseUrl: "https://github.com/c-mikey/appsync/releases",
+                checkedAt: new Date().toISOString(),
+              },
+            }
+      );
+      if (openModalOnResult) {
+        setShowSelfUpdateModal(true);
+      } else {
+        showToast("err", msg);
+      }
     } finally {
       setCheckingSelfUpdate(false);
     }
@@ -753,7 +809,12 @@ export default function App() {
     const q = omniText.trim().toLowerCase();
     return scan.manifest.apps.filter((a) => {
       if (onlyUsed && !a.actuallyUsed) return false;
-      if (kindFilter !== "all" && a.installKind !== kindFilter) return false;
+      if (kindFilter === "upgradable") {
+        const upd = updatesRes?.results?.[a.appId];
+        if (!upd?.hasUpdate || a.customLocked) return false;
+      } else if (kindFilter !== "all" && a.installKind !== kindFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         a.displayName.toLowerCase().includes(q) ||
@@ -763,7 +824,12 @@ export default function App() {
         (a.exeName || "").toLowerCase().includes(q)
       );
     });
-  }, [scan, omniText, onlyUsed, kindFilter]);
+  }, [scan, omniText, onlyUsed, kindFilter, updatesRes]);
+
+  const activeRemoteMachine = useMemo(
+    () => machines.find((m) => m.machineId === selectedRemote) || null,
+    [machines, selectedRemote]
+  );
 
   const actionableDiffItems = useMemo(() => {
     if (!diff) return [];
@@ -821,52 +887,118 @@ export default function App() {
           {selfUpdateInfo?.hasUpdate && (
             <button
               onClick={() => setShowSelfUpdateModal(true)}
-              className="wails-no-drag apple-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+              className="wails-no-drag apple-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold"
               style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
               title={`发现 AppSync 客户端新版 v${selfUpdateInfo.latestVersion}，点击查看更新内容并一键重启升级`}
             >
               <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--accent)" }} />
-              客户端新版 v{selfUpdateInfo.latestVersion}
+              新版 v{selfUpdateInfo.latestVersion}
             </button>
           )}
         </div>
 
-        {/* Center Continuity Bridge Pill */}
+        {/* Center Continuity Bridge Pill (Custom Apple Frosted Popover — No Native <select>) */}
         <div
-          className="wails-no-drag apple-surface flex items-center gap-2.5 rounded-full py-1 pl-3.5 pr-1.5 text-xs"
+          ref={deviceMenuRef}
+          className="wails-no-drag apple-surface relative flex items-center gap-2 rounded-full py-1 pl-3.5 pr-1.5 text-xs"
         >
           <span className="inline-flex items-center gap-1.5 font-semibold">
             <Monitor className="h-3.5 w-3.5" style={{ color: "var(--ink-secondary)" }} />
             <span className="max-w-[120px] truncate">{cfg?.machineName || "本机"}</span>
           </span>
-          <ArrowLeftRight className="h-3.5 w-3.5" style={{ color: "var(--ink-muted)" }} />
+          <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-muted)" }} />
           {remoteMachines.length > 0 ? (
-            <select
-              value={selectedRemote}
-              onChange={(e) => {
-                if (e.target.value === "__PAIR__") {
-                  setShowPeerSheet(true);
-                  return;
-                }
-                void handleCompare(e.target.value);
-                setStage("sync");
-              }}
-              className="cursor-pointer rounded-full px-3 py-1 text-xs font-semibold outline-none"
-              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-            >
-              {remoteMachines.map((m) => (
-                <option key={m.machineId} value={m.machineId} style={{ color: "#1d1d1f" }}>
-                  {m.machineName}（{m.appCount}）
-                </option>
-              ))}
-              <option value="__PAIR__" style={{ color: "#1d1d1f" }}>
-                + 配对新电脑...
-              </option>
-            </select>
+            <>
+              <button
+                type="button"
+                onClick={() => setDeviceMenuOpen((o) => !o)}
+                className="apple-press inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold transition"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                title="切换对比设备或配对新电脑"
+              >
+                <span className="max-w-[160px] truncate">
+                  {activeRemoteMachine
+                    ? `${activeRemoteMachine.machineName} · ${activeRemoteMachine.appCount}`
+                    : "选择已连设备"}
+                </span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
+                    deviceMenuOpen ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
+
+              {deviceMenuOpen && (
+                <div
+                  className="apple-glass animate-quicklook absolute left-1/2 top-[calc(100%+8px)] z-50 w-64 -translate-x-1/2 overflow-hidden rounded-[16px] p-1.5 shadow-xl"
+                >
+                  <div
+                    className="px-2.5 py-1.5 text-[10.5px] font-semibold uppercase tracking-wide"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    已连接设备（{remoteMachines.length}）
+                  </div>
+                  <div className="space-y-0.5">
+                    {remoteMachines.map((m) => {
+                      const active = m.machineId === selectedRemote;
+                      return (
+                        <button
+                          key={m.machineId}
+                          type="button"
+                          onClick={() => {
+                            setDeviceMenuOpen(false);
+                            void handleCompare(m.machineId);
+                            setStage("sync");
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-[10px] px-2.5 py-2 text-left text-xs transition hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "transparent",
+                            color: active ? "var(--accent)" : "var(--ink-primary)",
+                          }}
+                        >
+                          <span className="flex min-w-0 items-center gap-2 font-medium">
+                            <Laptop className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                            <span className="truncate">{m.machineName}</span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <span
+                              className="rounded-full px-1.5 py-0.5 font-mono text-[10px]"
+                              style={{
+                                background: active ? "var(--bg-surface)" : "var(--bg-surface-alt)",
+                                color: active ? "var(--accent)" : "var(--ink-secondary)",
+                              }}
+                            >
+                              {m.appCount}
+                            </span>
+                            {active && <Check className="h-3.5 w-3.5" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    className="my-1.5 border-t"
+                    style={{ borderColor: "var(--border-hairline)" }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeviceMenuOpen(false);
+                      setShowPeerSheet(true);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-[10px] px-2.5 py-2 text-left text-xs font-semibold transition hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    配对新电脑...
+                  </button>
+                </div>
+              )}
+            </>
           ) : (
             <button
               onClick={() => setShowPeerSheet(true)}
-              className="apple-press inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold"
+              className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
               style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
             >
               <Laptop className="h-3.5 w-3.5" />
@@ -922,11 +1054,21 @@ export default function App() {
 
           <button
             onClick={() => setShowSettings(true)}
-            className="apple-press rounded-full p-2"
+            className="apple-press relative rounded-full p-2"
             style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
-            title="偏好设置"
+            title={
+              selfUpdateInfo?.hasUpdate
+                ? `偏好设置（发现客户端新版 v${selfUpdateInfo.latestVersion}）`
+                : "偏好设置与客户端更新"
+            }
           >
             <Settings className="h-3.5 w-3.5" />
+            {selfUpdateInfo?.hasUpdate && (
+              <span
+                className="absolute right-1 top-1 h-2 w-2 rounded-full ring-2 ring-[var(--bg-surface)]"
+                style={{ background: "var(--accent)" }}
+              />
+            )}
           </button>
 
           {!isMac && (
@@ -965,35 +1107,35 @@ export default function App() {
         </div>
       </header>
 
-      {/* Subtle Floating Toast */}
+      {/* Subtle Floating Toast (Supports up to 2 lines cleanly — never clips mid-sentence) */}
       {toast && (
         <div
-          className="apple-glass animate-quicklook fixed right-6 top-16 z-50 flex max-w-sm items-center gap-2 rounded-full px-4 py-2 text-xs font-medium"
+          className="apple-glass animate-quicklook fixed right-6 top-16 z-50 flex max-w-md items-start gap-2 rounded-[16px] px-4 py-2.5 text-xs font-medium leading-snug"
           style={{
             color: toast.type === "ok" ? "var(--ink-primary)" : "var(--danger)",
           }}
         >
           {toast.type === "ok" ? (
-            <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--ok)" }} />
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--ok)" }} />
           ) : (
-            <ShieldAlert className="h-4 w-4 shrink-0" style={{ color: "var(--danger)" }} />
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--danger)" }} />
           )}
-          <span className="truncate">{toast.text}</span>
+          <span className="line-clamp-2 break-words">{toast.text}</span>
         </div>
       )}
 
-      {/* ================= 2. 居中留白主舞台（顶部工具栏冻结吸顶，列表顺滑滚动） ================= */}
-      <main className="flex-1 overflow-auto pb-28">
-        {/* 冻结常驻工作区：第 1 行分段导航与操作 + 第 3 行分类筛选条（第 2 行新手状态条留在下方滚动区） */}
+      {/* ================= 2. 居中留白主舞台（极简双行冻结工作区 + 纯净无遮挡列表） ================= */}
+      <main className="flex-1 overflow-auto pb-10">
+        {/* 冻结常驻工作区：第 1 行主导航与搜索 + 第 2 行当前视图专属工具栏 */}
         <div
           className="sticky top-0 z-20 border-b backdrop-blur-xl"
           style={{
-            background: "color-mix(in srgb, var(--bg-canvas) 86%, transparent)",
+            background: "color-mix(in srgb, var(--bg-canvas) 88%, transparent)",
             borderColor: "var(--border-hairline)",
           }}
         >
           <div className="mx-auto max-w-[960px] space-y-2.5 px-6 py-3">
-            {/* Row 1: Top Segmented Switcher + Quiet Contextual Actions */}
+            {/* Row 1: Primary Segmented Switcher + Inline Search / Quick-Pair Box */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div
                 className="inline-flex rounded-[11px] p-1 text-xs font-semibold"
@@ -1035,13 +1177,129 @@ export default function App() {
                 })}
               </div>
 
-              {stage === "apps" && (
+              {/* Search & Quick-Pair Omnibox (Moved up from bottom so list rows are never blocked) */}
+              <form
+                onSubmit={handleOmniSubmit}
+                className="flex w-full max-w-[320px] items-center gap-2 rounded-full border px-3 py-1.5 transition focus-within:border-[var(--accent)]"
+                style={{
+                  background: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                }}
+              >
+                <Search className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-muted)" }} />
+                <input
+                  ref={omniRef}
+                  value={omniText}
+                  onChange={(e) => {
+                    setOmniText(e.target.value);
+                    if (e.target.value && stage !== "apps" && !e.target.value.startsWith("APPSYNC-LAN:")) {
+                      setStage("apps");
+                    }
+                  }}
+                  placeholder="搜软件 · 粘贴配对码回车直连..."
+                  className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-[var(--ink-muted)]"
+                  style={{ color: "var(--ink-primary)" }}
+                />
+                {omniText ? (
+                  <button
+                    type="button"
+                    onClick={() => setOmniText("")}
+                    className="rounded-full px-1 text-[11px]"
+                    style={{ color: "var(--ink-muted)" }}
+                    aria-label="清空搜索"
+                  >
+                    ✕
+                  </button>
+                ) : (
+                  <kbd
+                    className="hidden rounded px-1.5 py-0.5 font-mono text-[10px] sm:inline-block"
+                    style={{ background: "var(--bg-surface-alt)", color: "var(--ink-muted)" }}
+                  >
+                    Ctrl K
+                  </kbd>
+                )}
+              </form>
+            </div>
+
+            {/* Row 2 (Frozen): Contextual List Header Bar for "我的软件" */}
+            {stage === "apps" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ["all", "全部"],
+                      ["installer", "安装版"],
+                      ["portable", "绿色免安装"],
+                      ["msix", "Store"],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      onClick={() => setKindFilter(k)}
+                      className="apple-press rounded-full px-3 py-1 font-medium"
+                      style={{
+                        background: kindFilter === k ? "var(--ink-primary)" : "transparent",
+                        color: kindFilter === k ? "var(--bg-surface)" : "var(--ink-secondary)",
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+
+                  {/* 仅当后台静默检测发现可升级软件时，克制亮出「可升级」筛选胶囊，彻底取代杂乱的手动检查按钮 */}
+                  {updatesRes && updatesRes.updatesFound > 0 && (
+                    <button
+                      onClick={() =>
+                        setKindFilter((cur) => (cur === "upgradable" ? "all" : "upgradable"))
+                      }
+                      className="apple-press inline-flex items-center gap-1 rounded-full px-3 py-1 font-semibold"
+                      style={{
+                        background: kindFilter === "upgradable" ? "var(--warn)" : "var(--warn-soft)",
+                        color: kindFilter === "upgradable" ? "#fff" : "var(--warn)",
+                      }}
+                      title="后台已静默检测到官方新版，点击筛选可升级软件"
+                    >
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{
+                          background: kindFilter === "upgradable" ? "#fff" : "var(--warn)",
+                        }}
+                      />
+                      可升级 {updatesRes.updatesFound}
+                    </button>
+                  )}
+
+                  <span
+                    className="mx-1 h-3.5 w-px"
+                    style={{ background: "var(--border-strong)" }}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => setOnlyUsed((v) => !v)}
+                    className="apple-press inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium"
+                    style={{
+                      background: onlyUsed ? "var(--accent-soft)" : "transparent",
+                      borderColor: onlyUsed ? "transparent" : "var(--border-hairline)",
+                      color: onlyUsed ? "var(--accent)" : "var(--ink-secondary)",
+                    }}
+                    title={onlyUsed ? "当前仅展示真正在用的软件，点击查看全部扫描项" : "当前显示全部项，点击仅看常用"}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ background: onlyUsed ? "var(--accent)" : "var(--ink-muted)" }}
+                    />
+                    仅看常用 · {filteredApps.length}
+                  </button>
+                </div>
+
+                {/* Right of Software List Header: AI Source Fill + Refresh List + View Mode */}
                 <div className="flex items-center gap-2">
                   {pendingAICount > 0 && (
                     <button
                       onClick={handleStartBatchIdentify}
                       disabled={Boolean(batchAI?.running)}
-                      className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                      className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold disabled:opacity-50"
                       style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                     >
                       {batchAI?.running ? (
@@ -1056,44 +1314,18 @@ export default function App() {
                   )}
 
                   <button
-                    onClick={handleCheckUpdates}
-                    disabled={checkingUpdates}
-                    className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium"
-                    style={{
-                      background:
-                        updatesRes && updatesRes.updatesFound > 0
-                          ? "var(--warn-soft)"
-                          : "var(--bg-surface)",
-                      color:
-                        updatesRes && updatesRes.updatesFound > 0
-                          ? "var(--warn)"
-                          : "var(--ink-secondary)",
-                      border: "1px solid var(--border-hairline)",
-                    }}
-                    title="检测本机已安装的第三方软件是否有官方新版本可升级"
-                  >
-                    {checkingUpdates ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <ArrowUpCircle className="h-3.5 w-3.5" />
-                    )}
-                    {updatesRes && updatesRes.updatesFound > 0
-                      ? `${updatesRes.updatesFound} 款可升级`
-                      : "检测软件新版"}
-                  </button>
-
-                  <button
                     onClick={handleRescan}
                     disabled={scanning}
-                    className="apple-press rounded-full p-2"
+                    className="apple-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium disabled:opacity-50"
                     style={{
                       background: "var(--bg-surface)",
-                      border: "1px solid var(--border-hairline)",
+                      borderColor: "var(--border-hairline)",
                       color: "var(--ink-secondary)",
                     }}
-                    title="重新扫描本机软件"
+                    title="重新扫描本机已安装与免安装软件，更新当前列表"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
+                    {scanning ? "刷新中..." : "刷新列表"}
                   </button>
 
                   <div
@@ -1118,49 +1350,91 @@ export default function App() {
                         background: appsLayout === "grid" ? "var(--bg-surface)" : "transparent",
                         color: appsLayout === "grid" ? "var(--ink-primary)" : "var(--ink-muted)",
                       }}
-                      title="精工器物画廊视图"
+                      title="精工画廊视图"
                     >
                       <LayoutGrid className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
-              )}
-            </div>
+              </div>
+            )}
 
-            {/* Row 3 (Frozen): Quiet filter bar when viewing "我的软件" */}
-            {stage === "apps" && (
-              <div className="flex items-center justify-between px-0.5 text-xs">
-                <div className="flex items-center gap-1.5">
-                  {(
-                    [
-                      ["all", "全部"],
-                      ["installer", "安装版"],
-                      ["portable", "绿色免安装"],
-                      ["msix", "Store / MSIX"],
-                    ] as const
-                  ).map(([k, label]) => (
-                    <button
-                      key={k}
-                      onClick={() => setKindFilter(k)}
-                      className="apple-press rounded-full px-3 py-1 font-medium"
-                      style={{
-                        background: kindFilter === k ? "var(--ink-primary)" : "transparent",
-                        color: kindFilter === k ? "var(--bg-surface)" : "var(--ink-secondary)",
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
+            {/* Row 2 (Frozen): Dedicated Sync Action Bar for "双机同步" */}
+            {stage === "sync" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
+                <div className="flex items-center gap-2" style={{ color: "var(--ink-secondary)" }}>
+                  {diff ? (
+                    <>
+                      <span>
+                        对比 <strong style={{ color: "var(--ink-primary)" }}>{diff.remoteMachineName}</strong>
+                      </span>
+                      <span className="opacity-40">·</span>
+                      <span>
+                        本机缺失 <strong style={{ color: "var(--accent)" }}>{diff.missingCount}</strong>
+                      </span>
+                      <span className="opacity-40">·</span>
+                      <span>
+                        本机较旧 <strong style={{ color: "var(--warn)" }}>{diff.outdatedCount}</strong>
+                      </span>
+                      <span className="opacity-40">·</span>
+                      <span>
+                        已对齐 <strong style={{ color: "var(--ok)" }}>{diff.syncedCount}</strong>
+                      </span>
+                    </>
+                  ) : (
+                    <span>连接另一台电脑后，可在此对比并一键补齐缺失软件</span>
+                  )}
                 </div>
-                <label className="flex cursor-pointer items-center gap-1.5" style={{ color: "var(--ink-secondary)" }}>
-                  <input
-                    type="checkbox"
-                    checked={onlyUsed}
-                    onChange={(e) => setOnlyUsed(e.target.checked)}
-                    className="accent-[#0071e3]"
-                  />
-                  仅看真正在用的（{filteredApps.length}）
-                </label>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowPeerSheet(true)}
+                    className="apple-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    配对码
+                  </button>
+
+                  {cfg?.syncRepoUrl && (
+                    <button
+                      type="button"
+                      onClick={handleSyncNow}
+                      disabled={syncing}
+                      className="apple-press inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-semibold disabled:opacity-50"
+                      style={{ background: "var(--ink-primary)", color: "var(--bg-surface)" }}
+                    >
+                      {syncing ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CloudUpload className="h-3.5 w-3.5" />
+                      )}
+                      同步云仓
+                    </button>
+                  )}
+
+                  {selectedRemote && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCompare(selectedRemote)}
+                      className="apple-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium"
+                      style={{
+                        background: "var(--bg-surface)",
+                        borderColor: "var(--border-hairline)",
+                        color: "var(--ink-secondary)",
+                      }}
+                      title="重新对比当前两台电脑的软件清单"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      刷新对比
+                    </button>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1168,8 +1442,8 @@ export default function App() {
 
         <div className="mx-auto max-w-[960px] px-6 pt-4">
 
-          {/* 3-Step First-Principles Onboarding Strip (Whisper-quiet & Dismissible) */}
-          {showOnboarding && stage !== "watcher" && (
+          {/* 3-Step First-Principles Onboarding Strip (Auto-retires once user has connected a peer device) */}
+          {showOnboarding && remoteMachines.length === 0 && stage !== "watcher" && (
             <div
               className="apple-surface mb-5 flex items-center justify-between rounded-[14px] px-4 py-2.5 text-xs"
             >
@@ -1658,78 +1932,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* ================= 3. 底部 VisionOS 万能悬浮玻璃胶囊 ================= */}
-      <div className="pointer-events-none fixed bottom-5 left-0 right-0 z-30 flex justify-center px-6">
-        <form
-          onSubmit={handleOmniSubmit}
-          className="apple-glass pointer-events-auto flex w-full max-w-[660px] items-center gap-2 rounded-full py-2 pl-4 pr-2"
-        >
-          <Search className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-          <input
-            ref={omniRef}
-            value={omniText}
-            onChange={(e) => {
-              setOmniText(e.target.value);
-              if (e.target.value && stage !== "apps" && !e.target.value.startsWith("APPSYNC-LAN:")) {
-                setStage("apps");
-              }
-            }}
-            placeholder="搜软件 · 粘贴配对码回车直连 · 搜索网盘提取码..."
-            className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--ink-muted)]"
-            style={{ color: "var(--ink-primary)" }}
-          />
-          {omniText ? (
-            <button
-              type="button"
-              onClick={() => setOmniText("")}
-              className="rounded-full px-2 py-0.5 text-xs"
-              style={{ color: "var(--ink-muted)" }}
-            >
-              ✕
-            </button>
-          ) : (
-            <kbd
-              className="hidden rounded-md px-1.5 py-0.5 font-mono text-[10px] sm:inline-block"
-              style={{ background: "var(--bg-surface-alt)", color: "var(--ink-muted)" }}
-            >
-              Ctrl K
-            </kbd>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setStage("watcher")}
-            className="apple-press rounded-full p-2"
-            style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
-            title="手动收录绿色版 .exe"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowPeerSheet(true)}
-            className="apple-press inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold"
-            style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            配对码
-          </button>
-
-          <button
-            type="button"
-            onClick={handleSyncNow}
-            disabled={syncing}
-            className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-50"
-            style={{ background: "var(--ink-primary)", color: "var(--bg-surface)" }}
-          >
-            {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CloudUpload className="h-3.5 w-3.5" />}
-            同步
-          </button>
-        </form>
-      </div>
-
-      {/* ================= 4. Quick Look / Peer / Settings / Uninstall / Install Sheets ================= */}
+      {/* ================= 3. Quick Look / Peer / Settings / Uninstall / Install Sheets ================= */}
       {quickLookApp && (
         <QuickLookSheet
           app={quickLookApp}

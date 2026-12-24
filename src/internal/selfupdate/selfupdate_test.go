@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 )
 
@@ -114,5 +115,61 @@ func TestCheckFallsBackToWebRedirectOnRateLimit403(t *testing.T) {
 	wantDL := srv.URL + "/c-mikey/appsync/releases/download/v0.2.0/AppSync-v0.2.0-windows-amd64.exe"
 	if info.DownloadURL != wantDL {
 		t.Fatalf("expected download URL %s, got %s", wantDL, info.DownloadURL)
+	}
+}
+
+func TestParseWindowsProxyServer(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"127.0.0.1:10808", "http://127.0.0.1:10808"},
+		{"http=127.0.0.1:7890;https=127.0.0.1:7891", "http://127.0.0.1:7891"},
+		{"socks=127.0.0.1:10808", "socks5://127.0.0.1:10808"},
+		{"https://proxy.example.com:8443", "https://proxy.example.com:8443"},
+	}
+	for _, c := range cases {
+		u, err := parseWindowsProxyServer(c.raw)
+		if err != nil || u == nil {
+			t.Fatalf("parseWindowsProxyServer(%q) failed: %v", c.raw, err)
+		}
+		if u.String() != c.want {
+			t.Fatalf("parseWindowsProxyServer(%q) = %q, want %q", c.raw, u.String(), c.want)
+		}
+	}
+}
+
+func TestFriendlyNetError(t *testing.T) {
+	msg := formatFriendlyNetError(fmt.Errorf("proxyconnect tcp: dial tcp 127.0.0.1:10808: connectex: connection refused"), "127.0.0.1:10808")
+	if msg == "" || msg == "无法连接 GitHub Releases，请稍后重试。" {
+		t.Fatalf("expected specific proxy diagnosis, got %q", msg)
+	}
+}
+
+func TestCheckFallsBackToDirectWhenProxyDead(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/c-mikey/appsync/releases/latest" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"tag_name":"v0.2.4","name":"AppSync v0.2.4","html_url":"https://github.com/c-mikey/appsync/releases/tag/v0.2.4","assets":[]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	mgr := NewManager()
+	mgr.apiBase = srv.URL
+	mgr.webBase = srv.URL
+	// 注入一个不可达的死代理端口，验证 Check 不会卡死并能自动回退直连成功
+	mgr.proxyFn = func() (*url.URL, error) {
+		return url.Parse("http://127.0.0.1:1")
+	}
+
+	info, err := mgr.Check(context.Background(), "")
+	if err != nil {
+		t.Fatalf("expected direct fallback to succeed, got error: %v", err)
+	}
+	if !info.HasUpdate || info.LatestVersion != "0.2.4" {
+		t.Fatalf("expected v0.2.4, got %+v", info)
 	}
 }

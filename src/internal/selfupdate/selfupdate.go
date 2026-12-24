@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -26,7 +27,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// CurrentVersion 由发版 CI 或本地编译通过 -ldflags "-X ...CurrentVersion=v0.2.0" 注入
+// CurrentVersion 由发版 CI 或本地编译通过 -ldflags "-X ...CurrentVersion=v0.2.4" 注入
 var CurrentVersion = "0.1.0"
 
 // DefaultRepo AppSync 官方 GitHub Releases 仓库
@@ -61,12 +62,13 @@ type SelfUpdateState struct {
 }
 
 type Manager struct {
-	mu      sync.RWMutex
-	apiBase string
-	webBase string
-	repo    string
-	state   SelfUpdateState
-	last    *SelfUpdateInfo
+	mu          sync.RWMutex
+	apiBase     string
+	webBase     string
+	repo        string
+	proxyFn     func() (*url.URL, error) // 测试可注入模拟代理
+	state       SelfUpdateState
+	last        *SelfUpdateInfo
 }
 
 func NewManager() *Manager {
@@ -74,6 +76,7 @@ func NewManager() *Manager {
 		apiBase: "https://api.github.com",
 		webBase: "https://github.com",
 		repo:    DefaultRepo,
+		proxyFn: readWindowsSystemProxy,
 		state:   SelfUpdateState{Stage: "idle"},
 	}
 }
@@ -103,7 +106,41 @@ func CleanupOldBinary() {
 	_ = os.Remove(exePath + ".new")
 }
 
-// Check 查询 GitHub Releases 最新版本，并与当前版本进行 SemVer 比对
+type namedClient struct {
+	label     string
+	proxyAddr string
+	client    *http.Client
+}
+
+func (m *Manager) buildAttemptClients(timeout time.Duration) []namedClient {
+	m.mu.RLock()
+	pfn := m.proxyFn
+	m.mu.RUnlock()
+
+	var proxyURL *url.URL
+	if pfn != nil {
+		if u, err := pfn(); err == nil && u != nil {
+			proxyURL = u
+		}
+	}
+
+	out := make([]namedClient, 0, 2)
+	if proxyURL != nil {
+		out = append(out, namedClient{
+			label:     "proxy",
+			proxyAddr: proxyURL.Host,
+			client:    newHTTPClientWithProxy(timeout, proxyURL),
+		})
+	}
+	// 始终保留一条纯直连兜底通道：当系统代理已关闭、端口失效或被拒绝时自动切换直连
+	out = append(out, namedClient{
+		label:  "direct",
+		client: newDirectHTTPClient(timeout),
+	})
+	return out
+}
+
+// Check 查询 GitHub Releases 最新版本，自动在「系统代理 → 直连」及「API → 零限流重定向」之间容错切换
 func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, error) {
 	now := model.NowRFC3339()
 	cur := m.GetCurrentVersion()
@@ -116,7 +153,40 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 	repo := m.repo
 	m.mu.Unlock()
 
-	client := newProxyAwareHTTPClient(18 * time.Second)
+	releasesPage := fmt.Sprintf("https://github.com/%s/releases", repo)
+	attempts := m.buildAttemptClients(9 * time.Second)
+	var lastErr error
+	var detectedProxy string
+	for _, att := range attempts {
+		if att.proxyAddr != "" {
+			detectedProxy = att.proxyAddr
+		}
+		info, err := m.checkWithClient(ctx, att.client, apiBase, repo, cur, now, ghToken)
+		if err == nil {
+			return info, nil
+		}
+		lastErr = err
+	}
+
+	friendly := formatFriendlyNetError(lastErr, detectedProxy)
+	failInfo := SelfUpdateInfo{
+		CurrentVersion: cur,
+		ReleaseURL:     releasesPage,
+		CheckedAt:      now,
+		Note:           friendly,
+	}
+	m.mu.Lock()
+	m.state = SelfUpdateState{
+		Stage:   "error",
+		Message: friendly,
+		Error:   friendly,
+		Info:    &failInfo,
+	}
+	m.mu.Unlock()
+	return failInfo, errors.New(friendly)
+}
+
+func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiBase, repo, cur, now, ghToken string) (SelfUpdateInfo, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(apiBase, "/"), repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -130,16 +200,11 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// 若 api.github.com 直连超时或被干扰，也自动尝试零限流 github.com/releases/latest 通道
+		// 若 api.github.com 直连超时或被干扰，立即尝试零限流 github.com/releases/latest 通道
 		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil {
 			return fb, nil
 		}
-		m.setError("连接 GitHub 检查更新失败：" + err.Error())
-		return SelfUpdateInfo{
-			CurrentVersion: cur,
-			CheckedAt:      now,
-			Note:           "无法连接 GitHub Releases，请检查网络或代理设置",
-		}, fmt.Errorf("连接 GitHub 检查更新失败: %w", err)
+		return SelfUpdateInfo{}, err
 	}
 	defer resp.Body.Close()
 
@@ -156,14 +221,11 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		return info, nil
 	}
 	if resp.StatusCode >= 400 {
-		// 公共代理/无 Token 时 api.github.com 易触发 403/429 限流，自动无缝切到零限流 releases/latest 重定向通道
+		// 公共代理/无 Token 时 api.github.com 易触发 403/429 限流，无缝切到零限流 releases/latest 重定向通道
 		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil {
 			return fb, nil
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		errMsg := fmt.Sprintf("GitHub API 返回 HTTP %d（%s）", resp.StatusCode, strings.TrimSpace(string(body)))
-		m.setError(errMsg)
-		return SelfUpdateInfo{CurrentVersion: cur, CheckedAt: now}, errors.New(errMsg)
+		return SelfUpdateInfo{}, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
 	}
 
 	var rel struct {
@@ -180,8 +242,7 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		m.setError("解析发布信息失败：" + err.Error())
-		return SelfUpdateInfo{CurrentVersion: cur, CheckedAt: now}, err
+		return SelfUpdateInfo{}, err
 	}
 
 	latest := normalizeVer(rel.TagName)
@@ -262,11 +323,10 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 
 	noRedirect := *baseClient
 	noRedirect.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
-		// 若遇到仓库改名等 301/302（还没跳到 /releases/tag/），继续跟随最多 3 跳；一跳到 /releases/tag/ 立即停止免拉整页 HTML
 		if nextReq != nil && strings.Contains(nextReq.URL.Path, "/releases/tag/") {
 			return http.ErrUseLastResponse
 		}
-		if len(via) >= 3 {
+		if len(via) >= 4 {
 			return http.ErrUseLastResponse
 		}
 		return nil
@@ -301,7 +361,6 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 		releaseURL = webBase + releaseURL
 	}
 
-	// 从零限流直链拉取 SHA256SUMS.txt，自动匹配当前架构的 .exe 文件名与 SHA-256
 	assetName := fmt.Sprintf("AppSync-%s-windows-amd64.exe", tag)
 	expectedSHA := ""
 	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, tag)
@@ -430,26 +489,30 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 	oldPath := exePath + ".old"
 	_ = os.Remove(newPath)
 
-	// 1. 流式下载新版本可执行文件（自动跟随 GitHub 302 重定向与 Windows 系统代理，断流自动重试 1 次）
+	// 1. 流式下载新版本可执行文件（自动在系统代理与直连之间回退重试）
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
-	client := newProxyAwareHTTPClient(6 * time.Minute)
+	attempts := m.buildAttemptClients(6 * time.Minute)
 	var downloaded int64
 	var actualSHA string
 	var dlErr error
-	for attempt := 1; attempt <= 2; attempt++ {
-		if attempt > 1 {
-			m.updateStage("downloading", 5, fmt.Sprintf("下载遇到网络波动，正在自动重试 AppSync v%s...", info.LatestVersion))
-			time.Sleep(1200 * time.Millisecond)
+	var detectedProxy string
+	for idx, att := range attempts {
+		if att.proxyAddr != "" {
+			detectedProxy = att.proxyAddr
 		}
-		downloaded, actualSHA, dlErr = m.downloadUpdateFile(ctx, client, info, ghToken, newPath)
+		if idx > 0 {
+			m.updateStage("downloading", 5, fmt.Sprintf("切换直连通道重试下载 AppSync v%s...", info.LatestVersion))
+			time.Sleep(800 * time.Millisecond)
+		}
+		downloaded, actualSHA, dlErr = m.downloadUpdateFile(ctx, att.client, info, ghToken, newPath)
 		if dlErr == nil {
 			break
 		}
 		_ = os.Remove(newPath)
 	}
 	if dlErr != nil {
-		m.setError("下载更新包失败：" + dlErr.Error())
+		m.setError("下载更新包失败：" + formatFriendlyNetError(dlErr, detectedProxy))
 		return
 	}
 
@@ -480,17 +543,15 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 		return
 	}
 	if err := os.Rename(newPath, exePath); err != nil {
-		// 自动回滚旧版本
 		_ = os.Rename(oldPath, exePath)
 		_ = os.Remove(newPath)
 		m.setError("写入新程序失败，已自动回滚旧版：" + err.Error())
 		return
 	}
 
-	// 4. 分离式延迟拉起新版 AppSync，让旧进程先彻底退出释放托盘图标、WebView2 与 .old 文件锁
+	// 4. 分离式延迟拉起新版 AppSync
 	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在自动重启...", info.LatestVersion))
 	if err := scheduleDetachedRelaunch(exePath); err != nil {
-		// 兜底直接启动
 		cmd := exec.Command(exePath)
 		cmd.Dir = filepath.Dir(exePath)
 		if err2 := cmd.Start(); err2 != nil {
@@ -585,7 +646,6 @@ func (m *Manager) downloadUpdateFile(ctx context.Context, client *http.Client, i
 	return downloaded, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// scheduleDetachedRelaunch 在独立隐藏子进程中等待约 1 秒后拉起新版 exe，避免与即将退出的旧进程争抢托盘和 WebView2
 func scheduleDetachedRelaunch(exePath string) error {
 	safeExe := strings.ReplaceAll(exePath, "'", "''")
 	safeDir := strings.ReplaceAll(filepath.Dir(exePath), "'", "''")
@@ -663,7 +723,6 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, targ
 }
 
 func parseSHA256Sums(content, targetAsset string) string {
-	// 去除可能的 UTF-8 BOM
 	content = strings.TrimPrefix(content, "\uFEFF")
 	sc := bufio.NewScanner(strings.NewReader(content))
 	for sc.Scan() {
@@ -737,19 +796,33 @@ func max64(a, b int64) int64 {
 	return b
 }
 
-// newProxyAwareHTTPClient 构造同时支持环境变量代理与 Windows 系统代理（注册表 Internet Settings）的 HTTP 客户端
-func newProxyAwareHTTPClient(timeout time.Duration) *http.Client {
+func isLoopbackHost(host string) bool {
+	h := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func newHTTPClientWithProxy(timeout time.Duration, proxyURL *url.URL) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if req != nil && req.URL != nil && isLoopbackHost(req.URL.Host) {
+			return nil, nil
+		}
 		if u, err := http.ProxyFromEnvironment(req); err == nil && u != nil {
 			return u, nil
 		}
-		return readWindowsSystemProxy()
+		return proxyURL, nil
 	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+func newDirectHTTPClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &http.Client{Timeout: timeout, Transport: tr}
 }
 
 func readWindowsSystemProxy() (*url.URL, error) {
@@ -766,19 +839,82 @@ func readWindowsSystemProxy() (*url.URL, error) {
 	if err != nil || strings.TrimSpace(srv) == "" {
 		return nil, nil
 	}
-	srv = strings.TrimSpace(srv)
-	// 处理多协议格式如 "http=127.0.0.1:10808;https=127.0.0.1:10808"
+	return parseWindowsProxyServer(srv)
+}
+
+// parseWindowsProxyServer 兼容 Windows 注册表所有 ProxyServer 格式（含单地址、多协议与 socks=）
+func parseWindowsProxyServer(raw string) (*url.URL, error) {
+	srv := strings.TrimSpace(raw)
+	if srv == "" {
+		return nil, nil
+	}
 	if strings.Contains(srv, "=") {
+		var httpsVal, httpVal, socksVal string
 		for _, part := range strings.Split(srv, ";") {
 			kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
-			if len(kv) == 2 && (strings.EqualFold(kv[0], "https") || strings.EqualFold(kv[0], "http")) {
-				srv = strings.TrimSpace(kv[1])
-				break
+			if len(kv) != 2 {
+				continue
 			}
+			k := strings.ToLower(strings.TrimSpace(kv[0]))
+			v := strings.TrimSpace(kv[1])
+			if v == "" {
+				continue
+			}
+			switch k {
+			case "https":
+				httpsVal = v
+			case "http":
+				httpVal = v
+			case "socks", "socks5":
+				socksVal = v
+			}
+		}
+		switch {
+		case httpsVal != "":
+			srv = httpsVal
+		case httpVal != "":
+			srv = httpVal
+		case socksVal != "":
+			if !strings.Contains(socksVal, "://") {
+				srv = "socks5://" + socksVal
+			} else {
+				srv = socksVal
+			}
+		default:
+			return nil, nil
 		}
 	}
 	if !strings.Contains(srv, "://") {
 		srv = "http://" + srv
 	}
-	return url.Parse(srv)
+	u, err := url.Parse(srv)
+	if err != nil || u.Host == "" {
+		return nil, err
+	}
+	return u, nil
+}
+
+// formatFriendlyNetError 将 Go 底层网络报错转换为清晰易懂的中文诊断
+func formatFriendlyNetError(err error, proxyAddr string) string {
+	if err == nil {
+		return "无法连接 GitHub Releases，请稍后重试。"
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "proxyconnect") || (proxyAddr != "" && (strings.Contains(low, "connection refused") || strings.Contains(low, "actively refused"))):
+		return fmt.Sprintf("检测到系统代理（%s）未响应，自动切换直连 GitHub 也未能连通。请确认代理软件已启动，或点击下方「GitHub 发布页」用浏览器下载。", proxyAddr)
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded"):
+		if proxyAddr != "" {
+			return fmt.Sprintf("连接 GitHub 超时（已尝试系统代理 %s 与直连通道）。请检查网络或代理节点，也可点击下方「GitHub 发布页」手动获取。", proxyAddr)
+		}
+		return "连接 GitHub 超时（当前未检测到系统代理）。国内直连 GitHub 偶发受阻，建议开启代理后重试，或点击下方「GitHub 发布页」用浏览器下载。"
+	case strings.Contains(low, "eof") || strings.Contains(low, "reset by peer") || strings.Contains(low, "wsarecv") || strings.Contains(low, "tls"):
+		return "与 GitHub 的加密连接被重置（当前网络可能干扰直连 GitHub）。建议开启代理后重试，或点击下方「GitHub 发布页」查看。"
+	case strings.Contains(low, "no such host"):
+		return "无法解析 GitHub 域名（DNS 异常或设备未联网），请检查网络连接后重试。"
+	case strings.Contains(low, "http 403") || strings.Contains(low, "http 429"):
+		return "GitHub 访问频率受限（HTTP 403/429），请稍后重试或在「偏好设置」填写可选 GitHub Token。"
+	default:
+		return "无法连接 GitHub 检查更新，请检查网络或代理设置后重试，也可直接点击下方「GitHub 发布页」查看。"
+	}
 }

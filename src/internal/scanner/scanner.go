@@ -197,8 +197,15 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		exeLow := strings.ToLower(c.ExePath)
 		pe := peMap[exeLow]
 
-		// 过滤 Windows 自带附件（IE / WordPad / WMP）以及 PE 产品名暴露出的卸载/更新辅助程序
+		// 过滤 AppSync 自身（避免出现在被管理的第三方软件清单中）
+		if isSelfApp(c.Name, c.ExePath, pe.ProductName) {
+			continue
+		}
+		// 过滤 Windows 自带附件（IE / WordPad / WMP）以及 PE 产品名暴露出的卸载/更新辅助程序、驱动安装器
 		if c.InstallKind == model.InstallKindPortable && (isOSBuiltin(c.Name, pe.ProductName) || isUninstallerOrHelper(c.ExePath, pe.ProductName)) {
+			continue
+		}
+		if noiseNameRe.MatchString(pe.ProductName) {
 			continue
 		}
 
@@ -476,6 +483,22 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			Apps:          allEntries,
 		},
 	}, localMetaMap
+}
+
+func isSelfApp(name, exePath, peProduct string) bool {
+	if selfExe, err := os.Executable(); err == nil && selfExe != "" && exePath != "" {
+		if strings.EqualFold(filepath.Clean(selfExe), filepath.Clean(exePath)) {
+			return true
+		}
+	}
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(exePath)))
+	if base == "appsync.exe" || strings.HasPrefix(base, "appsync-v") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(name), "appsync") || strings.EqualFold(strings.TrimSpace(peProduct), "appsync") {
+		return true
+	}
+	return false
 }
 
 func isOSBuiltin(name, peProduct string) bool {

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -60,6 +61,7 @@ type Manager struct {
 	apiBase string
 	webBase string
 	repo    string
+	proxyFn func() (*url.URL, error)
 	state   SelfUpdateState
 	last    *SelfUpdateInfo
 }
@@ -69,6 +71,7 @@ func NewManager() *Manager {
 		apiBase: "https://api.github.com",
 		webBase: "https://github.com",
 		repo:    DefaultRepo,
+		proxyFn: readMacSystemProxy,
 		state:   SelfUpdateState{Stage: "idle"},
 	}
 }
@@ -114,15 +117,78 @@ func findRunningAppBundle() string {
 	return ""
 }
 
+type namedClient struct {
+	label     string
+	proxyAddr string
+	client    *http.Client
+}
+
+func (m *Manager) buildAttemptClients(timeout time.Duration) []namedClient {
+	m.mu.RLock()
+	pfn := m.proxyFn
+	m.mu.RUnlock()
+
+	var proxyURL *url.URL
+	if pfn != nil {
+		if u, err := pfn(); err == nil && u != nil {
+			proxyURL = u
+		}
+	}
+	out := make([]namedClient, 0, 2)
+	if proxyURL != nil {
+		out = append(out, namedClient{
+			label:     "proxy",
+			proxyAddr: proxyURL.Host,
+			client:    newHTTPClientWithProxy(timeout, proxyURL),
+		})
+	}
+	out = append(out, namedClient{
+		label:  "direct",
+		client: newDirectHTTPClient(timeout),
+	})
+	return out
+}
+
 func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, error) {
 	now := model.NowRFC3339()
 	cur := m.GetCurrentVersion()
-	m.mu.RLock()
+	m.mu.Lock()
+	if m.state.Stage != "downloading" && m.state.Stage != "verifying" && m.state.Stage != "applying" {
+		m.state = SelfUpdateState{Stage: "checking", Message: "正在检查 AppSync 新版本..."}
+	}
 	apiBase := m.apiBase
 	repo := m.repo
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
-	client := newMacProxyAwareClient(18 * time.Second)
+	releasesPage := fmt.Sprintf("https://github.com/%s/releases", repo)
+	attempts := m.buildAttemptClients(9 * time.Second)
+	var lastErr error
+	var detectedProxy string
+	for _, att := range attempts {
+		if att.proxyAddr != "" {
+			detectedProxy = att.proxyAddr
+		}
+		info, err := m.checkWithClient(ctx, att.client, apiBase, repo, cur, now, ghToken)
+		if err == nil {
+			return info, nil
+		}
+		lastErr = err
+	}
+
+	friendly := formatFriendlyNetError(lastErr, detectedProxy)
+	failInfo := SelfUpdateInfo{
+		CurrentVersion: cur,
+		ReleaseURL:     releasesPage,
+		CheckedAt:      now,
+		Note:           friendly,
+	}
+	m.mu.Lock()
+	m.state = SelfUpdateState{Stage: "error", Message: friendly, Error: friendly, Info: &failInfo}
+	m.mu.Unlock()
+	return failInfo, errors.New(friendly)
+}
+
+func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiBase, repo, cur, now, ghToken string) (SelfUpdateInfo, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(apiBase, "/"), repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -139,7 +205,7 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil {
 			return fb, nil
 		}
-		return SelfUpdateInfo{CurrentVersion: cur, CheckedAt: now}, err
+		return SelfUpdateInfo{}, err
 	}
 	defer resp.Body.Close()
 
@@ -162,7 +228,7 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil {
 			return fb, nil
 		}
-		return SelfUpdateInfo{CurrentVersion: cur, CheckedAt: now}, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
+		return SelfUpdateInfo{}, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
 	}
 
 	var rel struct {
@@ -179,11 +245,11 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return SelfUpdateInfo{CurrentVersion: cur, CheckedAt: now}, err
+		return SelfUpdateInfo{}, err
 	}
 
 	latest := normalizeVer(rel.TagName)
-	archKey := "darwin-" + runtime.GOARCH // darwin-arm64 或 darwin-amd64
+	archKey := "darwin-" + runtime.GOARCH
 	var assetName, assetURL, assetDigest, sumsURL string
 	var assetSize int64
 	for _, a := range rel.Assets {
@@ -252,7 +318,7 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 		if nextReq != nil && strings.Contains(nextReq.URL.Path, "/releases/tag/") {
 			return http.ErrUseLastResponse
 		}
-		if len(via) >= 3 {
+		if len(via) >= 4 {
 			return http.ErrUseLastResponse
 		}
 		return nil
@@ -371,18 +437,33 @@ func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQ
 	zipPath := filepath.Join(tmpDir, info.AssetName)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
-	if err != nil {
-		m.setError(err.Error())
-		return
+
+	var resp *http.Response
+	var dlErr error
+	var detectedProxy string
+	for idx, att := range m.buildAttemptClients(6 * time.Minute) {
+		if att.proxyAddr != "" {
+			detectedProxy = att.proxyAddr
+		}
+		if idx > 0 {
+			m.setStage("downloading", 5, fmt.Sprintf("切换直连通道重试下载 AppSync v%s...", info.LatestVersion))
+		}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
+		if rErr != nil {
+			dlErr = rErr
+			break
+		}
+		req.Header.Set("User-Agent", "AppSync-macOS-SelfUpdater")
+		if ghToken != "" {
+			req.Header.Set("Authorization", "Bearer "+ghToken)
+		}
+		resp, dlErr = att.client.Do(req)
+		if dlErr == nil {
+			break
+		}
 	}
-	req.Header.Set("User-Agent", "AppSync-macOS-SelfUpdater")
-	if ghToken != "" {
-		req.Header.Set("Authorization", "Bearer "+ghToken)
-	}
-	resp, err := newMacProxyAwareClient(6 * time.Minute).Do(req)
-	if err != nil {
-		m.setError("下载更新包失败：" + err.Error())
+	if dlErr != nil {
+		m.setError("下载更新包失败：" + formatFriendlyNetError(dlErr, detectedProxy))
 		return
 	}
 	defer resp.Body.Close()
@@ -480,14 +561,32 @@ func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQ
 	}
 }
 
-func newMacProxyAwareClient(timeout time.Duration) *http.Client {
+func isLoopbackHost(host string) bool {
+	h := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func newHTTPClientWithProxy(timeout time.Duration, proxyURL *url.URL) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if req != nil && req.URL != nil && isLoopbackHost(req.URL.Host) {
+			return nil, nil
+		}
 		if u, err := http.ProxyFromEnvironment(req); err == nil && u != nil {
 			return u, nil
 		}
-		return readMacSystemProxy()
+		return proxyURL, nil
 	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+func newDirectHTTPClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
 	return &http.Client{Timeout: timeout, Transport: tr}
 }
 
@@ -511,7 +610,27 @@ func readMacSystemProxy() (*url.URL, error) {
 	if kv["HTTPEnable"] == "1" && kv["HTTPProxy"] != "" && kv["HTTPPort"] != "" {
 		return url.Parse(fmt.Sprintf("http://%s:%s", kv["HTTPProxy"], kv["HTTPPort"]))
 	}
+	if kv["SOCKSEnable"] == "1" && kv["SOCKSProxy"] != "" && kv["SOCKSPort"] != "" {
+		return url.Parse(fmt.Sprintf("socks5://%s:%s", kv["SOCKSProxy"], kv["SOCKSPort"]))
+	}
 	return nil, nil
+}
+
+func formatFriendlyNetError(err error, proxyAddr string) string {
+	if err == nil {
+		return "无法连接 GitHub Releases，请稍后重试。"
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "proxyconnect") || (proxyAddr != "" && strings.Contains(low, "connection refused")):
+		return fmt.Sprintf("检测到系统代理（%s）未响应，自动切换直连 GitHub 也未能连通。请确认代理已启动，或点击下方「GitHub 发布页」用浏览器下载。", proxyAddr)
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded"):
+		return "连接 GitHub 超时，建议开启代理后重试，或点击下方「GitHub 发布页」手动下载。"
+	case strings.Contains(low, "eof") || strings.Contains(low, "reset by peer") || strings.Contains(low, "tls"):
+		return "与 GitHub 的加密连接被重置，建议开启代理后重试，或点击下方「GitHub 发布页」查看。"
+	default:
+		return "无法连接 GitHub 检查更新，请检查网络或代理设置后重试。"
+	}
 }
 
 func (m *Manager) setStage(stage string, pct int, msg string) {

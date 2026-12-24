@@ -67,6 +67,9 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			if !item.IsDir() || !strings.HasSuffix(strings.ToLower(item.Name()), ".app") {
 				continue
 			}
+			if strings.EqualFold(item.Name(), "AppSync.app") {
+				continue
+			}
 			appPath := filepath.Join(root, item.Name())
 			lowPath := strings.ToLower(appPath)
 			if seenBundle[lowPath] {

@@ -167,6 +167,17 @@ export function SelfUpdateModal({
                 </div>
               )}
             </>
+          ) : stage === "error" ? (
+            <div
+              className="rounded-[13px] border p-3.5 text-[11.5px] leading-relaxed"
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-hairline)",
+                color: "var(--ink-secondary)",
+              }}
+            >
+              如果当前网络暂时无法直连 GitHub，可以开启代理后点击「重新检查」，或直接点左下角「GitHub 发布页」用浏览器下载最新安装包。
+            </div>
           ) : (
             <div
               className="flex items-center gap-3 rounded-[14px] p-4"
@@ -178,7 +189,7 @@ export function SelfUpdateModal({
                   当前已是最新版（v{info?.currentVersion || appVersion}）
                 </div>
                 <p className="mt-0.5 text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                  {info?.note || "每次启动时会自动静默检查 AppSync 客户端新版本，绝不打扰日常使用。"}
+                  {info?.note || "仅在启动时静默检查一次（后台每 24 小时复查一次），绝不打扰日常使用。"}
                 </p>
               </div>
             </div>
@@ -190,19 +201,17 @@ export function SelfUpdateModal({
           className="flex items-center justify-between border-t px-5 py-3.5"
           style={{ borderColor: "var(--border-hairline)" }}
         >
-          {info?.releaseUrl ? (
-            <button
-              type="button"
-              onClick={() => void Browser.OpenURL(info.releaseUrl!).catch(() => {})}
-              className="apple-press inline-flex items-center gap-1 text-[11.5px] font-medium"
-              style={{ color: "var(--ink-secondary)" }}
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              GitHub 发布页
-            </button>
-          ) : (
-            <span />
-          )}
+          <button
+            type="button"
+            onClick={() =>
+              void Browser.OpenURL(info?.releaseUrl || "https://github.com/c-mikey/appsync/releases").catch(() => {})
+            }
+            className="apple-press inline-flex items-center gap-1 text-[11.5px] font-medium"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            GitHub 发布页
+          </button>
 
           <div className="flex items-center gap-2">
             {!busy && (

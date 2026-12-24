@@ -100,7 +100,7 @@ export function WelcomeGuideSheet({
                   1. 30 秒连上另一台电脑，缺啥补啥
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  在两台电脑都打开 AppSync，点底部「配对码」即可互连（同 Wi-Fi 自动局域网直传绿色软件，跨网用加密配对码，无需注册账号）。
+                  在两台电脑都打开 AppSync，点顶部「配对另一台电脑」即可互连（同 Wi-Fi 自动局域网直传绿色软件，跨网用加密配对码，无需注册账号）。
                 </p>
               </div>
             </div>
@@ -174,7 +174,7 @@ export function WelcomeGuideSheet({
                 </div>
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>· 我的软件清单和密钥会被上传到作者服务器吗？</strong>
-                  <div>绝对不会。本项目零中心服务器，API Key / Token 仅用 Windows 本地加密保存在本机，配对码跨网同步全程端到端加密。</div>
+                  <div>绝对不会。本项目零中心服务器，API Key / Token 仅用系统本地硬件加密保存在本机，配对码跨网同步全程端到端加密。</div>
                 </div>
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>· 以后在哪里重新打开这份指引？</strong>

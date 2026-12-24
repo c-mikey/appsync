@@ -8,12 +8,14 @@ import {
   HardDrive,
   Loader2,
   RefreshCw,
+  Sparkles,
   Terminal,
   Wifi,
   WifiOff,
   X,
   Zap,
 } from "lucide-react";
+import appIconImg from "../assets/appicon.png";
 import type {
   AIHealthStatus,
   APIPreset,
@@ -112,6 +114,92 @@ export function SettingsSheet(p: Props) {
 
         {/* Scrollable Body */}
         <form onSubmit={p.onSave} className="flex-1 space-y-5 overflow-auto p-6 text-xs">
+          {/* 0. AppSync 客户端版本与更新（醒目专属卡片） */}
+          <section
+            className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border p-4"
+            style={{
+              background: p.selfUpdateInfo?.hasUpdate ? "var(--accent-soft)" : "var(--bg-surface-alt)",
+              borderColor: p.selfUpdateInfo?.hasUpdate ? "var(--accent)" : "var(--border-hairline)",
+            }}
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <img
+                src={appIconImg}
+                alt="AppSync"
+                className="h-10 w-10 shrink-0 rounded-[10px] shadow-sm"
+                draggable={false}
+              />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13.5px] font-semibold tracking-tight" style={{ color: "var(--ink-primary)" }}>
+                    AppSync 客户端
+                  </span>
+                  <span
+                    className="rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold"
+                    style={{ background: "var(--bg-surface)", color: "var(--ink-secondary)" }}
+                  >
+                    v{p.appVersion}
+                  </span>
+                  {p.selfUpdateInfo?.hasUpdate ? (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-white"
+                      style={{ background: "var(--accent)" }}
+                    >
+                      <Sparkles className="h-2.5 w-2.5" />
+                      发现新版 v{p.selfUpdateInfo.latestVersion}
+                    </span>
+                  ) : p.selfUpdateInfo && !p.selfUpdateInfo.hasUpdate && p.selfUpdateInfo.latestVersion ? (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                      style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+                    >
+                      <CheckCircle2 className="h-2.5 w-2.5" />
+                      已是最新版本
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                  {p.selfUpdateInfo?.hasUpdate
+                    ? `新版本 v${p.selfUpdateInfo.latestVersion} 已就绪，支持一键校验并原地重启升级`
+                    : "启动时静默检查一次 · 后台每 24 小时复查 · 支持完整校验后原地升级"}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              {p.selfUpdateInfo?.hasUpdate ? (
+                <button
+                  type="button"
+                  onClick={p.onOpenSelfUpdateModal}
+                  className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white shadow-sm"
+                  style={{ background: "var(--accent)" }}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  立即更新 v{p.selfUpdateInfo.latestVersion}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={p.onCheckSelfUpdate}
+                  disabled={p.checkingSelfUpdate}
+                  className="apple-press inline-flex items-center gap-1.5 rounded-full border px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                  style={{
+                    background: "var(--bg-surface)",
+                    borderColor: "var(--border-strong)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  {p.checkingSelfUpdate ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: "var(--accent)" }} />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                  )}
+                  {p.checkingSelfUpdate ? "检查更新中..." : "检查客户端更新"}
+                </button>
+              )}
+            </div>
+          </section>
+
           {/* 1. AI 引擎选择与真实连测 */}
           <section className="space-y-3">
             <div className="flex items-center justify-between">
@@ -491,36 +579,9 @@ export function SettingsSheet(p: Props) {
             style={{ borderColor: "var(--border-hairline)" }}
           >
             <div className="flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-              <span className="inline-flex items-center gap-1.5 font-mono">
-                AppSync v{p.appVersion}
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  p.selfUpdateInfo?.hasUpdate ? p.onOpenSelfUpdateModal() : p.onCheckSelfUpdate()
-                }
-                disabled={p.checkingSelfUpdate}
-                className="apple-press inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] font-semibold disabled:opacity-50"
-                style={{
-                  background: p.selfUpdateInfo?.hasUpdate ? "var(--accent-soft)" : "var(--bg-surface-alt)",
-                  color: p.selfUpdateInfo?.hasUpdate ? "var(--accent)" : "var(--ink-secondary)",
-                }}
-                title="检查 AppSync 客户端本体是否有新版本可更新"
-              >
-                {p.checkingSelfUpdate ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Download className="h-3 w-3" />
-                )}
-                {p.checkingSelfUpdate
-                  ? "检查更新中..."
-                  : p.selfUpdateInfo?.hasUpdate
-                  ? `客户端新版 v${p.selfUpdateInfo.latestVersion} · 去更新`
-                  : "检查客户端更新"}
-              </button>
-              <span className="inline-flex items-center gap-1 opacity-75" title={p.cfg?.dataDir}>
-                <HardDrive className="h-3 w-3" />
-                <span className="max-w-[140px] truncate">{p.cfg?.dataDir}</span>
+              <span className="inline-flex items-center gap-1.5 opacity-80" title={p.cfg?.dataDir}>
+                <HardDrive className="h-3.5 w-3.5" />
+                <span className="max-w-[260px] truncate">{p.cfg?.dataDir}</span>
               </span>
             </div>
             <div className="flex items-center gap-2">
