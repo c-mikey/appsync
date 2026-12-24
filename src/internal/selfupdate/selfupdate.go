@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
@@ -129,6 +130,10 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 
 	resp, err := client.Do(req)
 	if err != nil {
+		// 若 api.github.com 直连超时或被干扰，也自动尝试零限流 github.com/releases/latest 通道
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil {
+			return fb, nil
+		}
 		m.setError("连接 GitHub 检查更新失败：" + err.Error())
 		return SelfUpdateInfo{
 			CurrentVersion: cur,
@@ -418,29 +423,100 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 	oldPath := exePath + ".old"
 	_ = os.Remove(newPath)
 
-	// 1. 流式下载新版本可执行文件（自动跟随 GitHub 302 重定向与 Windows 系统代理）
+	// 1. 流式下载新版本可执行文件（自动跟随 GitHub 302 重定向与 Windows 系统代理，断流自动重试 1 次）
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	client := newProxyAwareHTTPClient(6 * time.Minute)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
-	if err != nil {
-		m.setError("构造下载请求失败：" + err.Error())
+	var downloaded int64
+	var actualSHA string
+	var dlErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt > 1 {
+			m.updateStage("downloading", 5, fmt.Sprintf("下载遇到网络波动，正在自动重试 AppSync v%s...", info.LatestVersion))
+			time.Sleep(1200 * time.Millisecond)
+		}
+		downloaded, actualSHA, dlErr = m.downloadUpdateFile(ctx, client, info, ghToken, newPath)
+		if dlErr == nil {
+			break
+		}
+		_ = os.Remove(newPath)
+	}
+	if dlErr != nil {
+		m.setError("下载更新包失败：" + dlErr.Error())
 		return
 	}
+
+	// 2. 完整性校验（PE MZ 文件头 + 合理体积 + SHA-256）
+	m.updateStage("verifying", 92, "正在校验安装包完整性和 SHA-256 哈希...")
+	if downloaded < 1<<20 {
+		_ = os.Remove(newPath)
+		m.setError("下载文件体积异常（不足 1MB），已出于安全中止更新")
+		return
+	}
+	if !hasPEHeader(newPath) {
+		_ = os.Remove(newPath)
+		m.setError("下载文件不是有效的 Windows 可执行程序，已中止更新")
+		return
+	}
+	if info.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
+		_ = os.Remove(newPath)
+		m.setError("SHA-256 校验不匹配，下载包可能损坏，已拒绝替换")
+		return
+	}
+
+	// 3. Windows 运行中 .exe 原子替换（先将自身重命名为 .old，再将 .new 移入原路径）
+	m.updateStage("applying", 96, "校验通过，正在原地替换程序文件...")
+	_ = os.Remove(oldPath)
+	if err := os.Rename(exePath, oldPath); err != nil {
+		_ = os.Remove(newPath)
+		m.setError("替换旧程序失败（请检查杀软拦截或目录权限）：" + err.Error())
+		return
+	}
+	if err := os.Rename(newPath, exePath); err != nil {
+		// 自动回滚旧版本
+		_ = os.Rename(oldPath, exePath)
+		_ = os.Remove(newPath)
+		m.setError("写入新程序失败，已自动回滚旧版：" + err.Error())
+		return
+	}
+
+	// 4. 分离式延迟拉起新版 AppSync，让旧进程先彻底退出释放托盘图标、WebView2 与 .old 文件锁
+	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在自动重启...", info.LatestVersion))
+	if err := scheduleDetachedRelaunch(exePath); err != nil {
+		// 兜底直接启动
+		cmd := exec.Command(exePath)
+		cmd.Dir = filepath.Dir(exePath)
+		if err2 := cmd.Start(); err2 != nil {
+			m.setError("新版本已替换成功，但自动拉起失败，请手动双击打开 appsync.exe：" + err2.Error())
+			return
+		}
+	}
+	time.Sleep(450 * time.Millisecond)
+	if onReadyToQuit != nil {
+		onReadyToQuit()
+	} else {
+		os.Exit(0)
+	}
+}
+
+func (m *Manager) downloadUpdateFile(ctx context.Context, client *http.Client, info SelfUpdateInfo, ghToken, newPath string) (int64, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
+	if err != nil {
+		return 0, "", err
+	}
 	req.Header.Set("User-Agent", "AppSync-SelfUpdater/"+info.CurrentVersion)
+	req.Header.Set("Accept", "application/octet-stream")
 	if strings.TrimSpace(ghToken) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(ghToken))
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		m.setError("下载更新包失败：" + err.Error())
-		return
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		m.setError(fmt.Sprintf("下载更新包失败：HTTP %d", resp.StatusCode))
-		return
+		return 0, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	total := resp.ContentLength
@@ -450,8 +526,7 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 
 	outFile, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
-		m.setError("写入更新文件失败（请确认所在目录有写权限）：" + err.Error())
-		return
+		return 0, "", fmt.Errorf("写入更新文件失败（请确认所在目录有写权限）: %w", err)
 	}
 
 	hasher := sha256.New()
@@ -463,9 +538,7 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 		if n > 0 {
 			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
 				outFile.Close()
-				_ = os.Remove(newPath)
-				m.setError("保存更新文件出错：" + wErr.Error())
-				return
+				return 0, "", wErr
 			}
 			_, _ = hasher.Write(buf[:n])
 			downloaded += int64(n)
@@ -496,66 +569,26 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 		}
 		if rErr != nil {
 			outFile.Close()
-			_ = os.Remove(newPath)
-			m.setError("下载中断：" + rErr.Error())
-			return
+			return 0, "", rErr
 		}
 	}
 	if err := outFile.Close(); err != nil {
-		_ = os.Remove(newPath)
-		m.setError("关闭下载文件失败：" + err.Error())
-		return
+		return 0, "", err
 	}
+	return downloaded, hex.EncodeToString(hasher.Sum(nil)), nil
+}
 
-	// 2. 完整性校验（PE MZ 文件头 + 合理体积 + SHA-256）
-	m.updateStage("verifying", 92, "正在校验安装包完整性和 SHA-256 哈希...")
-	if downloaded < 1<<20 {
-		_ = os.Remove(newPath)
-		m.setError("下载文件体积异常（不足 1MB），已出于安全中止更新")
-		return
+// scheduleDetachedRelaunch 在独立隐藏子进程中等待约 1 秒后拉起新版 exe，避免与即将退出的旧进程争抢托盘和 WebView2
+func scheduleDetachedRelaunch(exePath string) error {
+	safeExe := strings.ReplaceAll(exePath, "'", "''")
+	safeDir := strings.ReplaceAll(filepath.Dir(exePath), "'", "''")
+	ps := fmt.Sprintf("Start-Sleep -Milliseconds 1100; Start-Process -FilePath '%s' -WorkingDirectory '%s'", safeExe, safeDir)
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
 	}
-	if !hasPEHeader(newPath) {
-		_ = os.Remove(newPath)
-		m.setError("下载文件不是有效的 Windows 可执行程序，已中止更新")
-		return
-	}
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if info.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
-		_ = os.Remove(newPath)
-		m.setError("SHA-256 校验不匹配，下载包可能损坏，已拒绝替换")
-		return
-	}
-
-	// 3. Windows 运行中 .exe 原子替换（先将自身重命名为 .old，再将 .new 移入原路径）
-	m.updateStage("applying", 96, "校验通过，正在原地替换程序文件...")
-	_ = os.Remove(oldPath)
-	if err := os.Rename(exePath, oldPath); err != nil {
-		_ = os.Remove(newPath)
-		m.setError("替换旧程序失败（请检查杀软拦截或目录权限）：" + err.Error())
-		return
-	}
-	if err := os.Rename(newPath, exePath); err != nil {
-		// 自动回滚旧版本
-		_ = os.Rename(oldPath, exePath)
-		_ = os.Remove(newPath)
-		m.setError("写入新程序失败，已自动回滚旧版：" + err.Error())
-		return
-	}
-
-	// 4. 启动新版 AppSync 并退出当前旧进程
-	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在自动重启...", info.LatestVersion))
-	cmd := exec.Command(exePath)
-	cmd.Dir = filepath.Dir(exePath)
-	if err := cmd.Start(); err != nil {
-		m.setError("新版本已替换成功，但自动拉起失败，请手动双击打开 appsync.exe：" + err.Error())
-		return
-	}
-	time.Sleep(650 * time.Millisecond)
-	if onReadyToQuit != nil {
-		onReadyToQuit()
-	} else {
-		os.Exit(0)
-	}
+	return cmd.Start()
 }
 
 func (m *Manager) setUpToDate(info SelfUpdateInfo) {

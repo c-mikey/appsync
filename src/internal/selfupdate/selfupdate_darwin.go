@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,7 +122,7 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 	repo := m.repo
 	m.mu.RUnlock()
 
-	client := &http.Client{Timeout: 18 * time.Second}
+	client := newMacProxyAwareClient(18 * time.Second)
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(apiBase, "/"), repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -135,6 +136,9 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil {
+			return fb, nil
+		}
 		return SelfUpdateInfo{CurrentVersion: cur, CheckedAt: now}, err
 	}
 	defer resp.Body.Close()
@@ -370,7 +374,7 @@ func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQ
 	if ghToken != "" {
 		req.Header.Set("Authorization", "Bearer "+ghToken)
 	}
-	resp, err := (&http.Client{Timeout: 6 * time.Minute}).Do(req)
+	resp, err := newMacProxyAwareClient(6 * time.Minute).Do(req)
 	if err != nil {
 		m.setError("下载更新包失败：" + err.Error())
 		return
@@ -461,13 +465,47 @@ func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQ
 	}
 
 	m.setStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在重新打开...", info.LatestVersion))
-	_ = exec.Command("open", "-n", appBundle).Start()
-	time.Sleep(650 * time.Millisecond)
+	_ = exec.Command("/bin/sh", "-c", `sleep 1; open -n "$1"`, "_", appBundle).Start()
+	time.Sleep(450 * time.Millisecond)
 	if onReadyToQuit != nil {
 		onReadyToQuit()
 	} else {
 		os.Exit(0)
 	}
+}
+
+func newMacProxyAwareClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if u, err := http.ProxyFromEnvironment(req); err == nil && u != nil {
+			return u, nil
+		}
+		return readMacSystemProxy()
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+func readMacSystemProxy() (*url.URL, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "scutil", "--proxy").Output()
+	if err != nil {
+		return nil, nil
+	}
+	kv := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), ":", 2)
+		if len(parts) == 2 {
+			kv[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		}
+	}
+	if kv["HTTPSEnable"] == "1" && kv["HTTPSProxy"] != "" && kv["HTTPSPort"] != "" {
+		return url.Parse(fmt.Sprintf("http://%s:%s", kv["HTTPSProxy"], kv["HTTPSPort"]))
+	}
+	if kv["HTTPEnable"] == "1" && kv["HTTPProxy"] != "" && kv["HTTPPort"] != "" {
+		return url.Parse(fmt.Sprintf("http://%s:%s", kv["HTTPProxy"], kv["HTTPPort"]))
+	}
+	return nil, nil
 }
 
 func (m *Manager) setStage(stage string, pct int, msg string) {
