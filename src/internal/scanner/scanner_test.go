@@ -14,6 +14,24 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 )
 
+func TestDetectAppUpdaterPedigreeNSH(t *testing.T) {
+	tmp := t.TempDir()
+	exe := filepath.Join(tmp, "Sip.exe")
+	_ = os.WriteFile(exe, []byte("stub"), 0o644)
+	nshDir := filepath.Join(tmp, "nsh", "assets")
+	if err := os.MkdirAll(nshDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := `{"id":"ai.qiaomu.sip","version":"0.4.7","name":"Sip","github":"joeseesun/sip","channels":{"beta":"https://github.com/joeseesun/sip/releases/download/beta/latest.json"}}`
+	if err := os.WriteFile(filepath.Join(nshDir, "nsh-updater.json"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := DetectAppUpdaterPedigree(exe)
+	if got == nil || got.GitHubRepo != "joeseesun/sip" {
+		t.Fatalf("expected github repo joeseesun/sip, got %+v", got)
+	}
+}
+
 func TestUninstallerAndHelperFiltering(t *testing.T) {
 	shouldFilter := [][2]string{
 		{`C:\Program Files (x86)\Tencent\TIM\TIMUninst.exe`, "卸载TIM"},

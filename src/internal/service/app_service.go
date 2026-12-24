@@ -838,6 +838,52 @@ func (s *AppService) StartBatchInstall(remoteMachineID string, appIDs []string) 
 	}
 	ghToken := s.store.DecryptGitHubToken(cfg)
 
+	// 体验增强：如果某个待获取的远程软件没有下载源、没有私有兜底包且当前不是局域网直连，
+	// 但本机已配置可用 AI 引擎，自动现场用 AI 识别一次官网/GitHub/Winget 后直接安装，无需回源电脑重扫！
+	if cfg != nil && len(selected) <= 5 {
+		hasDirectLAN := peerPtr != nil && peerPtr.BaseURL != ""
+		var provider ai.Provider
+		for i := range selected {
+			a := &selected[i]
+			noSource := a.Source.WingetID == "" && a.Source.GitHubRepo == "" && a.Source.HomepageURL == "" && a.Source.DownloadPageURL == ""
+			if !noSource || a.BackupAsset != nil || (hasDirectLAN && a.InstallKind == model.InstallKindPortable) {
+				continue
+			}
+			if provider == nil {
+				p, pErr := s.buildProvider(cfg, cfg.ActiveAIProvider)
+				if pErr != nil {
+					break
+				}
+				provider = p
+			}
+			res, idErr := provider.IdentifyAppSource(context.Background(), ai.IdentifyRequest{
+				DisplayName:   a.DisplayName,
+				Version:       a.Version,
+				Publisher:     a.Publisher,
+				PEProductName: a.PEProductName,
+				SignerSubject: a.SignerSubject,
+				ExeName:       a.ExeName,
+				InstallKind:   string(a.InstallKind),
+			})
+			if idErr == nil && res != nil && res.SafetyLevel != "red" {
+				a.Source.WingetID = res.WingetID
+				a.Source.GitHubRepo = res.GitHubRepo
+				a.Source.HomepageURL = res.HomepageURL
+				a.Source.DownloadPageURL = res.DownloadPageURL
+				a.Source.Confidence = res.Confidence
+				a.Source.ResolvedBy = "ai_ondemand"
+				switch {
+				case res.WingetID != "":
+					a.Source.Kind = "winget"
+				case res.GitHubRepo != "":
+					a.Source.Kind = "github_release"
+				case res.HomepageURL != "" || res.DownloadPageURL != "":
+					a.Source.Kind = "official_web"
+				}
+			}
+		}
+	}
+
 	return s.installMgr.StartBatch(selected, portableRoot, peerPtr, ghToken, func() {
 		// 安装批次结束后自动重新扫描一次本机软件
 		_, _ = s.ScanLocalApps()

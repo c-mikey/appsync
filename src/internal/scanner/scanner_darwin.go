@@ -175,6 +175,26 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[
 			src.Confidence = 0.90
 			src.ResolvedBy = "electron_meta"
 		}
+		// 1.5 现代框架更新清单（如 nsh-updater.json / updater.json）
+		if updMeta := DetectAppUpdaterPedigree(rawExe); updMeta != nil {
+			if updMeta.GitHubRepo != "" {
+				exactSignals = append(exactSignals, "app_updater_github:"+updMeta.GitHubRepo)
+				if src.Kind == "unknown" || src.GitHubRepo == "" {
+					src.Kind = "github_release"
+					src.GitHubRepo = updMeta.GitHubRepo
+					src.Confidence = 0.98
+					src.ResolvedBy = "app_updater_meta"
+				}
+			} else if updMeta.HomepageURL != "" {
+				exactSignals = append(exactSignals, "app_updater_url")
+				if src.Kind == "unknown" {
+					src.Kind = "official_web"
+					src.HomepageURL = updMeta.HomepageURL
+					src.Confidence = 0.92
+					src.ResolvedBy = "app_updater_meta"
+				}
+			}
+		}
 		// 2. Go buildinfo 血统
 		if goMod := DetectGoBuildInfo(rawExe); goMod != "" && strings.Contains(goMod, "/") {
 			exactSignals = append(exactSignals, "go_buildinfo:"+goMod)

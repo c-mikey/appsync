@@ -230,11 +230,13 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 
 		// 身世信息提取
 		var electron *ElectronPedigree
+		var updaterMeta *AppUpdaterPedigree
 		goMod := ""
 		zoneURL := ""
 		msixFamily := ""
 		if c.ExePath != "" {
 			electron = DetectElectronPedigree(c.ExePath)
+			updaterMeta = DetectAppUpdaterPedigree(c.ExePath)
 			goMod = DetectGoBuildInfo(c.ExePath)
 			zoneURL = ReadZoneIdentifierURL(c.ExePath)
 			msixFamily = ExtractMSIXFamily(c.ExePath)
@@ -265,6 +267,25 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 				source.HomepageURL = u
 				source.Confidence = 0.90
 				source.ResolvedBy = "electron_meta"
+			}
+		}
+		if updaterMeta != nil {
+			if updaterMeta.GitHubRepo != "" {
+				exactSignals = append(exactSignals, "app_updater_github:"+updaterMeta.GitHubRepo)
+				if source.Kind == "unknown" || source.GitHubRepo == "" {
+					source.Kind = "github_release"
+					source.GitHubRepo = updaterMeta.GitHubRepo
+					source.Confidence = 0.98
+					source.ResolvedBy = "app_updater_meta"
+				}
+			} else if updaterMeta.HomepageURL != "" {
+				exactSignals = append(exactSignals, "app_updater_url")
+				if source.Kind == "unknown" {
+					source.Kind = "official_web"
+					source.HomepageURL = updaterMeta.HomepageURL
+					source.Confidence = 0.92
+					source.ResolvedBy = "app_updater_meta"
+				}
 			}
 		}
 		if goMod != "" && strings.Contains(goMod, "/") {

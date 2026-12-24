@@ -119,6 +119,119 @@ func DetectElectronPedigree(exePath string) *ElectronPedigree {
 	return nil
 }
 
+// AppUpdaterPedigree 现代桌面框架（NSH / Tauri / 自定义更新器）自带的 JSON 更新配置身世信息
+type AppUpdaterPedigree struct {
+	AppID       string
+	Name        string
+	Version     string
+	GitHubRepo  string
+	HomepageURL string
+	SourceFile  string
+}
+
+// DetectAppUpdaterPedigree 探测同级及常见子目录中的现代更新器清单（如 nsh/assets/nsh-updater.json、updater.json 等）
+func DetectAppUpdaterPedigree(exePath string) *AppUpdaterPedigree {
+	dir := filepath.Dir(exePath)
+	parent := filepath.Dir(dir)
+	cands := []string{
+		filepath.Join(dir, "nsh", "assets", "nsh-updater.json"),
+		filepath.Join(dir, "nsh", "app.json"),
+		filepath.Join(dir, "updater.json"),
+		filepath.Join(dir, "app-update.json"),
+		filepath.Join(dir, "resources", "updater.json"),
+		filepath.Join(parent, "Resources", "nsh", "assets", "nsh-updater.json"),
+		filepath.Join(parent, "Resources", "updater.json"),
+	}
+
+	res := &AppUpdaterPedigree{}
+	found := false
+
+	for _, p := range cands {
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) == 0 || len(raw) > 256*1024 {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) != nil {
+			continue
+		}
+		if res.AppID == "" {
+			if v, ok := obj["id"].(string); ok {
+				res.AppID = strings.TrimSpace(v)
+			}
+		}
+		if res.Name == "" {
+			if v, ok := obj["name"].(string); ok {
+				res.Name = strings.TrimSpace(v)
+			}
+		}
+		if res.Version == "" {
+			if v, ok := obj["version"].(string); ok {
+				res.Version = strings.TrimSpace(v)
+			}
+		}
+		if res.GitHubRepo == "" {
+			if v, ok := obj["github"].(string); ok {
+				v = strings.Trim(strings.TrimSpace(v), "/")
+				if strings.Count(v, "/") == 1 && !strings.Contains(v, " ") {
+					res.GitHubRepo = v
+				} else if repo := extractGitHubRepoFromURL(v); repo != "" {
+					res.GitHubRepo = repo
+				}
+			}
+		}
+		// 检查 homepage / url / repository / channels / endpoints 中的 URL 或 GitHub 仓库
+		for _, k := range []string{"homepage", "url", "repository"} {
+			if s, ok := obj[k].(string); ok && s != "" {
+				if res.GitHubRepo == "" {
+					if repo := extractGitHubRepoFromURL(s); repo != "" {
+						res.GitHubRepo = repo
+					}
+				}
+				if res.HomepageURL == "" && (strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")) {
+					res.HomepageURL = s
+				}
+			}
+		}
+		if ch, ok := obj["channels"].(map[string]any); ok {
+			for _, v := range ch {
+				if s, ok := v.(string); ok && s != "" {
+					if res.GitHubRepo == "" {
+						if repo := extractGitHubRepoFromURL(s); repo != "" {
+							res.GitHubRepo = repo
+						}
+					}
+					if res.HomepageURL == "" && (strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")) {
+						res.HomepageURL = s
+					}
+				}
+			}
+		}
+		if eps, ok := obj["endpoints"].([]any); ok {
+			for _, v := range eps {
+				if s, ok := v.(string); ok && s != "" {
+					if res.GitHubRepo == "" {
+						if repo := extractGitHubRepoFromURL(s); repo != "" {
+							res.GitHubRepo = repo
+						}
+					}
+				}
+			}
+		}
+		if res.GitHubRepo != "" || res.HomepageURL != "" {
+			if res.SourceFile == "" {
+				res.SourceFile = filepath.Base(p)
+			}
+			found = true
+		}
+	}
+
+	if !found {
+		return nil
+	}
+	return res
+}
+
 func matchYAMLField(content, field string) string {
 	re := regexp.MustCompile(`(?m)^\s*` + field + `\s*:\s*['"]?([^'"\r\n]+)`)
 	m := re.FindStringSubmatch(content)
