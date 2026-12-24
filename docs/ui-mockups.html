@@ -1,0 +1,844 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AppSync 视觉风格小样对比（A / B / C）</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    color: var(--foreground, #111827);
+    -webkit-font-smoothing: antialiased;
+  }
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+  .concept-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .concept-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 2px;
+  }
+  .concept-title {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .concept-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--secondary, rgba(120,120,140,0.15));
+    color: var(--muted-foreground, #6b7280);
+  }
+  .concept-desc {
+    font-size: 11.5px;
+    color: var(--muted-foreground, #6b7280);
+  }
+
+  /* Shared Window Frame Structure */
+  .win {
+    width: 100%;
+    border-radius: 14px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  .titlebar {
+    height: 30px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    user-select: none;
+  }
+  .tb-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+  }
+  .tb-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 11px;
+    opacity: 0.6;
+  }
+  .body-grid {
+    display: grid;
+    grid-template-columns: 152px 1fr 196px;
+    min-height: 332px;
+  }
+  .sidebar {
+    padding: 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .nav-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border-radius: 7px;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .nav-item .left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .nav-badge {
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .sb-footer {
+    margin-top: auto;
+    padding: 8px;
+    border-radius: 9px;
+    font-size: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sb-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    display: inline-block;
+    margin-right: 4px;
+  }
+  .btn-sync {
+    width: 100%;
+    border: none;
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-align: center;
+  }
+
+  /* Main Column */
+  .main-col {
+    padding: 12px 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .onboard {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 10px;
+    gap: 8px;
+  }
+  .onboard-steps {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .search-box {
+    flex: 1;
+    padding: 5px 9px;
+    border-radius: 7px;
+    font-size: 10.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .kbd {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 9px;
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  .pill-btn {
+    padding: 5px 8px;
+    border-radius: 7px;
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .app-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .app-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 8px;
+    border-radius: 8px;
+    gap: 8px;
+  }
+  .app-row-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .app-icon {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 11px;
+    color: #fff;
+    flex-shrink: 0;
+  }
+  .app-name {
+    font-weight: 600;
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .app-sub {
+    font-size: 9.5px;
+    opacity: 0.65;
+  }
+  .app-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .ver {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    opacity: 0.75;
+  }
+  .chip {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 999px;
+  }
+
+  /* Inspector Drawer */
+  .inspector {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .insp-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .insp-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 8px;
+    font-size: 9.5px;
+  }
+  .kv {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .kv-k { opacity: 0.6; font-size: 9px; }
+  .kv-v { font-weight: 500; word-break: break-all; }
+  .insp-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: auto;
+  }
+  .act-btn {
+    padding: 5px 8px;
+    border-radius: 7px;
+    font-size: 10px;
+    font-weight: 600;
+    text-align: center;
+  }
+
+  /* =========================================================
+     STYLE A: Windows 11 Fluent Native (Mica Light)
+     ========================================================= */
+  .win-a {
+    background: linear-gradient(135deg, #f3f6fb 0%, #eef2f8 55%, #f5f7fb 100%);
+    color: #1a1f2c;
+    border: 1px solid #d4dce8;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
+  }
+  .win-a .titlebar {
+    background: rgba(255, 255, 255, 0.55);
+    border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  }
+  .win-a .sidebar {
+    background: rgba(246, 248, 252, 0.65);
+    border-right: 1px solid rgba(15, 23, 42, 0.07);
+  }
+  .win-a .nav-item { color: #475569; }
+  .win-a .nav-item.active {
+    background: #ffffff;
+    color: #005fb8;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.07);
+    position: relative;
+  }
+  .win-a .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 7px;
+    bottom: 7px;
+    width: 3px;
+    border-radius: 99px;
+    background: #0067c0;
+  }
+  .win-a .nav-badge { background: #e8eef7; color: #005fb8; }
+  .win-a .sb-footer {
+    background: rgba(255, 255, 255, 0.8);
+    border: 1px solid rgba(15, 23, 42, 0.08);
+  }
+  .win-a .btn-sync { background: #0067c0; color: #fff; }
+  .win-a .onboard {
+    background: rgba(0, 103, 192, 0.07);
+    border: 1px solid rgba(0, 103, 192, 0.16);
+    color: #0f3d75;
+  }
+  .win-a .search-box {
+    background: #ffffff;
+    border: 1px solid #d5dde8;
+    border-bottom: 2px solid #0067c0;
+    color: #64748b;
+  }
+  .win-a .kbd { background: #f1f5f9; color: #475569; border: 1px solid #dce3ed; }
+  .win-a .pill-btn { background: #ffffff; border: 1px solid #d5dde8; color: #1e293b; }
+  .win-a .pill-btn.primary { background: #e8f2fc; border-color: #b7d7f6; color: #005fb8; }
+  .win-a .app-row {
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(15, 23, 42, 0.06);
+  }
+  .win-a .app-row.selected {
+    background: #ffffff;
+    border-color: #0067c0;
+    box-shadow: 0 2px 8px rgba(0, 103, 192, 0.12);
+  }
+  .win-a .inspector {
+    background: rgba(255, 255, 255, 0.86);
+    border-left: 1px solid rgba(15, 23, 42, 0.07);
+  }
+  .win-a .insp-meta {
+    background: #f5f7fb;
+    border: 1px solid #e2e8f0;
+  }
+  .win-a .act-btn.sec { background: #f1f5f9; color: #1e293b; border: 1px solid #dce3ed; }
+  .win-a .act-btn.pri { background: #0067c0; color: #fff; }
+  .win-a .act-btn.danger { background: #fef2f2; color: #c81e1e; border: 1px solid #fecaca; }
+
+  /* =========================================================
+     STYLE B: Linear / Raycast Geek Glow Dark
+     ========================================================= */
+  .win-b {
+    background: radial-gradient(circle at 22% 0%, rgba(99, 102, 241, 0.14), transparent 45%), #0b0c10;
+    color: #ededf0;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+  }
+  .win-b .titlebar {
+    background: rgba(255, 255, 255, 0.02);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    color: #a1a1aa;
+  }
+  .win-b .sidebar {
+    background: rgba(15, 16, 22, 0.85);
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .win-b .nav-item { color: #9ca3af; }
+  .win-b .nav-item.active {
+    background: rgba(255, 255, 255, 0.07);
+    color: #ffffff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .win-b .nav-badge { background: rgba(129, 140, 248, 0.18); color: #a5b4fc; }
+  .win-b .sb-footer {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #a1a1aa;
+  }
+  .win-b .btn-sync {
+    background: linear-gradient(180deg, #6366f1 0%, #4f46e5 100%);
+    color: #fff;
+    box-shadow: 0 1px 8px rgba(99, 102, 241, 0.35);
+  }
+  .win-b .onboard {
+    background: rgba(99, 102, 241, 0.09);
+    border: 1px solid rgba(129, 140, 248, 0.22);
+    color: #c7d2fe;
+  }
+  .win-b .search-box {
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: #71717a;
+  }
+  .win-b .kbd { background: rgba(255, 255, 255, 0.07); color: #a1a1aa; border: 1px solid rgba(255,255,255,0.1); }
+  .win-b .pill-btn { background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.09); color: #d4d4d8; }
+  .win-b .pill-btn.primary { background: rgba(99, 102, 241, 0.16); border-color: rgba(129, 140, 248, 0.35); color: #c7d2fe; }
+  .win-b .app-row {
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid transparent;
+  }
+  .win-b .app-row.selected {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(129, 140, 248, 0.45);
+  }
+  .win-b .inspector {
+    background: rgba(14, 15, 20, 0.92);
+    border-left: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .win-b .insp-meta {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .win-b .act-btn.sec { background: rgba(255, 255, 255, 0.05); color: #e4e4e7; border: 1px solid rgba(255, 255, 255, 0.09); }
+  .win-b .act-btn.pri { background: #6366f1; color: #fff; }
+  .win-b .act-btn.danger { background: rgba(244, 63, 94, 0.12); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.25); }
+
+  /* =========================================================
+     STYLE C: Warm Paper Minimalist (Apple / Craft / Notion)
+     ========================================================= */
+  .win-c {
+    background: #faf9f6;
+    color: #1c1917;
+    border: 1px solid #e7e2d9;
+    box-shadow: 0 12px 30px rgba(28, 25, 23, 0.07);
+  }
+  .win-c .titlebar {
+    background: #f5f2ec;
+    border-bottom: 1px solid #e7e2d9;
+    color: #57534e;
+  }
+  .win-c .sidebar {
+    background: #f5f2ec;
+    border-right: 1px solid #e7e2d9;
+  }
+  .win-c .nav-item { color: #57534e; }
+  .win-c .nav-item.active {
+    background: #ffffff;
+    color: #1c1917;
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(28, 25, 23, 0.06);
+  }
+  .win-c .nav-badge { background: #ece7df; color: #44403c; }
+  .win-c .sb-footer {
+    background: #ffffff;
+    border: 1px solid #e7e2d9;
+    color: #57534e;
+  }
+  .win-c .btn-sync { background: #1c1917; color: #faf9f6; }
+  .win-c .onboard {
+    background: #f3efe6;
+    border: 1px solid #e5dfd3;
+    color: #44403c;
+  }
+  .win-c .search-box {
+    background: #ffffff;
+    border: 1px solid #e2ddd3;
+    color: #78716c;
+  }
+  .win-c .kbd { background: #f5f2ec; color: #57534e; border: 1px solid #e2ddd3; }
+  .win-c .pill-btn { background: #ffffff; border: 1px solid #e2ddd3; color: #292524; }
+  .win-c .pill-btn.primary { background: #fef3c7; border-color: #fde68a; color: #92400e; }
+  .win-c .app-row {
+    background: transparent;
+    border: 1px solid transparent;
+  }
+  .win-c .app-row.selected {
+    background: #ffffff;
+    border-color: #d6cfc2;
+    box-shadow: 0 2px 6px rgba(28, 25, 23, 0.05);
+  }
+  .win-c .inspector {
+    background: #ffffff;
+    border-left: 1px solid #e7e2d9;
+  }
+  .win-c .insp-meta {
+    background: #faf9f6;
+    border: 1px solid #ece7df;
+  }
+  .win-c .act-btn.sec { background: #faf9f6; color: #292524; border: 1px solid #e2ddd3; }
+  .win-c .act-btn.pri { background: #1c1917; color: #fff; }
+  .win-c .act-btn.danger { background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; }
+</style>
+</head>
+<body>
+<div class="stack">
+
+  <!-- ================= 风格 A ================= -->
+  <div class="concept-block">
+    <div class="concept-head">
+      <div class="concept-title">
+        <span>风格 A · Windows 11 Fluent 原生磨砂风</span>
+        <span class="concept-tag">推荐 · 支持浅/深双主题</span>
+      </div>
+      <div class="concept-desc">系统融合度最高 · 像微软旗舰原生应用</div>
+    </div>
+
+    <div class="win win-a">
+      <div class="titlebar">
+        <div class="tb-left">
+          <span style="width:14px;height:14px;border-radius:4px;background:#0067c0;display:inline-block;"></span>
+          <span>AppSync</span>
+        </div>
+        <div class="tb-controls"><span>—</span><span>▢</span><span>✕</span></div>
+      </div>
+      <div class="body-grid">
+        <div class="sidebar">
+          <div class="nav-item active"><span class="left">💻 本机软件</span><span class="nav-badge">41</span></div>
+          <div class="nav-item"><span class="left">🔑 配对码互联</span><span class="nav-badge">直连</span></div>
+          <div class="nav-item"><span class="left">⇄ 双机对比</span><span class="nav-badge">+6</span></div>
+          <div class="nav-item"><span class="left">⚡ 动态记账</span></div>
+          <div class="nav-item"><span class="left">⚙ 引擎设置</span></div>
+          <div class="sb-footer">
+            <div class="sb-status-row"><span>AI 引擎</span><span style="color:#15803d;font-weight:600;"><span class="dot" style="background:#16a34a;"></span>Codex 380ms</span></div>
+            <div class="btn-sync">☁ 立即同步清单</div>
+          </div>
+        </div>
+
+        <div class="main-col">
+          <div class="onboard">
+            <div class="onboard-steps">
+              <span><strong>①</strong> 本机扫描 41 款 ✓</span>
+              <span><strong>②</strong> Codex 已连通 ✓</span>
+              <span style="opacity:0.75;"><strong>③</strong> 去配对另一台电脑 →</span>
+            </div>
+            <span style="opacity:0.5;">✕</span>
+          </div>
+          <div class="toolbar">
+            <div class="search-box"><span>搜索软件名、来源、提取码...</span><span class="kbd">Ctrl K</span></div>
+            <div class="pill-btn primary">↑ 有 2 个新版</div>
+            <div class="pill-btn">✦ 批量查源</div>
+          </div>
+          <div class="app-list">
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#2563eb,#1d4ed8);">T</div>
+                <div><div class="app-name">Tailscale</div><div class="app-sub">Tailscale Inc. · 安装版</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">1.80.0</span>
+                <span class="chip" style="background:#fef3c7;color:#b45309;">↑ 1.82.0</span>
+              </div>
+            </div>
+            <div class="app-row selected">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#0ea5e9,#0284c7);">S</div>
+                <div><div class="app-name">Snipaste</div><div class="app-sub">绿色免安装 · 百度网盘来源</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">2.8.9</span>
+                <span class="chip" style="background:#e0f2fe;color:#0369a1;">🔒 自定义</span>
+              </div>
+            </div>
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#7c3aed,#5b21b6);">O</div>
+                <div><div class="app-name">Obsidian</div><div class="app-sub">Obsidian · GitHub Releases</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">1.8.4</span>
+                <span class="chip" style="background:#dcfce7;color:#15803d;">● 精确源</span>
+              </div>
+            </div>
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#f59e0b,#d97706);">P</div>
+                <div><div class="app-name">PotPlayer</div><div class="app-sub">Kakao Corp. · 绿色免安装</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">24.12</span>
+                <span class="chip" style="background:#eef2ff;color:#4338ca;">✦ 待 AI</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector">
+          <div class="insp-head">
+            <div class="app-icon" style="background:linear-gradient(135deg,#0ea5e9,#0284c7);width:32px;height:32px;font-size:13px;">S</div>
+            <div><div class="app-name" style="font-size:12.5px;">Snipaste</div><div class="app-sub">v2.8.9 · 绿色免安装</div></div>
+          </div>
+          <div class="insp-meta">
+            <div class="kv"><span class="kv-k">记录来源（已锁防覆盖）</span><span class="kv-v" style="color:#005fb8;">pan.baidu.com/s/1XyZ...</span></div>
+            <div class="kv"><span class="kv-k">网盘提取码</span><span class="kv-v" style="font-family:monospace;color:#b45309;">ab12（点击复制）</span></div>
+            <div class="kv"><span class="kv-k">本地目录（已脱敏）</span><span class="kv-v" style="font-family:monospace;">E:\Software\Snipaste</span></div>
+            <div class="kv"><span class="kv-k">私有云兜底包</span><span class="kv-v" style="color:#15803d;">✓ 已备份 (18.4 MB)</span></div>
+          </div>
+          <div class="insp-actions">
+            <div class="act-btn pri">☁ 更新私有兜底备份</div>
+            <div class="act-btn sec">🔒 已锁自定义来源</div>
+            <div class="act-btn danger">🗑 Geek 深度卸载清理</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 风格 B ================= -->
+  <div class="concept-block">
+    <div class="concept-head">
+      <div class="concept-title">
+        <span>风格 B · Linear / Raycast 极客微光暗夜风</span>
+        <span class="concept-tag">GitHub 开源社区最吸睛</span>
+      </div>
+      <div class="concept-desc">极深炭黑 + 1px 精致冷描边 + 等宽数字 + Ctrl+K 命令感</div>
+    </div>
+
+    <div class="win win-b">
+      <div class="titlebar">
+        <div class="tb-left">
+          <span style="width:14px;height:14px;border-radius:4px;background:linear-gradient(135deg,#818cf8,#4f46e5);display:inline-block;"></span>
+          <span style="color:#f4f4f5;">AppSync</span>
+        </div>
+        <div class="tb-controls"><span>—</span><span>▢</span><span>✕</span></div>
+      </div>
+      <div class="body-grid">
+        <div class="sidebar">
+          <div class="nav-item active"><span class="left">💻 本机软件</span><span class="nav-badge">41</span></div>
+          <div class="nav-item"><span class="left">🔑 配对码互联</span><span class="nav-badge">P2P</span></div>
+          <div class="nav-item"><span class="left">⇄ 双机对比</span><span class="nav-badge">+6</span></div>
+          <div class="nav-item"><span class="left">⚡ 动态记账</span></div>
+          <div class="nav-item"><span class="left">⚙ 引擎设置</span></div>
+          <div class="sb-footer">
+            <div class="sb-status-row"><span>Codex CLI</span><span style="color:#34d399;font-weight:600;"><span class="dot" style="background:#34d399;"></span>380ms</span></div>
+            <div class="btn-sync">☁ 同步到私有库</div>
+          </div>
+        </div>
+
+        <div class="main-col">
+          <div class="onboard">
+            <div class="onboard-steps">
+              <span><strong>①</strong> 41 款已建档 ✓</span>
+              <span><strong>②</strong> Codex 已就绪 ✓</span>
+              <span style="opacity:0.8;"><strong>③</strong> 配对第二台电脑 →</span>
+            </div>
+            <span style="opacity:0.5;">✕</span>
+          </div>
+          <div class="toolbar">
+            <div class="search-box"><span>搜索软件、GitHub 仓库、提取码...</span><span class="kbd">Ctrl K</span></div>
+            <div class="pill-btn primary">↑ 2 新版</div>
+            <div class="pill-btn">✦ 批量查源</div>
+          </div>
+          <div class="app-list">
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#3b82f6,#1d4ed8);">T</div>
+                <div><div class="app-name">Tailscale</div><div class="app-sub">go_buildinfo · tailscale.io</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">1.80.0</span>
+                <span class="chip" style="background:rgba(245,158,11,0.18);color:#fbbf24;">↑ 1.82.0</span>
+              </div>
+            </div>
+            <div class="app-row selected">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#38bdf8,#0284c7);">S</div>
+                <div><div class="app-name">Snipaste</div><div class="app-sub">Portable · 百度网盘 + 提取码</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">2.8.9</span>
+                <span class="chip" style="background:rgba(56,189,248,0.15);color:#7dd3fc;">🔒 自定义</span>
+              </div>
+            </div>
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#a855f7,#6d28d9);">O</div>
+                <div><div class="app-name">Obsidian</div><div class="app-sub">electron · obsidian-releases</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">1.8.4</span>
+                <span class="chip" style="background:rgba(16,185,129,0.16);color:#34d399;">● 精确源</span>
+              </div>
+            </div>
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:linear-gradient(135deg,#fb923c,#ea580c);">P</div>
+                <div><div class="app-name">PotPlayer</div><div class="app-sub">Portable · 离线签名已验证</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">24.12</span>
+                <span class="chip" style="background:rgba(129,140,248,0.16);color:#a5b4fc;">✦ 待 AI</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector">
+          <div class="insp-head">
+            <div class="app-icon" style="background:linear-gradient(135deg,#38bdf8,#0284c7);width:32px;height:32px;font-size:13px;">S</div>
+            <div><div class="app-name" style="font-size:12.5px;">Snipaste</div><div class="app-sub">v2.8.9 · Portable</div></div>
+          </div>
+          <div class="insp-meta">
+            <div class="kv"><span class="kv-k">来源记录（已锁定）</span><span class="kv-v" style="color:#a5b4fc;">pan.baidu.com/s/1XyZ...</span></div>
+            <div class="kv"><span class="kv-k">分享提取码</span><span class="kv-v" style="font-family:monospace;color:#fbbf24;">ab12 · 复制</span></div>
+            <div class="kv"><span class="kv-k">脱敏目录</span><span class="kv-v" style="font-family:monospace;color:#d4d4d8;">E:\Software\Snipaste</span></div>
+            <div class="kv"><span class="kv-k">私有 Release 兜底</span><span class="kv-v" style="color:#34d399;">✓ 已备份 (18.4 MB)</span></div>
+          </div>
+          <div class="insp-actions">
+            <div class="act-btn pri">☁ 更新私有兜底包</div>
+            <div class="act-btn sec">🔒 锁定自定义来源</div>
+            <div class="act-btn danger">🗑 Geek 深度卸载清理</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 风格 C ================= -->
+  <div class="concept-block">
+    <div class="concept-head">
+      <div class="concept-title">
+        <span>风格 C · 温暖极简纸感浅色风</span>
+        <span class="concept-tag">Craft / Apple 质感</span>
+      </div>
+      <div class="concept-desc">暖白画布 + 墨黑高对比 + 久看不累眼</div>
+    </div>
+
+    <div class="win win-c">
+      <div class="titlebar">
+        <div class="tb-left">
+          <span style="width:14px;height:14px;border-radius:4px;background:#1c1917;display:inline-block;"></span>
+          <span style="color:#1c1917;">AppSync</span>
+        </div>
+        <div class="tb-controls"><span>—</span><span>▢</span><span>✕</span></div>
+      </div>
+      <div class="body-grid">
+        <div class="sidebar">
+          <div class="nav-item active"><span class="left">💻 本机软件</span><span class="nav-badge">41</span></div>
+          <div class="nav-item"><span class="left">🔑 配对码互联</span><span class="nav-badge">直连</span></div>
+          <div class="nav-item"><span class="left">⇄ 双机对比</span><span class="nav-badge">+6</span></div>
+          <div class="nav-item"><span class="left">⚡ 动态记账</span></div>
+          <div class="nav-item"><span class="left">⚙ 引擎设置</span></div>
+          <div class="sb-footer">
+            <div class="sb-status-row"><span>AI 引擎</span><span style="color:#15803d;font-weight:600;"><span class="dot" style="background:#16a34a;"></span>已连通</span></div>
+            <div class="btn-sync">同步我的清单</div>
+          </div>
+        </div>
+
+        <div class="main-col">
+          <div class="onboard">
+            <div class="onboard-steps">
+              <span><strong>①</strong> 发现 41 款常用软件 ✓</span>
+              <span><strong>②</strong> AI 已连通 ✓</span>
+              <span><strong>③</strong> 扫码/配对码连第二台 →</span>
+            </div>
+            <span style="opacity:0.45;">✕</span>
+          </div>
+          <div class="toolbar">
+            <div class="search-box"><span>搜索软件名、网盘提取码...</span><span class="kbd">Ctrl K</span></div>
+            <div class="pill-btn primary">发现 2 个新版</div>
+            <div class="pill-btn">批量识别</div>
+          </div>
+          <div class="app-list">
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:#292524;">T</div>
+                <div><div class="app-name">Tailscale</div><div class="app-sub">官方安装版</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">1.80.0</span>
+                <span class="chip" style="background:#fef3c7;color:#92400e;">可升级 1.82</span>
+              </div>
+            </div>
+            <div class="app-row selected">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:#0369a1;">S</div>
+                <div><div class="app-name">Snipaste</div><div class="app-sub">绿色免安装 · 保留网盘提取码</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">2.8.9</span>
+                <span class="chip" style="background:#f5f2ec;color:#44403c;border:1px solid #e2ddd3;">🔒 自定义</span>
+              </div>
+            </div>
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:#5b21b6;">O</div>
+                <div><div class="app-name">Obsidian</div><div class="app-sub">GitHub 开源正式版</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">1.8.4</span>
+                <span class="chip" style="background:#ecfdf5;color:#047857;">已识别</span>
+              </div>
+            </div>
+            <div class="app-row">
+              <div class="app-row-left">
+                <div class="app-icon" style="background:#c2410c;">P</div>
+                <div><div class="app-name">PotPlayer</div><div class="app-sub">绿色免安装</div></div>
+              </div>
+              <div class="app-right">
+                <span class="ver">24.12</span>
+                <span class="chip" style="background:#f5f5f4;color:#57534e;">待识别</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector">
+          <div class="insp-head">
+            <div class="app-icon" style="background:#0369a1;width:32px;height:32px;font-size:13px;">S</div>
+            <div><div class="app-name" style="font-size:12.5px;">Snipaste</div><div class="app-sub">v2.8.9 · 绿色版</div></div>
+          </div>
+          <div class="insp-meta">
+            <div class="kv"><span class="kv-k">来源网址</span><span class="kv-v">pan.baidu.com/s/1XyZ...</span></div>
+            <div class="kv"><span class="kv-k">提取码</span><span class="kv-v" style="font-family:monospace;font-weight:700;">ab12（点击复制）</span></div>
+            <div class="kv"><span class="kv-k">目录位置</span><span class="kv-v" style="font-family:monospace;">E:\Software\Snipaste</span></div>
+            <div class="kv"><span class="kv-k">私有备份状态</span><span class="kv-v" style="color:#047857;">✓ 已备份 18.4 MB</span></div>
+          </div>
+          <div class="insp-actions">
+            <div class="act-btn pri">更新私有兜底备份</div>
+            <div class="act-btn sec">已锁定自定义版本</div>
+            <div class="act-btn danger">深度卸载与残留清理</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

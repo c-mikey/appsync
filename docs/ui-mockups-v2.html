@@ -1,0 +1,961 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AppSync · Impeccable × Apple 第一性原理视觉小样</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Microsoft YaHei", sans-serif;
+    color: var(--foreground, #1d1d1f);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .showcase {
+    display: flex;
+    flex-direction: column;
+    gap: 34px;
+  }
+
+  .section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sec-meta {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 0 2px;
+  }
+  .sec-num {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--muted-foreground, #86868b);
+    margin-bottom: 2px;
+  }
+  .sec-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--foreground, #1d1d1f);
+  }
+  .sec-note {
+    font-size: 11px;
+    color: var(--muted-foreground, #6e6e73);
+    text-align: right;
+    max-width: 320px;
+  }
+
+  /* Shared Window Shell */
+  .frame {
+    width: 100%;
+    border-radius: 18px;
+    overflow: hidden;
+    position: relative;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.10), 0 1px 2px rgba(0, 0, 0, 0.06);
+  }
+
+  /* Minimal macOS/Apple Traffic Lights + Clean Title Bar */
+  .bar-minimal {
+    height: 36px;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .dots {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .dots i {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    display: block;
+    background: #d2d2d7;
+  }
+  .dots i:nth-child(1) { background: #ff5f57; }
+  .dots i:nth-child(2) { background: #febc2e; }
+  .dots i:nth-child(3) { background: #28c840; }
+
+  /* Squircle App Icons (Bespoke Vector Aesthetics) */
+  .sq {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  }
+  .sq-lg {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+  }
+  .sq-sm {
+    width: 28px;
+    height: 28px;
+    border-radius: 7.5px;
+  }
+
+  /* ==============================================================
+     CONCEPT 1: Continuity Stage (AirDrop × Apple 双机桥接舞台)
+     ============================================================== */
+  .c1 {
+    background: #f5f5f7;
+    color: #1d1d1f;
+    border: 1px solid #e2e2e7;
+    padding-bottom: 58px;
+  }
+  .c1-top {
+    padding: 8px 18px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .c1-bridge-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    background: #ffffff;
+    border: 1px solid rgba(0,0,0,0.07);
+    border-radius: 999px;
+    padding: 5px 8px 5px 14px;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.04);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .c1-device {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: #1d1d1f;
+  }
+  .c1-device.remote {
+    background: #f5f5f7;
+    padding: 4px 10px;
+    border-radius: 999px;
+    color: #0071e3;
+  }
+  .c1-swap {
+    color: #86868b;
+    display: flex;
+    align-items: center;
+  }
+  .c1-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: #6e6e73;
+  }
+  .c1-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #34c759;
+  }
+
+  .c1-stage {
+    padding: 0 22px;
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 16px;
+  }
+  .c1-pane-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    padding: 0 4px;
+  }
+  .c1-pane-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #1d1d1f;
+  }
+  .c1-pane-action {
+    font-size: 11px;
+    font-weight: 600;
+    color: #0071e3;
+  }
+  .c1-card {
+    background: #ffffff;
+    border-radius: 14px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    overflow: hidden;
+  }
+  .c1-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 14px;
+    border-bottom: 1px solid #f0f0f3;
+  }
+  .c1-row:last-child { border-bottom: none; }
+  .c1-row-l {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .c1-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #1d1d1f;
+    letter-spacing: -0.01em;
+  }
+  .c1-sub {
+    font-size: 10.5px;
+    color: #86868b;
+    margin-top: 1px;
+  }
+  .c1-get {
+    background: #f5f5f7;
+    color: #0071e3;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 5px 13px;
+    border-radius: 999px;
+  }
+  .c1-ring {
+    width: 24px;
+    height: 24px;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Right Side: Subtle Activity & Quick Clean Card */
+  .c1-side-card {
+    background: #ffffff;
+    border-radius: 14px;
+    padding: 14px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .c1-pair-box {
+    background: #f5f5f7;
+    border-radius: 11px;
+    padding: 11px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .c1-code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #1d1d1f;
+  }
+  .c1-mini-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .c1-feed-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 10.5px;
+    color: #424245;
+  }
+  .c1-feed-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #0071e3;
+    margin-top: 5px;
+    flex-shrink: 0;
+  }
+
+  /* Bottom Floating Apple Dock */
+  .c1-dock {
+    position: absolute;
+    bottom: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(18px);
+    border: 1px solid rgba(0,0,0,0.08);
+    border-radius: 999px;
+    padding: 4px 6px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.09);
+  }
+  .c1-dock-btn {
+    padding: 5px 13px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #6e6e73;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .c1-dock-btn.active {
+    background: #1d1d1f;
+    color: #ffffff;
+  }
+
+  /* ==============================================================
+     CONCEPT 2: Tactile Studio Grid (Apple Store × Quick Look 悬浮详卡)
+     ============================================================== */
+  .c2 {
+    background: #fbfbfd;
+    color: #1d1d1f;
+    border: 1px solid #e6e6eb;
+    padding-bottom: 52px;
+  }
+  .c2-head {
+    padding: 4px 24px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .c2-h1 {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    color: #1d1d1f;
+  }
+  .c2-sub {
+    font-size: 11px;
+    color: #86868b;
+    margin-top: 1px;
+  }
+  .c2-seg {
+    display: inline-flex;
+    background: #efeff4;
+    padding: 3px;
+    border-radius: 10px;
+    gap: 2px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #6e6e73;
+  }
+  .c2-seg span {
+    padding: 4px 11px;
+    border-radius: 7px;
+  }
+  .c2-seg span.active {
+    background: #ffffff;
+    color: #1d1d1f;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+  }
+  .c2-hero {
+    margin: 0 24px 16px;
+    padding: 12px 16px;
+    background: #1d1d1f;
+    color: #ffffff;
+    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .c2-hero-t {
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .c2-hero-s {
+    font-size: 10.5px;
+    color: #a1a1a6;
+    margin-top: 2px;
+  }
+  .c2-hero-btn {
+    background: #ffffff;
+    color: #1d1d1f;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .c2-canvas {
+    padding: 0 24px;
+    position: relative;
+  }
+  .c2-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+  }
+  .c2-tile {
+    background: #ffffff;
+    border-radius: 16px;
+    padding: 16px 12px 13px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.045);
+    border: 1px solid rgba(0,0,0,0.04);
+    position: relative;
+  }
+  .c2-tile.dimmed { opacity: 0.45; }
+  .c2-tile-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #1d1d1f;
+  }
+  .c2-tile-ver {
+    font-size: 10px;
+    color: #86868b;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  .c2-dot-upd {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ff5500;
+  }
+
+  /* Quick Look Floating Popover (Spacebar-style) */
+  .c2-quicklook {
+    position: absolute;
+    right: 36px;
+    top: -6px;
+    width: 264px;
+    background: rgba(255, 255, 255, 0.94);
+    backdrop-filter: blur(22px);
+    border-radius: 16px;
+    border: 1px solid rgba(0,0,0,0.08);
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.16);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .c2-ql-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .c2-ql-info {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .c2-ql-meta {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    padding: 9px 10px;
+    background: #f5f5f7;
+    border-radius: 10px;
+    font-size: 10px;
+  }
+  .c2-ql-k { color: #86868b; font-size: 9px; }
+  .c2-ql-v { color: #1d1d1f; font-weight: 600; margin-top: 1px; }
+  .c2-ql-bar {
+    display: flex;
+    gap: 6px;
+  }
+  .c2-ql-btn {
+    flex: 1;
+    text-align: center;
+    padding: 6px 8px;
+    border-radius: 9px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  /* ==============================================================
+     CONCEPT 3: Focus Stream + VisionOS Spotlight Bar (极致零学习成本)
+     ============================================================== */
+  .c3 {
+    background: #f2f2f7;
+    color: #1d1d1f;
+    border: 1px solid #e0e0e6;
+    padding-bottom: 66px;
+  }
+  .c3-inner {
+    max-width: 560px;
+    margin: 0 auto;
+    padding: 2px 18px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .c3-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+  }
+  .c3-title {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+  }
+  .c3-switcher {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #0071e3;
+    background: #ffffff;
+    padding: 5px 11px;
+    border-radius: 999px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+  }
+  .c3-group-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #86868b;
+    padding: 0 12px 5px;
+    letter-spacing: 0.02em;
+  }
+  .c3-group {
+    background: #ffffff;
+    border-radius: 13px;
+    overflow: hidden;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.03);
+  }
+  .c3-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid #f2f2f7;
+  }
+  .c3-item:last-child { border-bottom: none; }
+  .c3-item-l {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .c3-item-r {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11px;
+    color: #86868b;
+  }
+  .c3-action-link {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #0071e3;
+  }
+  .c3-chevron {
+    color: #c7c7cc;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  /* Bottom VisionOS Universal Command Ornament */
+  .c3-ornament {
+    position: absolute;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 524px;
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(24px);
+    border: 1px solid rgba(0,0,0,0.09);
+    border-radius: 999px;
+    padding: 6px 8px 6px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.11);
+  }
+  .c3-omni-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: #86868b;
+  }
+  .c3-omni-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .c3-omni-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+</style>
+</head>
+<body>
+<div class="showcase">
+
+  <!-- ==================== 概念一：Continuity Stage ==================== -->
+  <div class="section">
+    <div class="sec-meta">
+      <div>
+        <div class="sec-num">CONCEPT 01 · APPLE CONTINUITY METAPHOR</div>
+        <div class="sec-title">双机桥接舞台（零侧边栏 · 隔空接力感）</div>
+      </div>
+      <div class="sec-note">把「两台电脑互通」做成主舞台，圆形进度环原地反馈，底部悬浮玻璃 Dock</div>
+    </div>
+
+    <div class="frame c1">
+      <div class="bar-minimal">
+        <div class="dots"><i></i><i></i><i></i></div>
+        <div class="c1-bridge-pill">
+          <span class="c1-device">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>
+            家里台式机
+          </span>
+          <span class="c1-swap">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 7l-4 4 4 4"/><path d="M4 11h16"/><path d="M16 17l4-4-4-4"/></svg>
+          </span>
+          <span class="c1-device remote">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            公司电脑
+          </span>
+        </div>
+        <div class="c1-status"><span class="c1-live-dot"></span><span>已连通</span></div>
+      </div>
+
+      <div class="c1-top" style="padding-top:4px;padding-bottom:10px;">
+        <div>
+          <div style="font-size:16px;font-weight:700;letter-spacing:-0.02em;">公司电脑有 4 款软件可以装过来</div>
+          <div style="font-size:11px;color:#86868b;margin-top:2px;">只同步你自己装过的软件 · 来源均已自动核验</div>
+        </div>
+        <div style="background:#0071e3;color:#fff;padding:6px 14px;border-radius:999px;font-size:11px;font-weight:600;">全部一键装齐</div>
+      </div>
+
+      <div class="c1-stage">
+        <div>
+          <div class="c1-pane-head">
+            <span class="c1-pane-title">可同步软件</span>
+            <span class="c1-pane-action">右键可查看签名或清理</span>
+          </div>
+          <div class="c1-card">
+            <div class="c1-row">
+              <div class="c1-row-l">
+                <div class="sq" style="background:linear-gradient(145deg,#5e5ce6,#3634a3);">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><polygon points="12 2 19 8 16 21 8 21 5 8"/></svg>
+                </div>
+                <div>
+                  <div class="c1-name">Obsidian</div>
+                  <div class="c1-sub">1.8.4 · GitHub 官方正式版</div>
+                </div>
+              </div>
+              <!-- Apple App Store style circular progress ring -->
+              <div class="c1-ring">
+                <svg width="24" height="24" viewBox="0 0 24 24">
+                  <circle cx="12" cy="12" r="9.5" fill="none" stroke="#e5e5ea" stroke-width="2.2"/>
+                  <circle cx="12" cy="12" r="9.5" fill="none" stroke="#0071e3" stroke-width="2.2" stroke-dasharray="60" stroke-dashoffset="18" stroke-linecap="round" transform="rotate(-90 12 12)"/>
+                  <rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="#0071e3"/>
+                </svg>
+              </div>
+            </div>
+
+            <div class="c1-row">
+              <div class="c1-row-l">
+                <div class="sq" style="background:linear-gradient(145deg,#32ade6,#007aff);">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><path d="M6 9l6 6 6-6"/><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+                </div>
+                <div>
+                  <div class="c1-name">Snipaste</div>
+                  <div class="c1-sub">2.8.9 · 绿色版 · 局域网直传就绪</div>
+                </div>
+              </div>
+              <div class="c1-get">获取</div>
+            </div>
+
+            <div class="c1-row">
+              <div class="c1-row-l">
+                <div class="sq" style="background:linear-gradient(145deg,#1d1d1f,#424245);">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="#fff"><circle cx="6" cy="12" r="2.2"/><circle cx="12" cy="6" r="2.2"/><circle cx="18" cy="12" r="2.2"/><circle cx="12" cy="18" r="2.2"/><circle cx="12" cy="12" r="2.2" opacity="0.4"/></svg>
+                </div>
+                <div>
+                  <div class="c1-name">Tailscale</div>
+                  <div class="c1-sub">1.82.0 · 相比本机有新版</div>
+                </div>
+              </div>
+              <div class="c1-get">更新</div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="c1-pane-head">
+            <span class="c1-pane-title">互联与来源记忆</span>
+          </div>
+          <div class="c1-side-card">
+            <div class="c1-pair-box">
+              <div>
+                <div style="font-size:9.5px;color:#86868b;">本机跨网配对码（端到端加密）</div>
+                <div class="c1-code">8492-jade-fox</div>
+              </div>
+              <div style="font-size:10.5px;font-weight:600;color:#0071e3;">复制</div>
+            </div>
+
+            <div class="c1-mini-feed">
+              <div style="font-size:10px;font-weight:600;color:#86868b;">刚自动记下的来源</div>
+              <div class="c1-feed-item">
+                <span class="c1-feed-dot"></span>
+                <div><strong>PotPlayer</strong> 关联百度网盘分享（提取码 <code style="font-family:monospace;color:#1d1d1f;font-weight:700;">ab12</code>）</div>
+              </div>
+              <div class="c1-feed-item">
+                <span class="c1-feed-dot" style="background:#34c759;"></span>
+                <div><strong>Everything</strong> 绿色版已同步私有兜底包</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="c1-dock">
+        <div class="c1-dock-btn active">双机同步</div>
+        <div class="c1-dock-btn">本机 41</div>
+        <div class="c1-dock-btn">记账收录</div>
+        <div class="c1-dock-btn">设置</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 概念二：Tactile Studio Grid + Quick Look ==================== -->
+  <div class="section">
+    <div class="sec-meta">
+      <div>
+        <div class="sec-num">CONCEPT 02 · APPLE STORE × FINDER QUICK LOOK</div>
+        <div class="sec-title">精工器物画廊（去表格化 · 空格键式悬浮详卡）</div>
+      </div>
+      <div class="sec-note">把软件当器物摆在洁净画布上，点击任意图标浮出毛玻璃 Quick Look 详情与一键清理</div>
+    </div>
+
+    <div class="frame c2">
+      <div class="bar-minimal">
+        <div class="dots"><i></i><i></i><i></i></div>
+        <div class="c2-seg">
+          <span class="active">全部 41</span>
+          <span>可同步 4</span>
+          <span>有新版 2</span>
+          <span>绿色版 16</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;color:#6e6e73;font-size:11px;font-weight:600;">
+          <span>配对码</span>
+          <span>设置</span>
+        </div>
+      </div>
+
+      <div class="c2-head">
+        <div>
+          <div class="c2-h1">我的软件</div>
+          <div class="c2-sub">家里台式机 · 已与「公司电脑」保持互通</div>
+        </div>
+        <div style="background:#f2f2f7;border-radius:999px;padding:6px 12px;font-size:11px;color:#86868b;display:flex;align-items:center;gap:6px;">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.3-4.3"/></svg>
+          搜索软件或粘贴配对码
+        </div>
+      </div>
+
+      <div class="c2-hero">
+        <div>
+          <div class="c2-hero-t">公司电脑新增了 4 款软件，另有 2 款可升级</div>
+          <div class="c2-hero-s">所有安装包均走官方源或你的私有兜底库，自定义版本已自动锁定保护</div>
+        </div>
+        <div class="c2-hero-btn">查看差异 →</div>
+      </div>
+
+      <div class="c2-canvas">
+        <div class="c2-grid">
+          <div class="c2-tile">
+            <span class="c2-dot-upd" title="有新版本"></span>
+            <div class="sq sq-lg" style="background:#1d1d1f;">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><circle cx="6" cy="12" r="2.2"/><circle cx="12" cy="6" r="2.2"/><circle cx="18" cy="12" r="2.2"/><circle cx="12" cy="18" r="2.2"/><circle cx="12" cy="12" r="2.2" opacity="0.4"/></svg>
+            </div>
+            <div>
+              <div class="c2-tile-name">Tailscale</div>
+              <div class="c2-tile-ver">1.80 → 1.82</div>
+            </div>
+          </div>
+
+          <div class="c2-tile" style="border-color:#1d1d1f;box-shadow:0 6px 20px rgba(0,0,0,0.08);">
+            <div class="sq sq-lg" style="background:linear-gradient(145deg,#32ade6,#007aff);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 10l4 4 4-4"/></svg>
+            </div>
+            <div>
+              <div class="c2-tile-name">Snipaste</div>
+              <div class="c2-tile-ver">2.8.9 · 绿色版</div>
+            </div>
+          </div>
+
+          <div class="c2-tile dimmed">
+            <div class="sq sq-lg" style="background:linear-gradient(145deg,#6d28d9,#4c1d95);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><polygon points="12 2 19 8 16 21 8 21 5 8"/></svg>
+            </div>
+            <div>
+              <div class="c2-tile-name">Obsidian</div>
+              <div class="c2-tile-ver">1.8.4</div>
+            </div>
+          </div>
+
+          <div class="c2-tile dimmed">
+            <div class="sq sq-lg" style="background:linear-gradient(145deg,#f97316,#c2410c);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="#fff"><polygon points="8 5 19 12 8 19"/></svg>
+            </div>
+            <div>
+              <div class="c2-tile-name">PotPlayer</div>
+              <div class="c2-tile-ver">24.12</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Look Floating Glass Card -->
+        <div class="c2-quicklook">
+          <div class="c2-ql-top">
+            <div class="c2-ql-info">
+              <div class="sq sq-sm" style="background:linear-gradient(145deg,#32ade6,#007aff);">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+              </div>
+              <div>
+                <div style="font-size:12.5px;font-weight:700;">Snipaste</div>
+                <div style="font-size:10px;color:#86868b;">绿色免安装 · 已锁防官版覆盖</div>
+              </div>
+            </div>
+            <span style="font-size:11px;color:#86868b;">✕</span>
+          </div>
+          <div class="c2-ql-meta">
+            <div><div class="c2-ql-k">网盘来源</div><div class="c2-ql-v">百度网盘 · ab12</div></div>
+            <div><div class="c2-ql-k">私有兜底包</div><div class="c2-ql-v" style="color:#15803d;">已备份 18.4MB</div></div>
+          </div>
+          <div class="c2-ql-bar">
+            <div class="c2-ql-btn" style="background:#1d1d1f;color:#fff;">备份兜底</div>
+            <div class="c2-ql-btn" style="background:#f5f5f7;color:#1d1d1f;">复制来源</div>
+            <div class="c2-ql-btn" style="background:#fff1f2;color:#be123c;">卸载清理</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 概念三：Focus Stream + VisionOS Spotlight ==================== -->
+  <div class="section">
+    <div class="sec-meta">
+      <div>
+        <div class="sec-num">CONCEPT 03 · THINGS 3 × VISIONOS ORNAMENT</div>
+        <div class="sec-title">意图聚焦流（iOS 分组极简 · 底部万能玻璃胶囊）</div>
+      </div>
+      <div class="sec-note">按「人的意图」分组而非技术分类，底部一根胶囊包揽搜索、贴配对码、拖入 .exe，零学习成本</div>
+    </div>
+
+    <div class="frame c3">
+      <div class="bar-minimal">
+        <div class="dots"><i></i><i></i><i></i></div>
+        <div style="font-size:10.5px;color:#86868b;font-weight:500;">AppSync · 零学习成本模式</div>
+        <div style="width:42px;"></div>
+      </div>
+
+      <div class="c3-inner">
+        <div class="c3-header">
+          <div class="c3-title">软件同步</div>
+          <div class="c3-switcher">家里台式机 ↔ 公司电脑 ▾</div>
+        </div>
+
+        <div>
+          <div class="c3-group-label">现在可以做的事</div>
+          <div class="c3-group">
+            <div class="c3-item">
+              <div class="c3-item-l">
+                <div class="sq sq-sm" style="background:#0071e3;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
+                </div>
+                <div>
+                  <div class="c1-name" style="font-size:12px;">从「公司电脑」装齐缺失的 4 款软件</div>
+                  <div class="c1-sub">Obsidian、Snipaste、Everything 等已备好安全来源</div>
+                </div>
+              </div>
+              <div class="c3-item-r">
+                <span class="c3-action-link">一键装齐</span>
+                <span class="c3-chevron">›</span>
+              </div>
+            </div>
+            <div class="c3-item">
+              <div class="c3-item-l">
+                <div class="sq sq-sm" style="background:#ff9500;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                </div>
+                <div>
+                  <div class="c1-name" style="font-size:12px;">2 款软件有官方新版本</div>
+                  <div class="c1-sub">Tailscale 1.82.0 · PicGo 2.4.1（自定义版已自动保护）</div>
+                </div>
+              </div>
+              <div class="c3-item-r">
+                <span class="c3-action-link">去升级</span>
+                <span class="c3-chevron">›</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="c3-group-label">本机已收录（41 款 · 点击查看来源或深度清理）</div>
+          <div class="c3-group">
+            <div class="c3-item">
+              <div class="c3-item-l">
+                <div class="sq sq-sm" style="background:linear-gradient(145deg,#32ade6,#007aff);">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+                </div>
+                <div>
+                  <div class="c1-name" style="font-size:12px;">Snipaste</div>
+                  <div class="c1-sub">绿色版 · 网盘提取码 ab12 · 已有私有兜底包</div>
+                </div>
+              </div>
+              <div class="c3-item-r">
+                <span>2.8.9</span>
+                <span class="c3-chevron">›</span>
+              </div>
+            </div>
+            <div class="c3-item">
+              <div class="c3-item-l">
+                <div class="sq sq-sm" style="background:linear-gradient(145deg,#5e5ce6,#3634a3);">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2"><polygon points="12 2 19 8 16 21 8 21 5 8"/></svg>
+                </div>
+                <div>
+                  <div class="c1-name" style="font-size:12px;">Obsidian</div>
+                  <div class="c1-sub">GitHub 官方正式版 · 已与公司电脑一致</div>
+                </div>
+              </div>
+              <div class="c3-item-r">
+                <span>1.8.4</span>
+                <span class="c3-chevron">›</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom VisionOS Universal Glass Ornament -->
+      <div class="c3-ornament">
+        <div class="c3-omni-left">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#0071e3" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.3-4.3"/></svg>
+          <span>搜软件 · 粘贴配对码 · 拖入 .exe 即可收录...</span>
+        </div>
+        <div class="c3-omni-actions">
+          <div class="c3-omni-pill" style="background:#f2f2f7;color:#1d1d1f;">配对码</div>
+          <div class="c3-omni-pill" style="background:#1d1d1f;color:#fff;">同步</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

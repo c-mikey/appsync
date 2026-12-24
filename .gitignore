@@ -1,0 +1,70 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.lnk
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# Obsidian local state (keep vault notes tracked, ignore personal UI state)
+obsidian/.obsidian/workspace.json
+obsidian/.obsidian/workspace-mobile.json
+obsidian/.obsidian/cache
+obsidian/.obsidian/graph.json
+obsidian/.trash/
+
+# Verification & local runtime outputs (never commit personal machine app lists!)
+spikes/output/
+*.local.json
+*.dump.json
+machines/
+
+# Secrets & credentials
+.env
+.env.*
+*.key
+*.pem
+*token*
+!docs/*token*
+
+# Local portable toolchain & dev runtime data (kept inside project root, never commit)
+.toolchain/
+.localdata/
+
+# Build & Dependencies (multi-stack placeholders until final stack is chosen)
+# Go
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Rust
+/target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+npm-debug.log*
+pnpm-debug.log*
+
+# Logs & temp
+logs/
+*.log
+tmp/
+temp/
