@@ -23,7 +23,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: "src/go.mod"
           cache-dependency-path: src/go.sum
 
       - name: Install and build frontend
