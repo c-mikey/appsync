@@ -30,7 +30,7 @@ import (
 var CurrentVersion = "0.1.0"
 
 // DefaultRepo AppSync 官方 GitHub Releases 仓库
-const DefaultRepo = "chengmignqi6-dot/appsync"
+const DefaultRepo = "c-mikey/appsync"
 
 // SelfUpdateInfo AppSync 本体新版本检测结果
 type SelfUpdateInfo struct {
@@ -261,8 +261,15 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 	}
 
 	noRedirect := *baseClient
-	noRedirect.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
+	noRedirect.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		// 若遇到仓库改名等 301/302（还没跳到 /releases/tag/），继续跟随最多 3 跳；一跳到 /releases/tag/ 立即停止免拉整页 HTML
+		if nextReq != nil && strings.Contains(nextReq.URL.Path, "/releases/tag/") {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 3 {
+			return http.ErrUseLastResponse
+		}
+		return nil
 	}
 	latestURL := fmt.Sprintf("%s/%s/releases/latest", webBase, repo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)

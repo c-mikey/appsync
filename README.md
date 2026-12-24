@@ -12,7 +12,7 @@
 <p>
   <a href="./README.md"><strong>简体中文</strong></a> ·
   <a href="./README_EN.md">English</a> ·
-  <a href="https://github.com/chengmignqi6-dot/appsync/releases/latest"><strong>下载最新版 (v0.2.2)</strong></a> ·
+  <a href="https://github.com/c-mikey/appsync/releases/latest"><strong>下载最新版 (v0.2.2)</strong></a> ·
   <a href="./docs/architecture.md">架构设计</a> ·
   <a href="./DESIGN.md">视觉规范</a> ·
   <a href="./SECURITY.md">安全承诺</a>
@@ -65,7 +65,7 @@
 
 ### 方式一：直接下载发布版（推荐）
 
-前往 **[GitHub Releases 最新版本页](https://github.com/chengmignqi6-dot/appsync/releases/latest)** 按你的电脑平台下载对应文件（每版均附带 CI 自动生成的 `SHA256SUMS.txt`）：
+前往 **[GitHub Releases 最新版本页](https://github.com/c-mikey/appsync/releases/latest)** 按你的电脑平台下载对应文件（每版均附带 CI 自动生成的 `SHA256SUMS.txt`）：
 
 | 平台 / 架构 | 安装包 | 体积 | 使用方式 |
 |---|---|---|---|

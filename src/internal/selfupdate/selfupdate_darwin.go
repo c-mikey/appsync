@@ -27,7 +27,7 @@ import (
 
 var CurrentVersion = "0.1.0"
 
-const DefaultRepo = "chengmignqi6-dot/appsync"
+const DefaultRepo = "c-mikey/appsync"
 
 type SelfUpdateInfo struct {
 	CurrentVersion string `json:"currentVersion"`
@@ -248,8 +248,14 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 	}
 
 	noRedirect := *baseClient
-	noRedirect.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
+	noRedirect.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
+		if nextReq != nil && strings.Contains(nextReq.URL.Path, "/releases/tag/") {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 3 {
+			return http.ErrUseLastResponse
+		}
+		return nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/%s/releases/latest", webBase, repo), nil)
 	if err != nil {

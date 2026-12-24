@@ -12,7 +12,7 @@
 <p>
   <a href="./README.md">简体中文</a> ·
   <a href="./README_EN.md"><strong>English</strong></a> ·
-  <a href="https://github.com/chengmignqi6-dot/appsync/releases/latest"><strong>Download Latest (v0.2.2)</strong></a> ·
+  <a href="https://github.com/c-mikey/appsync/releases/latest"><strong>Download Latest (v0.2.2)</strong></a> ·
   <a href="./docs/architecture.md">Architecture</a> ·
   <a href="./DESIGN.md">Design System</a> ·
   <a href="./SECURITY.md">Security</a>
@@ -48,7 +48,7 @@ Switching between a **home PC**, **work laptop**, or mixing **Windows and macOS*
 
 ### Option 1: Download Prebuilt Binaries (Recommended)
 
-Grab the latest release from **[GitHub Releases](https://github.com/chengmignqi6-dot/appsync/releases/latest)** (every release includes CI-generated `SHA256SUMS.txt` matching the release body):
+Grab the latest release from **[GitHub Releases](https://github.com/c-mikey/appsync/releases/latest)** (every release includes CI-generated `SHA256SUMS.txt` matching the release body):
 
 | Platform / Arch | Download | Size | Notes |
 |---|---|---|---|
