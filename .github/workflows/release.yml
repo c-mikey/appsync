@@ -43,7 +43,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Push-Location src
-          go build -ldflags "-s -w -H windowsgui" -o "../dist/AppSync-${{ github.ref_name }}-windows-amd64.exe" .
+          go build -ldflags "-s -w -H windowsgui -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=${{ github.ref_name }}" -o "../dist/AppSync-${{ github.ref_name }}-windows-amd64.exe" .
           Pop-Location
           $exe = Get-Item "dist/AppSync-${{ github.ref_name }}-windows-amd64.exe"
           $hash = (Get-FileHash -Algorithm SHA256 -Path $exe.FullName).Hash.ToLower()

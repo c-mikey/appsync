@@ -17,6 +17,7 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/peer"
 	"github.com/appsync-project/appsync/internal/scanner"
+	"github.com/appsync-project/appsync/internal/selfupdate"
 	"github.com/appsync-project/appsync/internal/syncer"
 	"github.com/appsync-project/appsync/internal/uninstaller"
 	"github.com/appsync-project/appsync/internal/updater"
@@ -64,6 +65,8 @@ type AppService struct {
 	peerMgr       *peer.Manager
 	installMgr    *installer.Manager
 	watchEng      *watcher.Engine
+	selfUpdMgr    *selfupdate.Manager
+	quitFn        func()
 	batchAIState  BatchIdentifyState
 	pendingEnroll string
 }
@@ -75,6 +78,7 @@ func NewAppService(store *config.Store) *AppService {
 		peerIcons:  make(map[string]map[string]string),
 		installMgr: installer.NewManager(filepath.Join(store.DataDir(), "downloads")),
 		watchEng:   watcher.NewEngine(store.DataDir()),
+		selfUpdMgr: selfupdate.NewManager(),
 	}
 	svc.loadAllPeerIconsFromDisk()
 	// 默认启动低功耗后台事件监听（多下载目录 ADS + 浏览器历史 + 网盘链接记忆 + 新解压绿色目录 + 新装软件）
@@ -856,6 +860,41 @@ func (s *AppService) ConsumePendingEnrollPath() string {
 	return p
 }
 
+// RegisterQuitHandler 注入主程序优雅退出回调（供自更新替换可执行文件后自动重启使用，使用包级函数避免暴露无意义前端绑定）
+func RegisterQuitHandler(s *AppService, fn func()) {
+	s.mu.Lock()
+	s.quitFn = fn
+	s.mu.Unlock()
+}
+
+// GetAppVersion 返回当前 AppSync 客户端版本号
+func (s *AppService) GetAppVersion() string {
+	return s.selfUpdMgr.GetCurrentVersion()
+}
+
+// CheckAppSelfUpdate 检查 GitHub Releases 是否有新版 AppSync 可更新
+func (s *AppService) CheckAppSelfUpdate() (selfupdate.SelfUpdateInfo, error) {
+	cfg, _ := s.store.Load()
+	ghToken := s.store.DecryptGitHubToken(cfg)
+	return s.selfUpdMgr.Check(context.Background(), ghToken)
+}
+
+// StartAppSelfUpdate 启动 AppSync 一键下载、校验、原子替换并自动重启
+func (s *AppService) StartAppSelfUpdate() (selfupdate.SelfUpdateState, error) {
+	cfg, _ := s.store.Load()
+	ghToken := s.store.DecryptGitHubToken(cfg)
+	s.mu.RLock()
+	qfn := s.quitFn
+	s.mu.RUnlock()
+	return s.selfUpdMgr.StartUpdate(ghToken, qfn)
+}
+
+// GetAppSelfUpdateState 获取当前 AppSync 自更新实时状态与下载进度
+func (s *AppService) GetAppSelfUpdateState() selfupdate.SelfUpdateState {
+	return s.selfUpdMgr.GetState()
+}
+
+// GetWatcherStatus 返回后台实时监听状态
 func (s *AppService) GetWatcherStatus() watcher.WatcherStatus {
 	return s.watchEng.GetStatus()
 }

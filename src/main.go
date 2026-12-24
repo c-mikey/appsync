@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/appsync-project/appsync/internal/config"
+	"github.com/appsync-project/appsync/internal/selfupdate"
 	"github.com/appsync-project/appsync/internal/service"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -20,6 +21,8 @@ var assets embed.FS
 var trayIconPNG []byte
 
 func main() {
+	selfupdate.CleanupOldBinary()
+
 	dataDir := resolveLocalDataDir()
 	store, err := config.NewStore(dataDir)
 	if err != nil {
@@ -69,6 +72,10 @@ func main() {
 	})
 
 	var realQuit atomic.Bool
+	service.RegisterQuitHandler(appSvc, func() {
+		realQuit.Store(true)
+		app.Quit()
+	})
 	mainWindow.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if !realQuit.Load() && appSvc.ShouldMinimizeToTray() {
 			mainWindow.Hide()

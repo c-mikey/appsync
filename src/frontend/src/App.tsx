@@ -34,6 +34,7 @@ import { CircularProgress } from "./components/CircularProgress";
 import { InstallProgressModal } from "./components/InstallProgressModal";
 import { PeerConnectPanel } from "./components/PeerConnectPanel";
 import { QuickLookSheet } from "./components/QuickLookSheet";
+import { SelfUpdateModal } from "./components/SelfUpdateModal";
 import { SettingsSheet } from "./components/SettingsSheet";
 import { UninstallModal } from "./components/UninstallModal";
 import { WatcherEnrollPanel } from "./components/WatcherEnrollPanel";
@@ -54,6 +55,8 @@ import type {
   ProviderKind,
   PublicConfig,
   ScanResult,
+  SelfUpdateInfo,
+  SelfUpdateState,
 } from "./types";
 
 type StageTab = "sync" | "apps" | "watcher";
@@ -175,6 +178,13 @@ export default function App() {
   const [cliInstallRes, setCliInstallRes] = useState<CLIInstallResult | null>(null);
   const [reprobingProviders, setReprobingProviders] = useState(false);
 
+  // AppSync Client Self-Update State
+  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [selfUpdateInfo, setSelfUpdateInfo] = useState<SelfUpdateInfo | null>(null);
+  const [selfUpdateState, setSelfUpdateState] = useState<SelfUpdateState | null>(null);
+  const [checkingSelfUpdate, setCheckingSelfUpdate] = useState(false);
+  const [showSelfUpdateModal, setShowSelfUpdateModal] = useState(false);
+
   // Ctrl+K focuses bottom VisionOS omnibox
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -189,7 +199,38 @@ export default function App() {
 
   useEffect(() => {
     void bootstrap();
+    void api.getAppVersion().then(setAppVersion).catch(() => {});
+    // 启动 3.5 秒后静默检查 AppSync 客户端本体更新（无新版不打扰，有新版仅在左上角 AppSync 旁亮出更新徽章）
+    const autoCheck = setTimeout(() => {
+      void api
+        .checkAppSelfUpdate()
+        .then((info) => {
+          setSelfUpdateInfo(info);
+        })
+        .catch(() => {});
+    }, 3500);
+    return () => clearTimeout(autoCheck);
   }, []);
+
+  // 自更新下载/校验/重启阶段实时轮询进度
+  useEffect(() => {
+    const stg = selfUpdateState?.stage;
+    if (stg !== "downloading" && stg !== "verifying" && stg !== "applying" && stg !== "restarting") {
+      return;
+    }
+    const timer = setInterval(async () => {
+      try {
+        const next = await api.getAppSelfUpdateState();
+        setSelfUpdateState(next);
+        if (next.stage === "error" || next.stage === "up_to_date" || next.stage === "idle") {
+          clearInterval(timer);
+        }
+      } catch {
+        // ignore
+      }
+    }, 350);
+    return () => clearInterval(timer);
+  }, [selfUpdateState?.stage]);
 
   // 轻量监听另一台电脑的双向握手回传（纯本地内存状态查询，零网络开销）：
   // 一旦对方在它的电脑上输入了本机的配对码，本机在 2 秒内自动显示「已连接」并载入对方软件与真实图标！
@@ -635,6 +676,46 @@ export default function App() {
     }
   }
 
+  async function handleCheckSelfUpdate(openModalOnResult = true) {
+    setCheckingSelfUpdate(true);
+    try {
+      const info = await api.checkAppSelfUpdate();
+      setSelfUpdateInfo(info);
+      setSelfUpdateState(await api.getAppSelfUpdateState());
+      if (openModalOnResult) {
+        setShowSelfUpdateModal(true);
+      }
+      if (info.hasUpdate) {
+        showToast("ok", `发现 AppSync 客户端新版 v${info.latestVersion}`);
+      } else if (openModalOnResult) {
+        showToast("ok", `AppSync 已是最新版（v${info.currentVersion}）`);
+      }
+    } catch (err: unknown) {
+      showToast("err", `检查客户端更新失败：${formatErr(err)}`);
+    } finally {
+      setCheckingSelfUpdate(false);
+    }
+  }
+
+  async function handleStartSelfUpdate() {
+    try {
+      const st = await api.startAppSelfUpdate();
+      setSelfUpdateState(st);
+    } catch (err: unknown) {
+      const msg = formatErr(err);
+      setSelfUpdateState({
+        stage: "error",
+        progress: 0,
+        message: msg,
+        downloaded: 0,
+        totalBytes: 0,
+        error: msg,
+        info: selfUpdateInfo || undefined,
+      });
+      showToast("err", msg);
+    }
+  }
+
   // Omnibox submit: if text looks like a pairing code, pair directly!
   async function handleOmniSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -719,7 +800,7 @@ export default function App() {
           borderColor: "var(--border-hairline)",
         }}
       >
-        {/* Brand with custom bespoke AppSync icon */}
+        {/* Brand with custom bespoke AppSync icon + Self-Update badge (only shown when client update exists) */}
         <div className="flex items-center gap-2.5">
           <img
             src={appIconImg}
@@ -729,6 +810,17 @@ export default function App() {
             draggable={false}
           />
           <span className="text-[14px] font-semibold tracking-tight">AppSync</span>
+          {selfUpdateInfo?.hasUpdate && (
+            <button
+              onClick={() => setShowSelfUpdateModal(true)}
+              className="wails-no-drag apple-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              title={`发现 AppSync 客户端新版 v${selfUpdateInfo.latestVersion}，点击查看更新内容并一键重启升级`}
+            >
+              <span className="h-1.5 w-1.5 rounded-full" style={{ background: "var(--accent)" }} />
+              客户端新版 v{selfUpdateInfo.latestVersion}
+            </button>
+          )}
         </div>
 
         {/* Center Continuity Bridge Pill */}
@@ -878,141 +970,191 @@ export default function App() {
         </div>
       )}
 
-      {/* ================= 2. 居中留白主舞台（无左侧栏噪音） ================= */}
+      {/* ================= 2. 居中留白主舞台（顶部工具栏冻结吸顶，列表顺滑滚动） ================= */}
       <main className="flex-1 overflow-auto pb-28">
-        <div className="mx-auto max-w-[960px] px-6 pt-5">
-          {/* Top Segmented Switcher + Quiet Contextual Actions */}
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-            <div
-              className="inline-flex rounded-[11px] p-1 text-xs font-semibold"
-              style={{ background: "var(--bg-surface-alt)" }}
-            >
-              {(
-                [
-                  ["sync", "双机同步", actionableDiffItems.length > 0 ? actionableDiffItems.length : undefined],
-                  ["apps", "我的软件", scan?.summary.actuallyUsed],
-                  ["watcher", "动态记账", undefined],
-                ] as const
-              ).map(([key, label, count]) => {
-                const active = stage === key;
-                return (
-                  <button
-                    key={key}
-                    onClick={() => setStage(key)}
-                    className="apple-press inline-flex items-center gap-1.5 rounded-[8px] px-4 py-1.5"
-                    style={{
-                      background: active ? "var(--bg-surface)" : "transparent",
-                      color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
-                      boxShadow: active ? "var(--shadow-card)" : "none",
-                    }}
-                  >
-                    <span>{label}</span>
-                    {count !== undefined && count > 0 && (
-                      <span
-                        className="rounded-full px-1.5 py-0.2 font-mono text-[10px]"
-                        style={{
-                          background: active ? "var(--accent-soft)" : "transparent",
-                          color: active ? "var(--accent)" : "var(--ink-muted)",
-                        }}
-                      >
-                        {count}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+        {/* 冻结常驻工作区：第 1 行分段导航与操作 + 第 3 行分类筛选条（第 2 行新手状态条留在下方滚动区） */}
+        <div
+          className="sticky top-0 z-20 border-b backdrop-blur-xl"
+          style={{
+            background: "color-mix(in srgb, var(--bg-canvas) 86%, transparent)",
+            borderColor: "var(--border-hairline)",
+          }}
+        >
+          <div className="mx-auto max-w-[960px] space-y-2.5 px-6 py-3">
+            {/* Row 1: Top Segmented Switcher + Quiet Contextual Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div
+                className="inline-flex rounded-[11px] p-1 text-xs font-semibold"
+                style={{ background: "var(--bg-surface-alt)" }}
+              >
+                {(
+                  [
+                    ["sync", "双机同步", actionableDiffItems.length > 0 ? actionableDiffItems.length : undefined],
+                    ["apps", "我的软件", scan?.summary.actuallyUsed],
+                    ["watcher", "动态记账", undefined],
+                  ] as const
+                ).map(([key, label, count]) => {
+                  const active = stage === key;
+                  return (
+                    <button
+                      key={key}
+                      onClick={() => setStage(key)}
+                      className="apple-press inline-flex items-center gap-1.5 rounded-[8px] px-4 py-1.5"
+                      style={{
+                        background: active ? "var(--bg-surface)" : "transparent",
+                        color: active ? "var(--ink-primary)" : "var(--ink-secondary)",
+                        boxShadow: active ? "var(--shadow-card)" : "none",
+                      }}
+                    >
+                      <span>{label}</span>
+                      {count !== undefined && count > 0 && (
+                        <span
+                          className="rounded-full px-1.5 py-0.2 font-mono text-[10px]"
+                          style={{
+                            background: active ? "var(--accent-soft)" : "transparent",
+                            color: active ? "var(--accent)" : "var(--ink-muted)",
+                          }}
+                        >
+                          {count}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
 
-            {stage === "apps" && (
-              <div className="flex items-center gap-2">
-                {pendingAICount > 0 && (
+              {stage === "apps" && (
+                <div className="flex items-center gap-2">
+                  {pendingAICount > 0 && (
+                    <button
+                      onClick={handleStartBatchIdentify}
+                      disabled={Boolean(batchAI?.running)}
+                      className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    >
+                      {batchAI?.running ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      {batchAI?.running
+                        ? `识别中 ${batchAI.completed}/${batchAI.total}`
+                        : `补齐 ${pendingAICount} 款来源`}
+                    </button>
+                  )}
+
                   <button
-                    onClick={handleStartBatchIdentify}
-                    disabled={Boolean(batchAI?.running)}
-                    className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
-                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                    onClick={handleCheckUpdates}
+                    disabled={checkingUpdates}
+                    className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium"
+                    style={{
+                      background:
+                        updatesRes && updatesRes.updatesFound > 0
+                          ? "var(--warn-soft)"
+                          : "var(--bg-surface)",
+                      color:
+                        updatesRes && updatesRes.updatesFound > 0
+                          ? "var(--warn)"
+                          : "var(--ink-secondary)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                    title="检测本机已安装的第三方软件是否有官方新版本可升级"
                   >
-                    {batchAI?.running ? (
+                    {checkingUpdates ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
+                      <ArrowUpCircle className="h-3.5 w-3.5" />
                     )}
-                    {batchAI?.running
-                      ? `识别中 ${batchAI.completed}/${batchAI.total}`
-                      : `补齐 ${pendingAICount} 款来源`}
+                    {updatesRes && updatesRes.updatesFound > 0
+                      ? `${updatesRes.updatesFound} 款可升级`
+                      : "检测软件新版"}
                   </button>
-                )}
 
-                <button
-                  onClick={handleCheckUpdates}
-                  disabled={checkingUpdates}
-                  className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium"
-                  style={{
-                    background:
-                      updatesRes && updatesRes.updatesFound > 0
-                        ? "var(--warn-soft)"
-                        : "var(--bg-surface)",
-                    color:
-                      updatesRes && updatesRes.updatesFound > 0
-                        ? "var(--warn)"
-                        : "var(--ink-secondary)",
-                    border: "1px solid var(--border-hairline)",
-                  }}
-                >
-                  {checkingUpdates ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <ArrowUpCircle className="h-3.5 w-3.5" />
-                  )}
-                  {updatesRes && updatesRes.updatesFound > 0
-                    ? `${updatesRes.updatesFound} 款可升级`
-                    : "检查新版"}
-                </button>
-
-                <button
-                  onClick={handleRescan}
-                  disabled={scanning}
-                  className="apple-press rounded-full p-2"
-                  style={{
-                    background: "var(--bg-surface)",
-                    border: "1px solid var(--border-hairline)",
-                    color: "var(--ink-secondary)",
-                  }}
-                  title="重新扫描本机软件"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
-                </button>
-
-                <div
-                  className="inline-flex rounded-[9px] p-0.5"
-                  style={{ background: "var(--bg-surface-alt)" }}
-                >
                   <button
-                    onClick={() => setAppsLayout("list")}
-                    className="rounded-[7px] p-1.5"
+                    onClick={handleRescan}
+                    disabled={scanning}
+                    className="apple-press rounded-full p-2"
                     style={{
-                      background: appsLayout === "list" ? "var(--bg-surface)" : "transparent",
-                      color: appsLayout === "list" ? "var(--ink-primary)" : "var(--ink-muted)",
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-hairline)",
+                      color: "var(--ink-secondary)",
                     }}
-                    title="清爽列表视图"
+                    title="重新扫描本机软件"
                   >
-                    <List className="h-3.5 w-3.5" />
+                    <RefreshCw className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`} />
                   </button>
-                  <button
-                    onClick={() => setAppsLayout("grid")}
-                    className="rounded-[7px] p-1.5"
-                    style={{
-                      background: appsLayout === "grid" ? "var(--bg-surface)" : "transparent",
-                      color: appsLayout === "grid" ? "var(--ink-primary)" : "var(--ink-muted)",
-                    }}
-                    title="精工器物画廊视图"
+
+                  <div
+                    className="inline-flex rounded-[9px] p-0.5"
+                    style={{ background: "var(--bg-surface-alt)" }}
                   >
-                    <LayoutGrid className="h-3.5 w-3.5" />
-                  </button>
+                    <button
+                      onClick={() => setAppsLayout("list")}
+                      className="rounded-[7px] p-1.5"
+                      style={{
+                        background: appsLayout === "list" ? "var(--bg-surface)" : "transparent",
+                        color: appsLayout === "list" ? "var(--ink-primary)" : "var(--ink-muted)",
+                      }}
+                      title="清爽列表视图"
+                    >
+                      <List className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      onClick={() => setAppsLayout("grid")}
+                      className="rounded-[7px] p-1.5"
+                      style={{
+                        background: appsLayout === "grid" ? "var(--bg-surface)" : "transparent",
+                        color: appsLayout === "grid" ? "var(--ink-primary)" : "var(--ink-muted)",
+                      }}
+                      title="精工器物画廊视图"
+                    >
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
+              )}
+            </div>
+
+            {/* Row 3 (Frozen): Quiet filter bar when viewing "我的软件" */}
+            {stage === "apps" && (
+              <div className="flex items-center justify-between px-0.5 text-xs">
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      ["all", "全部"],
+                      ["installer", "安装版"],
+                      ["portable", "绿色免安装"],
+                      ["msix", "Store / MSIX"],
+                    ] as const
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      onClick={() => setKindFilter(k)}
+                      className="apple-press rounded-full px-3 py-1 font-medium"
+                      style={{
+                        background: kindFilter === k ? "var(--ink-primary)" : "transparent",
+                        color: kindFilter === k ? "var(--bg-surface)" : "var(--ink-secondary)",
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex cursor-pointer items-center gap-1.5" style={{ color: "var(--ink-secondary)" }}>
+                  <input
+                    type="checkbox"
+                    checked={onlyUsed}
+                    onChange={(e) => setOnlyUsed(e.target.checked)}
+                    className="accent-[#0071e3]"
+                  />
+                  仅看真正在用的（{filteredApps.length}）
+                </label>
               </div>
             )}
           </div>
+        </div>
+
+        <div className="mx-auto max-w-[960px] px-6 pt-4">
 
           {/* 3-Step First-Principles Onboarding Strip (Whisper-quiet & Dismissible) */}
           {showOnboarding && stage !== "watcher" && (
@@ -1199,41 +1341,6 @@ export default function App() {
           {/* ============== VIEW A: 我的软件（清爽列表 / 精工画廊） ============== */}
           {stage === "apps" && (
             <div className="space-y-4">
-              {/* Quiet filter bar */}
-              <div className="flex items-center justify-between px-1 text-xs">
-                <div className="flex items-center gap-1.5">
-                  {(
-                    [
-                      ["all", "全部"],
-                      ["installer", "安装版"],
-                      ["portable", "绿色免安装"],
-                      ["msix", "Store / MSIX"],
-                    ] as const
-                  ).map(([k, label]) => (
-                    <button
-                      key={k}
-                      onClick={() => setKindFilter(k)}
-                      className="apple-press rounded-full px-3 py-1 font-medium"
-                      style={{
-                        background: kindFilter === k ? "var(--ink-primary)" : "transparent",
-                        color: kindFilter === k ? "var(--bg-surface)" : "var(--ink-secondary)",
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <label className="flex cursor-pointer items-center gap-1.5" style={{ color: "var(--ink-secondary)" }}>
-                  <input
-                    type="checkbox"
-                    checked={onlyUsed}
-                    onChange={(e) => setOnlyUsed(e.target.checked)}
-                    className="accent-[#0071e3]"
-                  />
-                  仅看真正在用的（{filteredApps.length}）
-                </label>
-              </div>
-
               {/* LIST MODE (iOS Inset Grouped List) */}
               {appsLayout === "list" && (
                 <div className="apple-surface overflow-hidden rounded-[16px]">
@@ -1675,6 +1782,9 @@ export default function App() {
           installingCLI={installingCLI}
           cliInstallRes={cliInstallRes}
           reprobingProviders={reprobingProviders}
+          appVersion={appVersion}
+          selfUpdateInfo={selfUpdateInfo}
+          checkingSelfUpdate={checkingSelfUpdate}
           setFormMachineName={setFormMachineName}
           setFormRepoUrl={setFormRepoUrl}
           setFormPortableDirs={setFormPortableDirs}
@@ -1711,6 +1821,8 @@ export default function App() {
           onInstallNodeJS={handleInstallNodeJS}
           onLaunchCLILogin={handleLaunchCLILogin}
           onReprobeProviders={handleReprobeProviders}
+          onCheckSelfUpdate={() => void handleCheckSelfUpdate(true)}
+          onOpenSelfUpdateModal={() => setShowSelfUpdateModal(true)}
           onSave={handleSaveConfig}
           onSaveAndTest={handleSaveAndTestConnection}
           onClose={() => setShowSettings(false)}
@@ -1776,6 +1888,18 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {showSelfUpdateModal && (
+        <SelfUpdateModal
+          appVersion={appVersion}
+          info={selfUpdateInfo}
+          state={selfUpdateState}
+          checking={checkingSelfUpdate}
+          onCheckAgain={() => void handleCheckSelfUpdate(true)}
+          onStartUpdate={() => void handleStartSelfUpdate()}
+          onClose={() => setShowSelfUpdateModal(false)}
+        />
       )}
 
       {installBatch && showInstallModal && (

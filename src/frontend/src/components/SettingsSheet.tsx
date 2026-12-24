@@ -21,6 +21,7 @@ import type {
   ConnectionTestResult,
   ProviderKind,
   PublicConfig,
+  SelfUpdateInfo,
 } from "../types";
 
 interface Props {
@@ -48,6 +49,9 @@ interface Props {
   installingCLI: ProviderKind | "nodejs" | null;
   cliInstallRes: CLIInstallResult | null;
   reprobingProviders: boolean;
+  appVersion: string;
+  selfUpdateInfo: SelfUpdateInfo | null;
+  checkingSelfUpdate: boolean;
   setFormMachineName: (v: string) => void;
   setFormRepoUrl: (v: string) => void;
   setFormPortableDirs: (v: string) => void;
@@ -67,6 +71,8 @@ interface Props {
   onInstallNodeJS: () => void;
   onLaunchCLILogin: (kind: ProviderKind) => void;
   onReprobeProviders: () => void;
+  onCheckSelfUpdate: () => void;
+  onOpenSelfUpdateModal: () => void;
   onSave: (e: React.FormEvent) => void;
   onSaveAndTest: () => void;
   onClose: () => void;
@@ -481,12 +487,41 @@ export function SettingsSheet(p: Props) {
 
           {/* Footer */}
           <div
-            className="flex items-center justify-between border-t pt-4"
+            className="flex flex-wrap items-center justify-between gap-2 border-t pt-4"
             style={{ borderColor: "var(--border-hairline)" }}
           >
-            <div className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-              <HardDrive className="h-3.5 w-3.5" />
-              <span className="max-w-[260px] truncate">{p.cfg?.dataDir}</span>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+              <span className="inline-flex items-center gap-1.5 font-mono">
+                AppSync v{p.appVersion}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  p.selfUpdateInfo?.hasUpdate ? p.onOpenSelfUpdateModal() : p.onCheckSelfUpdate()
+                }
+                disabled={p.checkingSelfUpdate}
+                className="apple-press inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] font-semibold disabled:opacity-50"
+                style={{
+                  background: p.selfUpdateInfo?.hasUpdate ? "var(--accent-soft)" : "var(--bg-surface-alt)",
+                  color: p.selfUpdateInfo?.hasUpdate ? "var(--accent)" : "var(--ink-secondary)",
+                }}
+                title="检查 AppSync 客户端本体是否有新版本可更新"
+              >
+                {p.checkingSelfUpdate ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+                {p.checkingSelfUpdate
+                  ? "检查更新中..."
+                  : p.selfUpdateInfo?.hasUpdate
+                  ? `客户端新版 v${p.selfUpdateInfo.latestVersion} · 去更新`
+                  : "检查客户端更新"}
+              </button>
+              <span className="inline-flex items-center gap-1 opacity-75" title={p.cfg?.dataDir}>
+                <HardDrive className="h-3 w-3" />
+                <span className="max-w-[140px] truncate">{p.cfg?.dataDir}</span>
+              </span>
             </div>
             <div className="flex items-center gap-2">
               <button

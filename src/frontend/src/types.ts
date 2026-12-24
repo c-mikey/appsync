@@ -439,3 +439,37 @@ export interface InspectExeResult {
   source: SourceInfo;
   alreadyKnown: boolean;
 }
+
+export interface SelfUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseTitle?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  assetName?: string;
+  downloadUrl?: string;
+  assetSize?: number;
+  expectedSha256?: string;
+  publishedAt?: string;
+  checkedAt: string;
+  note?: string;
+}
+
+export interface SelfUpdateState {
+  stage:
+    | "idle"
+    | "checking"
+    | "downloading"
+    | "verifying"
+    | "applying"
+    | "restarting"
+    | "up_to_date"
+    | "error";
+  progress: number;
+  message: string;
+  downloaded: number;
+  totalBytes: number;
+  info?: SelfUpdateInfo;
+  error?: string;
+}

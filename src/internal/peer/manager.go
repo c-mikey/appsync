@@ -243,7 +243,10 @@ func (m *Manager) ConnectByLANTarget(ctx context.Context, ips []string, port int
 		return nil, nil, errors.New("缺少对方电脑的局域网地址或端口")
 	}
 	token := DeriveAuthToken(pin)
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 
 	localBundle, _ := m.buildLocalBundle()
 	localPayload, _ := MarshalPeerBundle(localBundle.Manifest, localBundle.Icons)

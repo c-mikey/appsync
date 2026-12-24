@@ -22,6 +22,8 @@ import type {
   PublicConfig,
   SaveConfigRequest,
   ScanResult,
+  SelfUpdateInfo,
+  SelfUpdateState,
   ShareStatus,
   StandardUninstallResult,
   UninstallPlan,
@@ -113,4 +115,11 @@ export const api = {
     AppService.IsAutoStartEnabled() as unknown as Promise<boolean>,
   toggleAutoStart: (enable: boolean) =>
     AppService.ToggleAutoStart(enable) as unknown as Promise<boolean>,
+  getAppVersion: () => AppService.GetAppVersion() as unknown as Promise<string>,
+  checkAppSelfUpdate: () =>
+    AppService.CheckAppSelfUpdate() as unknown as Promise<SelfUpdateInfo>,
+  startAppSelfUpdate: () =>
+    AppService.StartAppSelfUpdate() as unknown as Promise<SelfUpdateState>,
+  getAppSelfUpdateState: () =>
+    AppService.GetAppSelfUpdateState() as unknown as Promise<SelfUpdateState>,
 };
