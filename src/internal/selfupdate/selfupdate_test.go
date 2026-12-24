@@ -77,3 +77,42 @@ func TestCheckReleaseWithSHA256Sums(t *testing.T) {
 		t.Fatalf("expected sha256 %s, got %s", wantHash, info.ExpectedSHA256)
 	}
 }
+
+func TestCheckFallsBackToWebRedirectOnRateLimit403(t *testing.T) {
+	wantHash := "f5ef30b96ba6883afb32352d67b0186dbf95d41699e1faa6b7b66cccea9d4dcc"
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/chengmignqi6-dot/appsync/releases/latest":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case "/chengmignqi6-dot/appsync/releases/latest":
+			w.Header().Set("Location", srv.URL+"/chengmignqi6-dot/appsync/releases/tag/v0.2.0")
+			w.WriteHeader(http.StatusFound)
+		case "/chengmignqi6-dot/appsync/releases/download/v0.2.0/SHA256SUMS.txt":
+			fmt.Fprintf(w, "%s  AppSync-v0.2.0-windows-amd64.exe\n", wantHash)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewManager()
+	mgr.apiBase = srv.URL
+	mgr.webBase = srv.URL
+
+	info, err := mgr.Check(context.Background(), "")
+	if err != nil {
+		t.Fatalf("expected 403 fallback to succeed, got error: %v", err)
+	}
+	if !info.HasUpdate || info.LatestVersion != "0.2.0" {
+		t.Fatalf("expected v0.2.0 update via fallback, got %+v", info)
+	}
+	if info.ExpectedSHA256 != wantHash {
+		t.Fatalf("expected sha256 %s, got %s", wantHash, info.ExpectedSHA256)
+	}
+	wantDL := srv.URL + "/chengmignqi6-dot/appsync/releases/download/v0.2.0/AppSync-v0.2.0-windows-amd64.exe"
+	if info.DownloadURL != wantDL {
+		t.Fatalf("expected download URL %s, got %s", wantDL, info.DownloadURL)
+	}
+}

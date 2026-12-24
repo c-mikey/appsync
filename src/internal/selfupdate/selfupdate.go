@@ -62,6 +62,7 @@ type SelfUpdateState struct {
 type Manager struct {
 	mu      sync.RWMutex
 	apiBase string
+	webBase string
 	repo    string
 	state   SelfUpdateState
 	last    *SelfUpdateInfo
@@ -70,6 +71,7 @@ type Manager struct {
 func NewManager() *Manager {
 	return &Manager{
 		apiBase: "https://api.github.com",
+		webBase: "https://github.com",
 		repo:    DefaultRepo,
 		state:   SelfUpdateState{Stage: "idle"},
 	}
@@ -149,6 +151,10 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		return info, nil
 	}
 	if resp.StatusCode >= 400 {
+		// 公共代理/无 Token 时 api.github.com 易触发 403/429 限流，自动无缝切到零限流 releases/latest 重定向通道
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil {
+			return fb, nil
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		errMsg := fmt.Sprintf("GitHub API 返回 HTTP %d（%s）", resp.StatusCode, strings.TrimSpace(string(body)))
 		m.setError(errMsg)
@@ -236,6 +242,127 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 	}
 	m.mu.Unlock()
 	return info, nil
+}
+
+// checkViaWebRedirect 零限流兜底：通过 github.com/<repo>/releases/latest 的 302 重定向获取最新 tag，
+// 再直接读取该 Release 下的 SHA256SUMS.txt 拿到精确的 Windows 安装包文件名与哈希（完全不消耗 GitHub API 额度）。
+func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Client, cur, now, ghToken string) (SelfUpdateInfo, error) {
+	m.mu.RLock()
+	webBase := strings.TrimRight(m.webBase, "/")
+	repo := m.repo
+	m.mu.RUnlock()
+	if webBase == "" {
+		webBase = "https://github.com"
+	}
+
+	noRedirect := *baseClient
+	noRedirect.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	latestURL := fmt.Sprintf("%s/%s/releases/latest", webBase, repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+	if err != nil {
+		return SelfUpdateInfo{}, err
+	}
+	req.Header.Set("User-Agent", "AppSync-SelfUpdater/"+cur)
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return SelfUpdateInfo{}, err
+	}
+	resp.Body.Close()
+
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 || !strings.Contains(loc, "/releases/tag/") {
+		return SelfUpdateInfo{}, fmt.Errorf("unexpected redirect HTTP %d", resp.StatusCode)
+	}
+	tag := strings.TrimSpace(loc[strings.Index(loc, "/releases/tag/")+len("/releases/tag/"):])
+	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
+		tag = tag[:q]
+	}
+	if tag == "" {
+		return SelfUpdateInfo{}, errors.New("empty release tag")
+	}
+
+	latest := normalizeVer(tag)
+	releaseURL := loc
+	if strings.HasPrefix(releaseURL, "/") {
+		releaseURL = webBase + releaseURL
+	}
+
+	// 从零限流直链拉取 SHA256SUMS.txt，自动匹配当前架构的 .exe 文件名与 SHA-256
+	assetName := fmt.Sprintf("AppSync-%s-windows-amd64.exe", tag)
+	expectedSHA := ""
+	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, tag)
+	if sumsReq, sErr := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil); sErr == nil {
+		sumsReq.Header.Set("User-Agent", "AppSync-SelfUpdater/"+cur)
+		if sumsResp, dErr := baseClient.Do(sumsReq); dErr == nil {
+			if sumsResp.StatusCode < 400 {
+				if raw, rErr := io.ReadAll(io.LimitReader(sumsResp.Body, 256*1024)); rErr == nil {
+					if name, hash := findAssetInSHA256Sums(string(raw), ".exe", "windows"); name != "" {
+						assetName = name
+						expectedSHA = hash
+					}
+				}
+			}
+			sumsResp.Body.Close()
+		}
+	}
+
+	downloadURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, tag, assetName)
+	hasUpdate := latest != "" && CompareSemVer(latest, cur) > 0
+	note := "当前已是最新版本"
+	if hasUpdate {
+		note = fmt.Sprintf("发现新版本 v%s，支持一键下载校验并自动重启更新", latest)
+	}
+	info := SelfUpdateInfo{
+		CurrentVersion: cur,
+		LatestVersion:  latest,
+		HasUpdate:      hasUpdate,
+		ReleaseTitle:   "AppSync " + tag,
+		ReleaseNotes:   "通过零限流直连通道检测到官方新版本（支持 PE + SHA-256 完整校验与原地自动重启更新）。",
+		ReleaseURL:     releaseURL,
+		AssetName:      assetName,
+		DownloadURL:    downloadURL,
+		ExpectedSHA256: expectedSHA,
+		CheckedAt:      now,
+		Note:           note,
+	}
+
+	m.mu.Lock()
+	m.last = &info
+	if hasUpdate {
+		m.state = SelfUpdateState{Stage: "idle", Message: info.Note, Info: &info}
+	} else {
+		m.state = SelfUpdateState{Stage: "up_to_date", Message: info.Note, Info: &info}
+	}
+	m.mu.Unlock()
+	return info, nil
+}
+
+func findAssetInSHA256Sums(content, extSuffix, keyword string) (string, string) {
+	content = strings.TrimPrefix(content, "\uFEFF")
+	sc := bufio.NewScanner(strings.NewReader(content))
+	var fallbackName, fallbackHash string
+	for sc.Scan() {
+		fields := strings.Fields(strings.TrimSpace(sc.Text()))
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(strings.TrimSpace(fields[0]))
+		name := filepath.Base(strings.TrimPrefix(strings.TrimSpace(fields[1]), "*"))
+		low := strings.ToLower(name)
+		if len(hash) != 64 || !strings.HasSuffix(low, extSuffix) {
+			continue
+		}
+		if keyword != "" && strings.Contains(low, strings.ToLower(keyword)) {
+			return name, hash
+		}
+		if fallbackName == "" {
+			fallbackName = name
+			fallbackHash = hash
+		}
+	}
+	return fallbackName, fallbackHash
 }
 
 // StartUpdate 异步下载新版 appsync.exe、校验 PE 与 SHA-256、原子替换当前可执行文件并重启新进程

@@ -111,6 +111,24 @@ func checkGitHubLatest(ctx context.Context, client *http.Client, app model.AppEn
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
+		// 公共代理/无 Token 时 api.github.com 易触发 403/429 限流，自动回退零限流 releases/latest 重定向
+		if tag, relURL, ok := fetchLatestTagViaWebRedirect(ctx, client, repo); ok {
+			hasUpd := CompareSemver(tag, app.Version) > 0
+			msg := "已是最新版本"
+			if hasUpd {
+				msg = fmt.Sprintf("发现新版本 %s（当前 %s）", tag, app.Version)
+			}
+			return UpdateInfo{
+				AppID:          app.AppID,
+				DisplayName:    app.DisplayName,
+				CurrentVersion: app.Version,
+				LatestVersion:  tag,
+				HasUpdate:      hasUpd,
+				ReleaseURL:     relURL,
+				CheckedAt:      now,
+				Message:        msg,
+			}
+		}
 		return UpdateInfo{AppID: app.AppID, DisplayName: app.DisplayName, CurrentVersion: app.Version, CheckedAt: now, Message: fmt.Sprintf("GitHub API HTTP %d", resp.StatusCode)}
 	}
 
@@ -175,4 +193,33 @@ func CompareSemver(a, b string) int {
 		}
 	}
 	return 0
+}
+
+func fetchLatestTagViaWebRedirect(ctx context.Context, baseClient *http.Client, repo string) (string, string, bool) {
+	noRedirect := *baseClient
+	noRedirect.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://github.com/%s/releases/latest", strings.Trim(repo, "/")), nil)
+	if err != nil {
+		return "", "", false
+	}
+	req.Header.Set("User-Agent", "AppSync/1.0")
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return "", "", false
+	}
+	resp.Body.Close()
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 || !strings.Contains(loc, "/releases/tag/") {
+		return "", "", false
+	}
+	tag := strings.TrimSpace(loc[strings.Index(loc, "/releases/tag/")+len("/releases/tag/"):])
+	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
+		tag = tag[:q]
+	}
+	if tag == "" {
+		return "", "", false
+	}
+	return tag, loc, true
 }

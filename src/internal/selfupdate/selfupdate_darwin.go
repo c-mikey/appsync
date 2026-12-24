@@ -57,6 +57,7 @@ type SelfUpdateState struct {
 type Manager struct {
 	mu      sync.RWMutex
 	apiBase string
+	webBase string
 	repo    string
 	state   SelfUpdateState
 	last    *SelfUpdateInfo
@@ -65,6 +66,7 @@ type Manager struct {
 func NewManager() *Manager {
 	return &Manager{
 		apiBase: "https://api.github.com",
+		webBase: "https://github.com",
 		repo:    DefaultRepo,
 		state:   SelfUpdateState{Stage: "idle"},
 	}
@@ -153,6 +155,9 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		return info, nil
 	}
 	if resp.StatusCode >= 400 {
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil {
+			return fb, nil
+		}
 		return SelfUpdateInfo{CurrentVersion: cur, CheckedAt: now}, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
 	}
 
@@ -215,6 +220,83 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 		AssetSize:      assetSize,
 		ExpectedSHA256: assetDigest,
 		PublishedAt:    rel.PublishedAt,
+		CheckedAt:      now,
+		Note:           note,
+	}
+	m.mu.Lock()
+	m.last = &info
+	stage := "up_to_date"
+	if hasUpdate {
+		stage = "idle"
+	}
+	m.state = SelfUpdateState{Stage: stage, Message: note, Info: &info}
+	m.mu.Unlock()
+	return info, nil
+}
+
+func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Client, cur, now string) (SelfUpdateInfo, error) {
+	m.mu.RLock()
+	webBase := strings.TrimRight(m.webBase, "/")
+	repo := m.repo
+	m.mu.RUnlock()
+	if webBase == "" {
+		webBase = "https://github.com"
+	}
+
+	noRedirect := *baseClient
+	noRedirect.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/%s/releases/latest", webBase, repo), nil)
+	if err != nil {
+		return SelfUpdateInfo{}, err
+	}
+	req.Header.Set("User-Agent", "AppSync-macOS-SelfUpdater/"+cur)
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return SelfUpdateInfo{}, err
+	}
+	resp.Body.Close()
+
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 || !strings.Contains(loc, "/releases/tag/") {
+		return SelfUpdateInfo{}, fmt.Errorf("unexpected redirect HTTP %d", resp.StatusCode)
+	}
+	tag := strings.TrimSpace(loc[strings.Index(loc, "/releases/tag/")+len("/releases/tag/"):])
+	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
+		tag = tag[:q]
+	}
+	if tag == "" {
+		return SelfUpdateInfo{}, errors.New("empty release tag")
+	}
+
+	latest := normalizeVer(tag)
+	archKey := "darwin-" + runtime.GOARCH
+	assetName := fmt.Sprintf("AppSync-%s-%s.zip", tag, archKey)
+	expectedSHA := ""
+	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, tag)
+	if sum, err := fetchSums(ctx, baseClient, sumsURL, assetName, ""); err == nil {
+		expectedSHA = sum
+	}
+	releaseURL := loc
+	if strings.HasPrefix(releaseURL, "/") {
+		releaseURL = webBase + releaseURL
+	}
+	downloadURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, tag, assetName)
+	hasUpdate := latest != "" && CompareSemVer(latest, cur) > 0
+	note := "当前已是最新版本"
+	if hasUpdate {
+		note = fmt.Sprintf("发现 macOS 新版本 v%s，支持一键下载校验并重启更新", latest)
+	}
+	info := SelfUpdateInfo{
+		CurrentVersion: cur,
+		LatestVersion:  latest,
+		HasUpdate:      hasUpdate,
+		ReleaseTitle:   "AppSync " + tag,
+		ReleaseURL:     releaseURL,
+		AssetName:      assetName,
+		DownloadURL:    downloadURL,
+		ExpectedSHA256: expectedSHA,
 		CheckedAt:      now,
 		Note:           note,
 	}
