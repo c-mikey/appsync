@@ -221,13 +221,9 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 				matched[candidate] = true
 			}
 		case m.localIndex < 0:
-			if _, ok := CompareAppVersions(app.Version, app.Version); !ok {
-				item.Status = model.DiffVersionUnknown
-				result.VersionUnknownCount++
-			} else {
-				item.Status = model.DiffMissingOnLocal
-				result.MissingCount++
-			}
+			// An unknown version can block automatic installation, not presence detection.
+			item.Status = model.DiffMissingOnLocal
+			result.MissingCount++
 		default:
 			matched[m.localIndex] = true
 			localApp := local.Apps[m.localIndex]

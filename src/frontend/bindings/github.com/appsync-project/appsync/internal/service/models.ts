@@ -145,11 +145,13 @@ export class InstallReviewItem {
     "source": string;
     "kind": string;
     "tag": string;
+    "prerelease": boolean;
     "file": string;
     "digest": string;
     "target": string;
     "chooseRoot": boolean;
     "reason": string;
+    "manualUrl"?: string;
 
     /** Creates a new InstallReviewItem instance. */
     constructor($$source: Partial<InstallReviewItem> = {}) {
@@ -176,6 +178,9 @@ export class InstallReviewItem {
         }
         if (!("tag" in $$source)) {
             this["tag"] = "";
+        }
+        if (!("prerelease" in $$source)) {
+            this["prerelease"] = false;
         }
         if (!("file" in $$source)) {
             this["file"] = "";

@@ -1,3 +1,4 @@
+import { downloadSource, installationOrigin, verifiedDeployment } from "../workflow";
 import React, { useEffect, useState } from "react";
 import {
   Archive,
@@ -107,21 +108,23 @@ export function QuickLookSheet({
       : app.installKind === "unknown" ? "安装方式待确认"
       : "包管理器";
 
-  const primarySource =
-    app.source.wingetId
-      ? `winget · ${app.source.wingetId}`
-      : app.source.githubRepo
-      ? `github.com/${app.source.githubRepo}`
-      : app.source.downloadPageUrl || app.source.homepageUrl || "暂未识别";
+  const source = downloadSource(app);
+  const deployment = verifiedDeployment(app);
+  const evidence: Record<string, string> = {
+    app_updater_meta: "软件内置的更新配置", electron_meta: "软件包中登记的项目",
+    registry_url: "系统登记的网址", known_source: "发布者、产品名与程序入口匹配",
+    builtin_catalog: "本机软件信息与产品目录匹配", winget_registration: "WinGet 安装记录",
+    winget_catalog: "安装登记与 WinGet 目录匹配",
+  };
 
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[3px]"
+      className="fixed inset-0 z-[65] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[3px]"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="apple-glass animate-quicklook w-full max-w-[440px] overflow-hidden rounded-[22px] p-5"
+        className="apple-glass animate-quicklook w-full max-h-[90vh] max-w-[440px] overflow-y-auto rounded-[22px] p-5"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3">
@@ -162,12 +165,16 @@ export function QuickLookSheet({
               className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold text-white"
               style={{ background: "var(--accent)" }}
             >
-              核对升级
+              确认更新方式
             </button>
           </div>
         )}
 
-        {/* Inset Metadata Grid */}
+        <div className="mt-3 space-y-1 break-words text-xs text-[var(--ink-secondary)]">
+          <p>原安装渠道 · {installationOrigin(app)}</p>
+          {deployment && <p>当前版本由 AppSync 通过 {deployment} 安装或更新</p>}
+          {!!updateInfo?.message && !updateInfo.hasUpdate && <p>更新检查 · {updateInfo.message}</p>}
+        </div>
         <div
           className="mt-4 space-y-3 rounded-[15px] p-3.5 text-xs"
           style={{ background: "var(--bg-surface-alt)" }}
@@ -175,7 +182,7 @@ export function QuickLookSheet({
           <div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                来源档案 {app.customLocked ? "（已锁定自定义，不自动覆盖）" : ""}
+                {source.prefix} {app.customLocked ? "（已锁定自定义，不自动覆盖）" : ""}
               </span>
               <button
                 type="button"
@@ -251,18 +258,11 @@ export function QuickLookSheet({
             ) : (
               <div className="mt-0.5 flex items-center justify-between gap-2">
                 <span className="truncate font-mono text-[11.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                  {primarySource}
+                  {source.label || "尚未确认"}
                 </span>
-                {(app.source.downloadPageUrl || app.source.homepageUrl || app.source.githubRepo) && (
+                {source.address && (
                   <button
-                    onClick={() =>
-                      onCopy(
-                        "来源地址",
-                        app.source.downloadPageUrl ||
-                          app.source.homepageUrl ||
-                          `https://github.com/${app.source.githubRepo}`
-                      )
-                    }
+                    onClick={() => onCopy("下载来源", source.address)}
                     className="apple-press inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
                     style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
                   >
@@ -273,6 +273,8 @@ export function QuickLookSheet({
             )}
           </div>
 
+          {!editingSource && source.label && evidence[app.source.resolvedBy || ""] &&
+            <p className="text-[11px] text-[var(--ink-secondary)]">依据 · {evidence[app.source.resolvedBy || ""]}</p>}
           {app.source.shareCode && (
             <div
               className="flex items-center justify-between border-t pt-2.5"
@@ -302,15 +304,15 @@ export function QuickLookSheet({
           >
             <div className="min-w-0">
               <div className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                发布者 / 数字签名
+                {app.clueSignals?.includes("verified_product_signer") ? "已验证的签名者" : "登记或文件中的发布者"}
               </div>
               <div className="mt-0.5 truncate font-medium" style={{ color: "var(--ink-primary)" }}>
-                {app.signerSubject || app.publisher || "无签名信息"}
+                {(app.clueSignals?.includes("verified_product_signer") ? app.signerSubject : app.publisher) || "未记录"}
               </div>
             </div>
             <div className="min-w-0">
               <div className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                私有云兜底包
+                私有备份
               </div>
               <div
                 className="mt-0.5 truncate font-medium"
@@ -372,7 +374,7 @@ export function QuickLookSheet({
             style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
           >
             {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-            {app.backupAsset ? "更新私有兜底包" : "备份私有兜底包"}
+            {app.backupAsset ? "更新私有备份" : "备份私有备份"}
           </button>
           <button
             disabled={app.locationUnavailable || app.installKind === "unknown"}
@@ -384,7 +386,7 @@ export function QuickLookSheet({
             style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            {app.installKind === "unknown" ? "安装方式待确认，暂不清理" : app.installKind === "msix" ? "卸载应用" : "深度卸载与残留清理"}
+            {app.installKind === "unknown" ? "安装方式待确认，暂不清理" : app.installKind === "msix" ? "卸载应用" : "卸载与清理"}
           </button>
         </div>
       </div>

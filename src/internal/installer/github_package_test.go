@@ -96,6 +96,8 @@ func TestGitHubPackageRemainsPinnedAfterPreflight(t *testing.T) {
 		{"digest changed", func(r *netutil.GitHubRelease) { r.Assets[0].Digest = "sha256:" + strings.Repeat("b", 64) }},
 		{"asset replaced", func(r *netutil.GitHubRelease) { r.Assets[0].ID++ }},
 		{"release replaced", func(r *netutil.GitHubRelease) { r.ID++ }},
+		{"size changed", func(r *netutil.GitHubRelease) { r.Assets[0].Size++ }},
+		{"release unpublished", func(r *netutil.GitHubRelease) { r.Draft = true }},
 		{"asset removed", func(r *netutil.GitHubRelease) { r.Assets = nil }},
 		{"tag changed", func(r *netutil.GitHubRelease) { r.TagName = "v0.5.4" }},
 		{"URL changed", func(r *netutil.GitHubRelease) {
@@ -125,6 +127,39 @@ func TestGitHubPackageRemainsPinnedAfterPreflight(t *testing.T) {
 	}
 }
 
+func TestCapwiseWindowsUpdateRequiresCorrespondingPreview(t *testing.T) {
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		t.Skip("Windows x64 only")
+	}
+	app := model.AppEntry{DisplayName: "Capwise", ExeName: "Capwise.exe", Version: "0.3.11", InstallKind: model.InstallKindInstaller, Source: model.SourceInfo{GitHubRepo: capwiseRepository}}
+	const version = "v0.3.28"
+	const preview = version + "-platform-preview.1"
+	lookup := func(_ context.Context, repo, token, tag string) (*netutil.GitHubRelease, error) {
+		if tag == version {
+			return &netutil.GitHubRelease{TagName: tag, Assets: []netutil.GitHubAsset{{Name: "Capwise.dmg"}}}, nil
+		}
+		if tag != preview {
+			t.Fatal(tag)
+		}
+		return &netutil.GitHubRelease{ID: 23, TagName: tag, Prerelease: true, Assets: []netutil.GitHubAsset{{
+			ID: 34, Name: capwisePreviewName, Size: 271484088, Digest: "sha256:d8183adbb506028294629e8a547ec17da488be93369008d1fe771bfb279a37c7",
+			BrowserDownloadURL: "https://github.com/" + repo + "/releases/download/" + tag + "/" + capwisePreviewName,
+		}}}, nil
+	}
+	pkg, err := preflightGitHubPackage(t.Context(), app, version, "", false, lookup)
+	if err != nil || pkg.Version != preview {
+		t.Fatal(pkg, err)
+	}
+	job := installJob{app: app, version: version, githubPackage: pkg}
+	if !job.matchesConfirmedGitHubPackage() {
+		t.Fatal("rejected exact Windows preview")
+	}
+	job.version = "v0.3.27"
+	if job.matchesConfirmedGitHubPackage() {
+		t.Fatal("accepted mismatched Windows preview")
+	}
+}
+
 func TestCapwisePreviewIsPinnedToWindowsAMD64AndStableVersion(t *testing.T) {
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		t.Skip("the Capwise preview is specific to Windows x64")
@@ -134,7 +169,7 @@ func TestCapwisePreviewIsPinnedToWindowsAMD64AndStableVersion(t *testing.T) {
 		Source: model.SourceInfo{GitHubRepo: capwiseRepository},
 	}
 	asset := netutil.GitHubAsset{
-		Name: capwisePreviewName, Digest: "sha256:" + capwisePreviewDigest,
+		ID: 12, Size: 1024, Name: capwisePreviewName, Digest: "sha256:" + capwisePreviewDigest,
 		BrowserDownloadURL: "https://github.com/" + capwiseRepository + "/releases/download/" + capwisePreviewTag + "/" + capwisePreviewName,
 	}
 	for _, tc := range []struct {
@@ -166,7 +201,7 @@ func TestCapwisePreviewIsPinnedToWindowsAMD64AndStableVersion(t *testing.T) {
 					requestedPreview = true
 					current := asset
 					current.Digest = tc.digest
-					return &netutil.GitHubRelease{TagName: tag, Assets: []netutil.GitHubAsset{current}}, nil
+					return &netutil.GitHubRelease{ID: 11, TagName: tag, Prerelease: true, Assets: []netutil.GitHubAsset{current}}, nil
 				default:
 					return nil, netutil.ErrGitHubReleaseNotFound
 				}

@@ -241,16 +241,12 @@ func (s *AppService) compareWithMachine(machineID string, refresh bool) (*model.
 			return nil, fmt.Errorf("读取目标设备清单失败: %w", errors.Join(refreshErr, err))
 		}
 	}
-	cfg, err := s.store.Load()
-	if err != nil {
-		return nil, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if machineID == s.lastScan.Manifest.MachineID {
 		return nil, errors.New("不能与本机进行跨机对比")
 	}
-	diff := s.planComparisonLocked(*remote, s.portableRoots(cfg.PortableDirs), s.installRoot(cfg))
+	diff := s.planComparisonLocked(*remote)
 	if refresh && refreshErr == nil {
 		diff.Freshness = "live"
 	} else if refreshErr != nil {
@@ -344,20 +340,36 @@ nextApp:
 	return remote
 }
 
-func (s *AppService) planComparisonLocked(remote model.MachineManifest, roots []string, installRoot string) model.DiffResult {
-	remote = syncer.ShareableManifest(compactSnapshot(remote))
+func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.DiffResult {
+	remote = compactSnapshot(remote)
 	for i := range remote.Apps {
 		app := &remote.Apps[i]
+		discardStaleCatalogSource(app)
 		applyVerifiedSource(app)
-		if !app.CustomLocked && !sourceIsManual(app.Source) && !hasSource(app.Source) && scanner.ApplyKnownOfficialSource(app.DisplayName, &app.Source) {
+		if !app.CustomLocked && !sourceIsManual(app.Source) && !hasSource(app.Source) && scanner.ApplyKnownOfficialSource(*app, &app.Source) {
 			app.SourceStatus = model.SourceIdentified
 		}
 	}
+	remote = syncer.ShareableManifest(remote)
 	diff := syncer.CompareManifests(s.lastScan.Manifest, remote)
+	// This view has a single direction. Version ordering never makes a local
+	// application eligible for remote installation, even with a forged selection.
+	missing := make([]model.DiffItem, 0, diff.MissingCount)
+	for _, item := range diff.Items {
+		if item.Status == model.DiffMissingOnLocal && item.RemoteApp != nil && item.LocalApp == nil {
+			if item.RemoteApp.InstallKind == model.InstallKindMSIX && s.lastScan.Summary.StoreScanError != "" {
+				diff.AmbiguousCount++
+				continue
+			}
+			missing = append(missing, item)
+		}
+	}
+	diff.Items, diff.MissingCount = missing, len(missing)
+	diff.OutdatedCount, diff.LocalNewerCount, diff.LocalOnlyCount, diff.SyncedCount, diff.VersionUnknownCount = 0, 0, 0, 0, 0
 	direct := s.canPullPortable(remote)
 	for i := range diff.Items {
 		item := &diff.Items[i]
-		if item.InstallBlockedReason != "" || (item.Status != model.DiffMissingOnLocal && item.Status != model.DiffOutdatedLocal) {
+		if item.InstallBlockedReason != "" {
 			continue
 		}
 		if remote.MachineID == "demo-office-pc" {
@@ -374,26 +386,20 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest, roots []
 			item.InstallBlockedReason = "仅识别到 Windows 包名，请在 Microsoft Store 或发布者网站查找"
 		case item.InstallChannel == "":
 			item.InstallBlockedReason = "缺少可用的下载来源，请在对方电脑补充后刷新"
-		case item.LocalApp != nil && (item.LocalApp.InstallKind == model.InstallKindUnknown || item.LocalApp.InstallKind == model.InstallKindMSIX) && item.InstallChannel != "website":
-			item.InstallBlockedReason = "无法确认原安装目录，请通过软件自身或系统更新"
+		case item.InstallChannel != "website" && !versionMatches(app.Version, app.Version):
+			if item.InstallChannel == "github_release" && gitHubRepoPattern.MatchString(app.Source.GitHubRepo) {
+				item.RemoteApp.Source.DownloadPageURL = "https://github.com/" + app.Source.GitHubRepo + "/releases"
+				item.InstallChannel = "website"
+			} else if sourceURL(app.Source.DownloadPageURL) || sourceURL(app.Source.HomepageURL) {
+				item.InstallChannel = "website"
+			} else {
+				item.InstallBlockedReason = "对方清单没有可核实的版本，暂时无法自动安装"
+			}
 		case item.InstallChannel == "private_vault" && (remote.OS != runtime.GOOS || remote.Arch != runtime.GOARCH):
 			item.InstallBlockedReason = "私有备份仅支持相同系统与架构"
-		case item.InstallChannel == "website":
+		}
+		if item.InstallChannel == "website" {
 			item.InstallTargetPath = "浏览器打开来源页面，由你确认并安装"
-		case item.LocalApp != nil && item.LocalApp.InstallKind != app.InstallKind:
-			item.InstallBlockedReason = "本机与对方安装方式不同，请在本机详情核对更新"
-		case item.LocalApp != nil && item.LocalApp.InstallKind == model.InstallKindPortable:
-			local := s.localMeta[item.LocalApp.AppID]
-			dir, err := peer.PortableShareDir(local, roots)
-			if err != nil {
-				item.InstallBlockedReason = "未找到已确认的独立软件目录，无法原地升级"
-				continue
-			}
-			item.InstallTargetPath = scanner.SanitizePath(dir)
-		case app.InstallKind == model.InstallKindPortable && runtime.GOOS == "windows":
-			item.InstallTargetPath = scanner.SanitizePath(installRoot)
-		default:
-			item.InstallTargetPath = "由安装包或系统软件包管理器选择"
 		}
 	}
 	return diff

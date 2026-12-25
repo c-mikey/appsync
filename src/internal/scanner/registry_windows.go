@@ -23,6 +23,8 @@ type rawRegApp struct {
 	UninstallString      string
 	QuietUninstallString string
 	RegKeyPath           string
+	WinGetPackageID      string
+	WinGetSourceID       string
 }
 
 var noiseNameRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
@@ -159,15 +161,13 @@ func scanUninstallRegistry() []rawRegApp {
 				installLoc = ""
 			}
 			displayIcon := strings.TrimSpace(readRegStr(sk, "DisplayIcon"))
-			urlInfo := firstNonEmpty(
-				readRegStr(sk, "URLInfoAbout"),
-				readRegStr(sk, "HelpLink"),
-				readRegStr(sk, "URLUpdateInfo"),
-			)
+			urlInfo := readRegStr(sk, "URLInfoAbout")
 			publisher := strings.TrimSpace(readRegStr(sk, "Publisher"))
 			version := strings.TrimSpace(readRegStr(sk, "DisplayVersion"))
 			uninstStr := strings.TrimSpace(readRegStr(sk, "UninstallString"))
 			quietUninst := strings.TrimSpace(readRegStr(sk, "QuietUninstallString"))
+			wingetPackageID := readRegStr(sk, "WinGetPackageIdentifier")
+			wingetSourceID := readRegStr(sk, "WinGetSourceIdentifier")
 			sk.Close()
 
 			regHivePrefix := "HKLM"
@@ -194,6 +194,8 @@ func scanUninstallRegistry() []rawRegApp {
 				UninstallString:      uninstStr,
 				QuietUninstallString: quietUninst,
 				RegKeyPath:           fullRegKey,
+				WinGetPackageID:      wingetPackageID,
+				WinGetSourceID:       wingetSourceID,
 			})
 		}
 	}
@@ -262,15 +264,6 @@ func readRegStr(k registry.Key, name string) string {
 		return ""
 	}
 	return v
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 var exeInCmdRe = regexp.MustCompile(`(?i)(.+?\.exe)\b`)
@@ -369,14 +362,4 @@ func rot13(s string) string {
 			return r
 		}
 	}, s)
-}
-
-func normalizeKey(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0x4e00 && r <= 0x9fff) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }

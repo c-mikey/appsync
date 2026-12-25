@@ -126,7 +126,7 @@ func (s *AppService) identifyAppWithProvider(ctx context.Context, appID string, 
 	// built-in catalog must independently corroborate it before we save it.
 	known := app.Source
 	if !hasSource(known) {
-		scanner.ApplyKnownOfficialSource(app.DisplayName, &known)
+		scanner.ApplyKnownOfficialSource(app, &known)
 	}
 	verifiedRepo := res.GitHubRepo != "" && strings.EqualFold(res.GitHubRepo, known.GitHubRepo)
 	verifiedPackage := res.WingetID != "" && strings.EqualFold(res.WingetID, known.WingetID)

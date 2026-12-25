@@ -14,11 +14,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/netutil"
 	"github.com/appsync-project/appsync/internal/peer"
 )
 
@@ -164,6 +167,109 @@ func TestPickBestWindowsAsset(t *testing.T) {
 	}
 }
 
+func TestObsidianOfficialWindowsPackage(t *testing.T) {
+	const repo = "obsidianmd/obsidian-releases"
+	const version = "1.16.2"
+	const tag = "v" + version
+	const name = "Obsidian-" + version + ".exe"
+	const digest = "7091e2cbb364120d9a217a63c9eb95e09998d19cd888d1a5dced8b6f461d7f4c"
+	release := &netutil.GitHubRelease{
+		ID: 493143955, TagName: tag,
+		Assets: []netutil.GitHubAsset{{Name: "Obsidian-1.16.2.dmg"}, {Name: "Obsidian-1.16.2.asar.gz"}, {
+			ID: 922587412, Name: name, Size: 250394528, Digest: "sha256:" + digest,
+			BrowserDownloadURL: "https://github.com/" + repo + "/releases/download/" + tag + "/" + name,
+		}},
+	}
+	for _, arch := range []string{"386", "amd64", "arm64"} {
+		if asset := platformReleaseAsset(repo, tag, release.Assets, arch, false); asset.Name != name {
+			t.Fatalf("Windows %s did not recognize the official universal installer: %q", arch, asset.Name)
+		}
+	}
+	for _, tc := range []struct {
+		name, repo, tag string
+		portableOnly    bool
+	}{
+		{"another repository", "example/obsidian", tag, false},
+		{"another version", repo, "v1.16.3", false},
+		{"portable replacement", repo, tag, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if asset := platformReleaseAsset(tc.repo, tc.tag, release.Assets, "amd64", tc.portableOnly); asset.Name != "" {
+				t.Fatalf("accepted an unconfirmed installer: %q", asset.Name)
+			}
+		})
+	}
+	app := model.AppEntry{Source: model.SourceInfo{GitHubRepo: repo}}
+	lookup := func(_ context.Context, gotRepo, _, gotTag string) (*netutil.GitHubRelease, error) {
+		if gotRepo == repo && gotTag == version {
+			return nil, netutil.ErrGitHubReleaseNotFound
+		}
+		if gotRepo != repo || gotTag != tag {
+			t.Fatalf("unexpected release lookup: %s %s", gotRepo, gotTag)
+		}
+		return release, nil
+	}
+	pkg, err := preflightGitHubPackage(t.Context(), app, version, "", false, lookup)
+	if err != nil || pkg.Name != name || pkg.Digest != digest || pkg.Kind != GitHubPackageInstaller {
+		t.Fatalf("preflight did not present the official installer: %+v (%v)", pkg, err)
+	}
+	job := installJob{app: app, version: version, githubPackage: pkg}
+	if !job.matchesConfirmedGitHubPackage() {
+		t.Fatalf("execution rejected the preflight package: %+v", pkg)
+	}
+	if err := recheckGitHubPackage(t.Context(), pkg, "", lookup); err != nil {
+		t.Fatalf("execution could not recheck the official package: %v", err)
+	}
+	job.targetDir = "portable"
+	if job.matchesConfirmedGitHubPackage() {
+		t.Fatal("installer could overwrite a portable installation")
+	}
+	release.Assets[2].Digest = ""
+	if _, err := preflightGitHubPackage(t.Context(), app, version, "", false, lookup); err == nil || !strings.Contains(err.Error(), "摘要") {
+		t.Fatalf("preflight accepted an official installer without a SHA-256: %v", err)
+	}
+}
+
+func TestWindowsAssetSelection(t *testing.T) {
+	assets := []netutil.GitHubAsset{
+		{Name: "App-windows-x64.exe"},
+		{Name: "App-windows-x64-portable-setup.exe"},
+		{Name: "App-linux-x64-setup.exe"},
+		{Name: "App-windows-x64-debug-setup.exe"},
+		{Name: "App-windows-armv7-setup.exe"},
+		{Name: "App-x86_64-setup.exe"},
+		{Name: "App-x86-setup.exe"},
+		{Name: "App-arm64-setup.msi"},
+		{Name: "App-win-x64.zip"},
+	}
+	for _, tc := range []struct {
+		arch, want   string
+		portableOnly bool
+	}{
+		{"amd64", "App-x86_64-setup.exe", false},
+		{"arm64", "App-arm64-setup.msi", false},
+		{"386", "App-x86-setup.exe", false},
+		{"amd64", "App-win-x64.zip", true},
+		{"386", "", true},
+	} {
+		if asset := bestWindowsAsset(assets, tc.arch, tc.portableOnly); asset.Name != tc.want {
+			t.Fatalf("Windows %s (portable only: %t) selected %q, want %q", tc.arch, tc.portableOnly, asset.Name, tc.want)
+		}
+	}
+}
+
+func TestInvalidWindowsInstallerStopsBeforeLaunch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "App-setup.exe")
+	writeFixture(t, path, []byte("not a PE executable"))
+	mgr := NewManager(t.TempDir())
+	mgr.state.Tasks = []InstallTask{{}}
+	job := installJob{ctx: t.Context(), manager: mgr}
+	result := job.runInstaller("github_release", path)
+	if result.status != StatusFailed || !strings.Contains(result.message, "安装程序校验失败") {
+		t.Fatalf("expected executable validation to stop installation on Windows %s: %+v", runtime.GOARCH, result)
+	}
+}
+
 func TestPortableZIPPreservesSipEntry(t *testing.T) {
 	for _, archiveRoot := range []string{"Sip/", ""} {
 		t.Run(archiveRoot+"payload", func(t *testing.T) {
@@ -262,13 +368,18 @@ func assertPortableMarker(t *testing.T, dir, name string) {
 }
 
 func TestWinGetRequiresAConfirmedVersionAndRequestsInteractiveInstall(t *testing.T) {
-	if _, err := wingetInstallArgs("Publisher.Product", ""); err == nil {
+	if _, err := wingetInstallArgs("Publisher.Product", "", false); err == nil {
 		t.Fatal("accepted WinGet installation without a version")
 	}
-	args, err := wingetInstallArgs("Publisher.Product", "2.0.1")
-	want := []string{"install", "--id", "Publisher.Product", "--exact", "--version", "2.0.1", "--interactive"}
+	args, err := wingetInstallArgs("Publisher.Product", "2.0.1", false)
+	want := []string{"install", "--id", "Publisher.Product", "--exact", "--version", "2.0.1", "--source", "winget", "--interactive"}
 	if err != nil || !slices.Equal(args, want) {
 		t.Fatalf("unexpected WinGet arguments: %v (%v)", args, err)
+	}
+	args, err = wingetInstallArgs("Publisher.Product", "2.0.1", true)
+	want[0] = "upgrade"
+	if err != nil || !slices.Equal(args, want) {
+		t.Fatalf("unexpected WinGet upgrade arguments: %v (%v)", args, err)
 	}
 }
 

@@ -58,6 +58,7 @@ type BatchOptions struct {
 	ExpectedVersions map[string]string
 	Channels         map[string]string
 	GitHubPackages   map[string]GitHubPackage
+	WingetUpgrades   map[string]bool
 	Authorize        func(context.Context, model.AppEntry) error
 	Verify           func(context.Context, model.AppEntry, InstallTask) error
 	OnFinished       func()
@@ -119,6 +120,7 @@ func (m *Manager) startBatch(apps []model.AppEntry, portableRoot string, pairedP
 	options.ExpectedVersions = maps.Clone(options.ExpectedVersions)
 	options.Channels = maps.Clone(options.Channels)
 	options.GitHubPackages = maps.Clone(options.GitHubPackages)
+	options.WingetUpgrades = maps.Clone(options.WingetUpgrades)
 	if useLegacyTargets {
 		options.TargetDirs = m.targetDirs
 		m.targetDirs = make(map[string]string)
@@ -151,7 +153,7 @@ func (m *Manager) runBatch(ctx context.Context, cancel context.CancelFunc, apps 
 		job := installJob{
 			ctx: ctx, manager: m, index: i, app: app, root: portableRoot, targetDir: options.TargetDirs[app.AppID],
 			version: strings.TrimSpace(options.ExpectedVersions[app.AppID]), token: token, authorize: options.Authorize,
-			githubPackage: options.GitHubPackages[app.AppID],
+			githubPackage: options.GitHubPackages[app.AppID], wingetUpgrade: options.WingetUpgrades[app.AppID],
 		}
 		job.change(func(task *InstallTask) { job.channel = task.Channel })
 		result := job.checkAuthorization()
@@ -218,6 +220,7 @@ func (m *Manager) finishTask(i int, status TaskStatus, message string) {
 
 type installJob struct {
 	githubPackage GitHubPackage
+	wingetUpgrade bool
 	ctx           context.Context
 	manager       *Manager
 	index         int

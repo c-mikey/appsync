@@ -19,7 +19,10 @@ func commitInstallDirectory(ctx context.Context, staged, dest string, allowRepla
 	}
 	old, err := os.Lstat(dest)
 	if os.IsNotExist(err) {
-		return os.Rename(staged, dest)
+		if allowReplace {
+			return fmt.Errorf("原安装目录已移除，请重新扫描后确认：%s", dest)
+		}
+		return moveInstallDirectory(ctx, staged, dest)
 	}
 	if err != nil {
 		return err
@@ -41,11 +44,12 @@ func commitInstallDirectory(ctx context.Context, staged, dest string, allowRepla
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(dest, previous); err != nil {
+	if err := moveInstallDirectory(ctx, dest, previous); err != nil {
 		return fmt.Errorf("无法暂存旧版，应用可能正在使用：%w", err)
 	}
-	if err := os.Rename(staged, dest); err != nil {
-		if restoreErr := os.Rename(previous, dest); restoreErr != nil {
+	swapCtx := context.WithoutCancel(ctx)
+	if err := moveInstallDirectory(swapCtx, staged, dest); err != nil {
+		if restoreErr := moveInstallDirectory(swapCtx, previous, dest); restoreErr != nil {
 			preserve = true
 			return fmt.Errorf("替换失败，原版保存在 %s：%w", previous, errors.Join(err, restoreErr))
 		}

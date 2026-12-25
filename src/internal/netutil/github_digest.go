@@ -32,7 +32,7 @@ func SHA256Hex(value string) string {
 // publisher's checksum attachment for the exact file in the same release.
 func GitHubReleaseAssetSHA256(ctx context.Context, release *GitHubRelease, asset GitHubAsset) (string, error) {
 	assetURL, ok := githubReleaseDownloadURL(asset.BrowserDownloadURL)
-	if !ok {
+	if !ok || path.Base(assetURL.Path) != asset.Name {
 		return "", errors.New("附件不是 GitHub Release 下载地址")
 	}
 	if asset.Digest != "" {
@@ -55,7 +55,7 @@ func GitHubReleaseAssetSHA256(ctx context.Context, release *GitHubRelease, asset
 			continue
 		}
 		sourceURL, ok := githubReleaseDownloadURL(candidate.BrowserDownloadURL)
-		if !ok || path.Dir(sourceURL.Path) != path.Dir(assetURL.Path) {
+		if !ok || path.Dir(sourceURL.Path) != path.Dir(assetURL.Path) || path.Base(sourceURL.Path) != candidate.Name {
 			continue
 		}
 		digest, err := fetchPublishedSHA256(ctx, sourceURL.String(), asset.Name, detached)
@@ -126,11 +126,11 @@ var githubAssetAPIPath = regexp.MustCompile(`^/repos/[A-Za-z0-9-]+/[A-Za-z0-9._-
 
 func githubReleaseDownloadURL(rawURL string) (*url.URL, bool) {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Host, "github.com") || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Host, "github.com") || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return nil, false
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	return u, len(parts) >= 6 && parts[2] == "releases" && parts[3] == "download" &&
+	return u, len(parts) == 6 && u.Path == path.Clean(u.Path) && parts[2] == "releases" && parts[3] == "download" && parts[4] != "" &&
 		githubRepoRe.MatchString(parts[0]+"/"+parts[1])
 }
 
@@ -141,7 +141,7 @@ func GitHubReleaseAssetMatches(repo, tag string, asset GitHubAsset) bool {
 		return false
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	return len(parts) == 6 && strings.EqualFold(parts[0]+"/"+parts[1], repo) &&
+	return strings.EqualFold(parts[0]+"/"+parts[1], repo) &&
 		parts[4] == tag && parts[5] == asset.Name
 }
 

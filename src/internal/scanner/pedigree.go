@@ -3,6 +3,8 @@ package scanner
 import (
 	"debug/buildinfo"
 	"encoding/json"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,27 +25,90 @@ func (e *ElectronPedigree) GitHubRepo() string {
 	if e == nil {
 		return ""
 	}
-	if strings.EqualFold(e.Provider, "github") && e.Owner != "" && e.Repo != "" {
-		return e.Owner + "/" + e.Repo
+	if strings.EqualFold(e.Provider, "github") {
+		return validGitHubRepo(e.Owner + "/" + e.Repo)
 	}
-	for _, raw := range []string{e.Repository, e.Homepage, e.URL} {
-		if repo := extractGitHubRepoFromURL(raw); repo != "" {
-			return repo
-		}
-	}
-	return ""
+	return extractGitHubReleaseRepo(e.URL)
 }
 
-var ghRepoRe = regexp.MustCompile(`(?i)github\.com[:/]([a-z0-9_.-]+/[a-z0-9_.-]+)`)
+var ghRepoRe = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+$`)
 
 func extractGitHubRepoFromURL(raw string) string {
-	m := ghRepoRe.FindStringSubmatch(raw)
-	if len(m) < 2 {
+	u := parseGitHubURL(raw)
+	if u == nil {
 		return ""
 	}
-	repo := strings.TrimSuffix(m[1], ".git")
-	repo = strings.TrimRight(repo, "/")
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return validGitHubRepo(parts[0] + "/" + parts[1])
+}
+
+func validGitHubRepo(repo string) string {
+	repo = strings.TrimSuffix(strings.TrimSpace(repo), ".git")
+	if !ghRepoRe.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") {
+		return ""
+	}
 	return repo
+}
+
+func parseGitHubURL(raw string) *url.URL {
+	raw = strings.TrimSpace(raw)
+	raw = strings.TrimPrefix(raw, "git+")
+	if path, ok := strings.CutPrefix(raw, "git@github.com:"); ok {
+		raw = "https://github.com/" + path
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Hostname(), "github.com") || u.Port() != "" {
+		return nil
+	}
+	switch u.Scheme {
+	case "https", "http":
+		if u.User != nil {
+			return nil
+		}
+		return u
+	case "git", "ssh":
+		return u
+	default:
+		return nil
+	}
+}
+
+func extractGitHubReleaseRepo(raw string) string {
+	u := parseGitHubURL(raw)
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) < 3 || !strings.EqualFold(parts[2], "releases") {
+		return ""
+	}
+	return validGitHubRepo(parts[0] + "/" + parts[1])
+}
+
+func publicMetadataURL(raw string) *url.URL {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Port() != "" {
+		return nil
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if !strings.Contains(host, ".") || net.ParseIP(host) != nil ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".localhost") {
+		return nil
+	}
+	u.RawQuery, u.Fragment = "", ""
+	u.ForceQuery = false
+	return u
+}
+
+func metadataHomepage(raw string) string {
+	u := publicMetadataURL(raw)
+	if u == nil || IsMachineUpdaterURL(u.String()) {
+		return ""
+	}
+	return u.String()
 }
 
 // DetectGoBuildInfo 直接利用 Go 标准库 debug/buildinfo 提取 Go 编译程序的模块仓库路径
@@ -66,7 +131,14 @@ func DetectElectronPedigree(exePath string) *ElectronPedigree {
 	dir := filepath.Dir(exePath)
 	resDir := filepath.Join(dir, "resources")
 	if st, err := os.Stat(resDir); err != nil || !st.IsDir() {
-		resDir = filepath.Join(filepath.Dir(dir), "resources")
+		if !mayUseParentResources(dir) {
+			return nil
+		}
+		name := "resources"
+		if strings.EqualFold(filepath.Base(dir), "MacOS") {
+			name = "Resources"
+		}
+		resDir = filepath.Join(filepath.Dir(dir), name)
 		if st2, err2 := os.Stat(resDir); err2 != nil || !st2.IsDir() {
 			return nil
 		}
@@ -119,6 +191,11 @@ func DetectElectronPedigree(exePath string) *ElectronPedigree {
 	return nil
 }
 
+func mayUseParentResources(dir string) bool {
+	leaf := strings.ToLower(filepath.Base(dir))
+	return leaf == "macos" || leaf == "bin" || versionedAppDir.MatchString(leaf)
+}
+
 // AppUpdaterPedigree 现代桌面框架（NSH / Tauri / 自定义更新器）自带的 JSON 更新配置身世信息
 type AppUpdaterPedigree struct {
 	AppID       string
@@ -139,8 +216,12 @@ func DetectAppUpdaterPedigree(exePath string) *AppUpdaterPedigree {
 		filepath.Join(dir, "updater.json"),
 		filepath.Join(dir, "app-update.json"),
 		filepath.Join(dir, "resources", "updater.json"),
-		filepath.Join(parent, "Resources", "nsh", "assets", "nsh-updater.json"),
-		filepath.Join(parent, "Resources", "updater.json"),
+	}
+	if mayUseParentResources(dir) {
+		cands = append(cands,
+			filepath.Join(parent, "Resources", "nsh", "assets", "nsh-updater.json"),
+			filepath.Join(parent, "Resources", "updater.json"),
+		)
 	}
 
 	res := &AppUpdaterPedigree{}
@@ -172,49 +253,42 @@ func DetectAppUpdaterPedigree(exePath string) *AppUpdaterPedigree {
 		}
 		if res.GitHubRepo == "" {
 			if v, ok := obj["github"].(string); ok {
-				v = strings.Trim(strings.TrimSpace(v), "/")
-				if strings.Count(v, "/") == 1 && !strings.Contains(v, " ") {
-					res.GitHubRepo = v
-				} else if repo := extractGitHubRepoFromURL(v); repo != "" {
-					res.GitHubRepo = repo
+				res.GitHubRepo = validGitHubRepo(v)
+				if res.GitHubRepo == "" {
+					res.GitHubRepo = extractGitHubRepoFromURL(v)
 				}
 			}
 		}
-		// 检查 homepage / url / repository / channels / endpoints 中的 URL 或 GitHub 仓库
-		for _, k := range []string{"homepage", "url", "repository"} {
-			if s, ok := obj[k].(string); ok && s != "" {
-				if res.GitHubRepo == "" {
-					if repo := extractGitHubRepoFromURL(s); repo != "" {
-						res.GitHubRepo = repo
-					}
-				}
-				if res.HomepageURL == "" && (strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")) {
-					res.HomepageURL = s
-				}
-			}
+		if homepage, ok := obj["homepage"].(string); ok && res.HomepageURL == "" {
+			res.HomepageURL = metadataHomepage(homepage)
+		}
+		if feed, ok := obj["url"].(string); ok && res.GitHubRepo == "" {
+			res.GitHubRepo = extractGitHubReleaseRepo(feed)
 		}
 		if ch, ok := obj["channels"].(map[string]any); ok {
+			// Channel maps have no defined order. Conflicting feeds cannot
+			// provide one reliable repository for this application.
+			var feedRepo string
 			for _, v := range ch {
-				if s, ok := v.(string); ok && s != "" {
-					if res.GitHubRepo == "" {
-						if repo := extractGitHubRepoFromURL(s); repo != "" {
-							res.GitHubRepo = repo
-						}
-					}
-					if res.HomepageURL == "" && (strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")) {
-						res.HomepageURL = s
-					}
+				s, _ := v.(string)
+				repo := extractGitHubReleaseRepo(s)
+				if repo == "" {
+					continue
 				}
+				if feedRepo != "" && !strings.EqualFold(feedRepo, repo) {
+					feedRepo = ""
+					break
+				}
+				feedRepo = repo
+			}
+			if res.GitHubRepo == "" {
+				res.GitHubRepo = feedRepo
 			}
 		}
 		if eps, ok := obj["endpoints"].([]any); ok {
 			for _, v := range eps {
-				if s, ok := v.(string); ok && s != "" {
-					if res.GitHubRepo == "" {
-						if repo := extractGitHubRepoFromURL(s); repo != "" {
-							res.GitHubRepo = repo
-						}
-					}
+				if s, ok := v.(string); ok && res.GitHubRepo == "" {
+					res.GitHubRepo = extractGitHubReleaseRepo(s)
 				}
 			}
 		}

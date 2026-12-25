@@ -18,6 +18,11 @@ import (
 	"github.com/appsync-project/appsync/internal/peer"
 )
 
+// ResolveWingetVersion reports the Windows-only catalog as unavailable.
+func ResolveWingetVersion(context.Context, string, string) (string, error) {
+	return "", errors.New("WinGet 仅在 Windows 上可用")
+}
+
 func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 	switch j.channel {
 	case "lan_peer":
@@ -111,7 +116,7 @@ func (j installJob) installMacReleasePackage(file string, cleanup func()) instal
 	return failedInstallation(errors.New("不支持的 macOS 安装包类型"))
 }
 
-func platformReleaseAsset(assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
+func platformReleaseAsset(_, _ string, assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
 	return bestMacAsset(assets, arch, portableOnly)
 }
 

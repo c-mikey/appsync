@@ -20,6 +20,7 @@ type msixPackage struct {
 	Version        string
 	Publisher      string
 	Family         string
+	SignatureKind  string
 	UserAssistRuns int
 }
 
@@ -151,6 +152,7 @@ func (inventory msixInventory) launchablePackages(windowsDir string, userAssistR
 			Version:        pkg.Version,
 			Publisher:      firstNonEmpty(msixDisplayText(pkg.PublisherDisplayName), extractSignerCN(pkg.Publisher)),
 			Family:         pkg.Family,
+			SignatureKind:  pkg.SignatureKind,
 			UserAssistRuns: runs,
 		})
 	}

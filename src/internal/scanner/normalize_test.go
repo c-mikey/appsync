@@ -35,13 +35,43 @@ func TestNormalizeVersionAndUpdaterURL(t *testing.T) {
 }
 
 func TestApplyKnownOfficialSource(t *testing.T) {
-	var src model.SourceInfo
-	if !ApplyKnownOfficialSource("Sip", &src) || src.GitHubRepo != "joeseesun/sip" {
-		t.Fatalf("expected Sip -> joeseesun/sip, got %+v", src)
+	for _, app := range []model.AppEntry{
+		{DisplayName: "Sip", PEProductName: "Sip", ExeName: "Sip.exe", Version: "0.5.4", InstallPath: `D:\Tools\Sip`},
+		{DisplayName: "Obsidian", Publisher: "Another Publisher", DiscoverySource: "registry"},
+		{DisplayName: "Node.js", PEProductName: "Node.js", SignerSubject: "OpenJS Foundation"},
+		{DisplayName: "Notepad", Publisher: "Microsoft Corporation", DiscoverySource: "registry"},
+	} {
+		var src model.SourceInfo
+		if ApplyKnownOfficialSource(app, &src) || src != (model.SourceInfo{}) {
+			t.Errorf("unverified %q acquired a source: %+v", app.DisplayName, src)
+		}
 	}
 	var rar model.SourceInfo
-	if !ApplyKnownOfficialSource("WinRAR 5.21 (64 位)", &rar) || rar.WingetID != "RARLab.WinRAR" {
-		t.Fatalf("expected WinRAR -> RARLab.WinRAR, got %+v", rar)
+	registered := model.AppEntry{DisplayName: "WinRAR 5.21 (64 位)", Publisher: "win.rar GmbH", DiscoverySource: "registry"}
+	if !ApplyKnownOfficialSource(registered, &rar) || rar.Kind != "official_web" || rar.WingetID != "" {
+		t.Fatalf("registered WinRAR did not retain its official website: %+v", rar)
+	}
+	registered.CustomLocked = true
+	manual := model.SourceInfo{Kind: "official_web", HomepageURL: "https://example.com/user-choice", ResolvedBy: "manual"}
+	original := manual
+	if ApplyKnownOfficialSource(registered, &manual) || manual != original {
+		t.Fatalf("manual source changed: %+v", manual)
+	}
+}
+
+func TestGitHubReleaseEvidenceRequiresRealGitHubReleaseURL(t *testing.T) {
+	for _, url := range []string{
+		"https://github.com.evil.invalid/owner/repo/releases",
+		"https://example.invalid/github.com/owner/repo/releases",
+		"https://github.com/owner/repo/issues/5",
+		"https://github.com/owner/repo",
+	} {
+		if got := extractGitHubReleaseRepo(url); got != "" {
+			t.Errorf("%q became GitHub release repository %q", url, got)
+		}
+	}
+	if got := extractGitHubReleaseRepo("https://github.com/obsidianmd/obsidian-releases/releases/download/v1.14.5/Obsidian.exe"); got != "obsidianmd/obsidian-releases" {
+		t.Fatalf("release repository = %q", got)
 	}
 }
 

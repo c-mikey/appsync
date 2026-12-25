@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -32,6 +33,7 @@ const (
 // GitHubPackage identifies the attachment presented for confirmation.
 type GitHubPackage struct {
 	Repository string `json:"repository"`
+	Prerelease bool   `json:"prerelease"`
 	Version    string `json:"version"`
 	Name       string `json:"name"`
 	Digest     string `json:"digest"`
@@ -43,6 +45,9 @@ type GitHubPackage struct {
 }
 
 type taggedReleaseLookup func(context.Context, string, string, string) (*netutil.GitHubRelease, error)
+
+// ErrNoCompatibleAsset means the confirmed release has no appropriate package for the requested installation.
+var ErrNoCompatibleAsset = errors.New("所选发布没有兼容安装包")
 
 // PreflightGitHubPackage resolves the exact version and verifies attachment metadata without installing it.
 func PreflightGitHubPackage(ctx context.Context, app model.AppEntry, version, token string, portableOnly bool) (GitHubPackage, error) {
@@ -69,40 +74,58 @@ func preflightGitHubPackage(ctx context.Context, app model.AppEntry, version, to
 		if release.TagName != tag {
 			return GitHubPackage{}, errors.New("GitHub 返回的发布标签已变更，请刷新后重新确认")
 		}
-		asset := platformReleaseAsset(release.Assets, runtime.GOARCH, portableOnly)
+		if release.Draft {
+			return GitHubPackage{}, errors.New("所选 GitHub 发布尚未公开")
+		}
+		asset := platformReleaseAsset(repo, tag, release.Assets, runtime.GOARCH, portableOnly)
 		if asset.Name == "" {
-			if tag == capwiseStableTag && allowsCapwiseWindowsPreview(app, version, portableOnly) {
-				return preflightCapwiseWindowsPreview(ctx, token, lookup)
+			if tag == "v"+strings.TrimPrefix(version, "v") && !release.Prerelease && allowsCapwiseWindowsPreview(app, version, portableOnly) {
+				return preflightCapwiseWindowsPreview(ctx, token, tag+"-platform-preview.1", lookup)
 			}
-			reason := "所选版本没有适用于当前系统和架构的附件"
+			reason := "所选版本没有可确认适用于当前系统和架构的安装包"
 			if portableOnly {
 				reason = "所选版本没有可用于保留原入口的附件"
 			}
-			return GitHubPackage{}, &manualPackageError{reason: reason, page: release.HTMLURL}
+			return GitHubPackage{}, &manualPackageError{reason: reason, page: release.HTMLURL, cause: ErrNoCompatibleAsset}
 		}
 		return confirmedGitHubPackage(ctx, repo, release, asset)
 	}
 	return GitHubPackage{}, fmt.Errorf("无法在 GitHub 找到所选版本 %s，请刷新后重新确认", version)
 }
 
+var capwiseReleaseVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// Capwise ships the Windows x64 installer under a separate preview tag.
+// Require the exact stable release first, and never search other versions.
 func allowsCapwiseWindowsPreview(app model.AppEntry, version string, portableOnly bool) bool {
+	if !capwiseReleaseVersion.MatchString(version) {
+		return false
+	}
+	if strings.TrimPrefix(version, "v") == capwiseVersion && (version != capwiseVersion || app.Version != capwiseVersion) {
+		return false
+	}
 	return runtime.GOOS == "windows" && runtime.GOARCH == "amd64" && !portableOnly &&
-		app.Source.GitHubRepo == capwiseRepository && strings.TrimSpace(version) == capwiseVersion &&
-		strings.TrimSpace(app.Version) == capwiseVersion && app.InstallKind == model.InstallKindInstaller &&
+		app.Source.GitHubRepo == capwiseRepository && app.InstallKind == model.InstallKindInstaller &&
 		app.DisplayName == "Capwise" && strings.EqualFold(app.ExeName, "Capwise.exe")
 }
 
 func (p GitHubPackage) matchesCapwiseWindowsPreview() bool {
-	return p.Version == capwisePreviewTag && p.Name == capwisePreviewName &&
-		p.Digest == capwisePreviewDigest && p.Kind == GitHubPackageInstaller
+	stable, ok := strings.CutSuffix(p.Version, "-platform-preview.1")
+	if !ok || !p.Prerelease || !capwiseReleaseVersion.MatchString(stable) || p.Repository != capwiseRepository || p.Name != capwisePreviewName || p.Kind != GitHubPackageInstaller {
+		return false
+	}
+	if p.Version == capwisePreviewTag {
+		return p.Digest == capwisePreviewDigest
+	}
+	return len(p.Digest) == 64
 }
 
-func preflightCapwiseWindowsPreview(ctx context.Context, token string, lookup taggedReleaseLookup) (GitHubPackage, error) {
-	release, err := lookup(ctx, capwiseRepository, token, capwisePreviewTag)
+func preflightCapwiseWindowsPreview(ctx context.Context, token, tag string, lookup taggedReleaseLookup) (GitHubPackage, error) {
+	release, err := lookup(ctx, capwiseRepository, token, tag)
 	if err != nil {
 		return GitHubPackage{}, fmt.Errorf("无法读取 Capwise 的 Windows x64 预览发布：%w", err)
 	}
-	if release.TagName == capwisePreviewTag {
+	if release.TagName == tag && release.Prerelease && !release.Draft {
 		for _, asset := range release.Assets {
 			if asset.Name != capwisePreviewName {
 				continue
@@ -160,12 +183,18 @@ func confirmedGitHubPackage(ctx context.Context, repo string, release *netutil.G
 	if kind == "" || !validPackageName(asset.Name) || !netutil.GitHubReleaseAssetMatches(repo, release.TagName, asset) {
 		return GitHubPackage{}, errors.New("附件与所选 GitHub 仓库、发布标签或文件名不符，请重新确认")
 	}
+	if release.Draft || release.ID <= 0 || asset.ID <= 0 || asset.Size <= 0 {
+		return GitHubPackage{}, &manualPackageError{reason: "GitHub 发布附件缺少完整的标识或大小，无法自动安装", page: release.HTMLURL}
+	}
+	if asset.Size > maxDownloadSize {
+		return GitHubPackage{}, &manualPackageError{reason: "安装附件超过允许大小", page: release.HTMLURL}
+	}
 	digest, err := netutil.GitHubReleaseAssetSHA256(ctx, release, asset)
 	if err != nil {
 		return GitHubPackage{}, &manualPackageError{reason: "无法确认 GitHub 附件的发布摘要：" + err.Error(), page: release.HTMLURL}
 	}
 	return GitHubPackage{
-		Repository: repo, Version: release.TagName, Name: asset.Name, Digest: digest, URL: asset.BrowserDownloadURL,
+		Repository: repo, Prerelease: release.Prerelease, Version: release.TagName, Name: asset.Name, Digest: digest, URL: asset.BrowserDownloadURL,
 		Kind: kind, ReleaseID: release.ID, AssetID: asset.ID, Size: asset.Size,
 	}, nil
 }
@@ -173,23 +202,28 @@ func confirmedGitHubPackage(ctx context.Context, repo string, release *netutil.G
 func (j installJob) getConfirmedGitHubPackage() (string, func(), error) {
 	j.progress("github_release", StatusResolving, 10, "正在核对已确认的 GitHub 发布附件")
 	pkg := j.githubPackage
-	repo := strings.TrimSpace(j.app.Source.GitHubRepo)
-	asset := netutil.GitHubAsset{Name: pkg.Name, BrowserDownloadURL: pkg.URL}
-	if pkg.Repository != repo || !j.matchesGitHubPackageVersion() ||
-		pkg.Kind != githubPackageKind(pkg.Name) || platformReleaseAsset([]netutil.GitHubAsset{asset}, runtime.GOARCH, j.targetDir != "").Name == "" {
+	if !j.matchesConfirmedGitHubPackage() {
 		return "", nil, &manualPackageError{reason: "缺少匹配所选版本和安装方式的 GitHub 附件，请重新确认"}
 	}
 	if err := recheckGitHubPackage(j.ctx, pkg, j.token, netutil.ResolveGitHubTaggedRelease); err != nil {
 		return "", nil, err
 	}
-	return j.getPackage("github_release", pkg.Name, pkg.URL, pkg.Digest, nil)
+	return j.getPackage("github_release", pkg.Name, pkg.URL, pkg.Digest, pkg.Size, nil)
+}
+
+func (j installJob) matchesConfirmedGitHubPackage() bool {
+	pkg := j.githubPackage
+	repo := strings.TrimSpace(j.app.Source.GitHubRepo)
+	asset := netutil.GitHubAsset{Name: pkg.Name, BrowserDownloadURL: pkg.URL}
+	return pkg.Repository == repo && j.matchesGitHubPackageVersion() && pkg.Kind == githubPackageKind(pkg.Name) &&
+		platformReleaseAsset(repo, pkg.Version, []netutil.GitHubAsset{asset}, runtime.GOARCH, j.targetDir != "").Name != ""
 }
 
 func (j installJob) matchesGitHubPackageVersion() bool {
 	if slices.Contains(githubTagCandidates(j.version), j.githubPackage.Version) {
 		return true
 	}
-	return allowsCapwiseWindowsPreview(j.app, j.version, j.targetDir != "") && j.githubPackage.matchesCapwiseWindowsPreview()
+	return allowsCapwiseWindowsPreview(j.app, j.version, j.targetDir != "") && j.githubPackage.Version == "v"+strings.TrimPrefix(j.version, "v")+"-platform-preview.1" && j.githubPackage.matchesCapwiseWindowsPreview()
 }
 
 func recheckGitHubPackage(ctx context.Context, pkg GitHubPackage, token string, lookup taggedReleaseLookup) error {
@@ -200,7 +234,7 @@ func recheckGitHubPackage(ctx context.Context, pkg GitHubPackage, token string, 
 		}
 		return &manualPackageError{reason: "无法复核已确认的 GitHub 发布标签，请刷新后重新确认：" + err.Error()}
 	}
-	if release.TagName == pkg.Version {
+	if release.TagName == pkg.Version && (!pkg.matchesCapwiseWindowsPreview() || release.Prerelease) {
 		for _, asset := range release.Assets {
 			if asset.Name != pkg.Name {
 				continue

@@ -62,6 +62,7 @@ export class UpdateInfo {
     "currentVersion": string;
     "latestVersion": string;
     "hasUpdate": boolean;
+    "channel"?: string;
 
     /**
      * 锁定为自定义来源，自动跳过防止官版误覆盖

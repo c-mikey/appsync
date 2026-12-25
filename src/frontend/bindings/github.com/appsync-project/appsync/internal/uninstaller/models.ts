@@ -115,7 +115,7 @@ export class LeftoverItem {
     "reason": string;
 
     /**
-     * 高置信默认勾选，中置信需用户手动确认
+     * Windows 清理项目由用户勾选
      */
     "preSelected": boolean;
 
@@ -271,6 +271,7 @@ export class UninstallPlan {
     "installKind": model$0.InstallKind;
     "hasUninstaller": boolean;
     "uninstallCmd"?: string;
+    "quietUninstaller"?: boolean;
     "installDir"?: string;
     "msixFamily"?: string;
     "recommendedFlow": string;

@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/installer"
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/peer"
+	"github.com/appsync-project/appsync/internal/scanner"
 )
 
 type InstallReviewItem struct {
@@ -27,11 +29,13 @@ type InstallReviewItem struct {
 	Source       string `json:"source"`
 	Kind         string `json:"kind"`
 	Tag          string `json:"tag"`
+	Prerelease   bool   `json:"prerelease"`
 	File         string `json:"file"`
 	Digest       string `json:"digest"`
 	Target       string `json:"target"`
 	ChooseRoot   bool   `json:"chooseRoot"`
 	Reason       string `json:"reason"`
+	ManualURL    string `json:"manualUrl,omitempty"`
 }
 
 type InstallReview struct {
@@ -48,6 +52,8 @@ type installPlan struct {
 	items             map[string]model.DiffItem
 	update            checkedUpdate
 	packages          map[string]installer.GitHubPackage
+	channels          map[string]string
+	versions          map[string]string
 	entries           map[string]string
 }
 
@@ -66,7 +72,11 @@ func (s *AppService) PrepareInstall(machine string, ids []string, root string) (
 	if !slices.Contains(roots, root) {
 		return nil, errors.New("可用目录已改变，请重新选择")
 	}
-	plan := &installPlan{id: rand.Text(), machine: machine, root: root, items: map[string]model.DiffItem{}, packages: map[string]installer.GitHubPackage{}, entries: map[string]string{}}
+	plan := &installPlan{
+		id: rand.Text(), machine: machine, root: root,
+		items: map[string]model.DiffItem{}, packages: map[string]installer.GitHubPackage{},
+		channels: map[string]string{}, versions: map[string]string{}, entries: map[string]string{},
+	}
 	review := &InstallReview{ID: plan.id, Root: root, Roots: roots}
 	s.mu.Lock()
 	if s.lastScan == nil {
@@ -82,11 +92,16 @@ func (s *AppService) PrepareInstall(machine string, ids []string, root string) (
 			return nil, errors.New("更新信息已变更，请重新检查更新")
 		}
 		a := s.lastScan.Manifest.Apps[idx]
-		items[a.AppID] = model.DiffItem{AppID: a.AppID, DisplayName: a.DisplayName, Status: model.DiffOutdatedLocal, LocalVersion: a.Version, RemoteVersion: plan.update.version, RemoteApp: &a, LocalApp: &a, InstallChannel: "github_release"}
+		channel := plan.update.channel
+		if channel != "github_release" && channel != "winget" {
+			s.mu.Unlock()
+			return nil, errors.New("没有已确认的本机更新来源")
+		}
+		items[a.AppID] = model.DiffItem{AppID: a.AppID, DisplayName: a.DisplayName, Status: model.DiffOutdatedLocal, LocalVersion: a.Version, RemoteVersion: plan.update.version, RemoteApp: &a, LocalApp: &a, InstallChannel: channel}
 	}
 	for _, id := range ids {
 		item, ok := items[id]
-		if !ok || !eligibleItem(item) {
+		if !ok || (machine != "" && !eligibleItem(item)) {
 			s.mu.Unlock()
 			return nil, errors.New("清单已改变，请返回列表重新选择")
 		}
@@ -143,6 +158,8 @@ func (s *AppService) PrepareInstall(machine string, ids []string, root string) (
 			delete(plan.items, row.AppID)
 			continue
 		}
+		plan.channels[row.AppID] = row.Channel
+		plan.versions[row.AppID] = row.Version
 		if row.Channel == "github_release" {
 			plan.packages[row.AppID] = packages[i]
 		}
@@ -161,16 +178,38 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 		pkg, err = installer.PreflightGitHubPackage(ctx, app, row.Version, token, row.Target != "")
 		if err != nil {
 			row.Reason = err.Error()
+			// Only a genuinely absent architecture may offer an alternate
+			// catalog. Never bypass a changed asset or a failed integrity check.
+			if runtime.GOOS == "windows" && row.Target == "" && app.Source.WingetID != "" && errors.Is(err, installer.ErrNoCompatibleAsset) {
+				if resolved, lookupErr := installer.ResolveWingetVersion(ctx, app.Source.WingetID, row.Version); lookupErr == nil && versionMatches(row.Version, resolved) {
+					row.Kind, row.Channel, row.Version, row.Source, row.Reason = "winget", "winget", resolved, app.Source.WingetID, ""
+				} else if lookupErr != nil {
+					row.Reason += "。备选来源无法使用：" + lookupErr.Error()
+				}
+			}
 			return
 		}
+		row.Prerelease = pkg.Prerelease
 		row.File, row.Tag, row.Digest, row.Kind = pkg.Name, pkg.Version, pkg.Digest, pkg.Kind
 		if runtime.GOOS == "windows" && row.Kind == "portable" && item.LocalApp != nil && row.Target == "" {
 			row.Reason = "发布的是便携包，不能覆盖本机安装版。请从发布页选择安装程序"
 		}
 	case "winget":
 		row.Source = app.Source.WingetID
+		for _, raw := range []string{app.Source.DownloadPageURL, app.Source.HomepageURL} {
+			if sourceURL(raw) && strings.HasPrefix(raw, "https://") && !scanner.IsMachineUpdaterURL(raw) {
+				row.ManualURL = raw
+				break
+			}
+		}
 		if row.Target != "" {
 			row.Reason = "WinGet 无法覆盖原便携目录"
+		} else if resolved, err := installer.ResolveWingetVersion(ctx, row.Source, row.Version); err != nil {
+			row.Reason = err.Error()
+		} else if !versionMatches(resolved, row.Version) {
+			row.Reason = "WinGet 返回的版本与目标不符"
+		} else {
+			row.Version = resolved
 		}
 	case "website":
 		row.Source = app.Source.DownloadPageURL

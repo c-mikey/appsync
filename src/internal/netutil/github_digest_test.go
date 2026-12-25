@@ -24,6 +24,10 @@ func TestGitHubAssetDigestValidation(t *testing.T) {
 	if _, err := GitHubReleaseAssetSHA256(t.Context(), release, asset); err == nil {
 		t.Fatal("accepted a non-GitHub release URL")
 	}
+	asset.BrowserDownloadURL = "https://github.com/example/app/releases/download/v1/Other.zip"
+	if _, err := GitHubReleaseAssetSHA256(t.Context(), release, asset); err == nil {
+		t.Fatal("accepted a digest for a URL belonging to another asset")
+	}
 }
 
 func TestPublishedSHA256MatchesOnlyTheSelectedAsset(t *testing.T) {

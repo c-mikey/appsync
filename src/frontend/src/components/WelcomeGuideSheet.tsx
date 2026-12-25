@@ -13,7 +13,6 @@ import appIconImg from "../assets/appicon.png";
 
 interface Props {
   appCount: number;
-  aiReady: boolean;
   onClose: () => void;
   onStartPair: () => void;
   onOpenSettings: () => void;
@@ -21,7 +20,6 @@ interface Props {
 
 export function WelcomeGuideSheet({
   appCount,
-  aiReady,
   onClose,
   onStartPair,
   onOpenSettings,
@@ -79,7 +77,7 @@ export function WelcomeGuideSheet({
               className="mt-1.5 max-w-[420px] text-[12.5px] leading-relaxed"
               style={{ color: "var(--ink-secondary)" }}
             >
-              对比两台电脑的常用软件，核对来源和版本，再选出要在本机补装的软件。
+              从另一台电脑的清单中选装软件，在本机管理更新与卸载。
             </p>
           </div>
 
@@ -97,10 +95,10 @@ export function WelcomeGuideSheet({
               </div>
               <div className="min-w-0">
                 <div className="text-[13px] font-semibold" style={{ color: "var(--ink-primary)" }}>
-                  1. 30 秒连上另一台电脑，缺啥补啥
+                  1. 配对电脑，查看差异清单
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  两台电脑都打开 AppSync。局域网双方开启共享后配对可刷新清单，公网配对码用于交换一次加密快照。
+                  两台电脑打开 AppSync，使用配对码交换清单。差异清单只列出对方已分享、本机还没有的软件。
                 </p>
               </div>
             </div>
@@ -117,10 +115,10 @@ export function WelcomeGuideSheet({
               </div>
               <div className="min-w-0">
                 <div className="text-[13px] font-semibold" style={{ color: "var(--ink-primary)" }}>
-                  2. 查新版、锁自定义版、深度卸载
+                  2. 选装软件，确认安装方式
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  已自动整理出本机 <strong style={{ color: "var(--ink-primary)" }}>{appCount}</strong> 款常用软件。点击软件可核对来源、锁定自定义版或卸载。清理前请逐项确认，部分操作无法撤销。
+                  点击「安装」可先核对来源、版本和安装方式。便携版会直接解压到确认的目录，标有「下载页」的项目需自行安装。
                 </p>
               </div>
             </div>
@@ -137,17 +135,10 @@ export function WelcomeGuideSheet({
               </div>
               <div className="min-w-0">
                 <div className="text-[13px] font-semibold" style={{ color: "var(--ink-primary)" }}>
-                  3. 不配 AI、不建仓库也能直接用
+                  3. 在本机软件中更新或卸载
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  清单对比无需配置 AI。安装和升级取决于当前平台能否获取对应版本。
-                  {aiReady ? (
-                    <span style={{ color: "var(--ok)" }}>（已检测到你本机 AI 引擎就绪，可随时补齐未知软件官网）</span>
-                  ) : (
-                    <>
-                      如需自动查找冷门软件官网，后续在「设置」里接上自己的 AI 即可。
-                    </>
-                  )}
+                  本机已识别 {appCount} 款软件。点击软件查看来源和更新信息。卸载后可逐项确认是否清理残留文件。
                 </p>
               </div>
             </div>
@@ -170,10 +161,10 @@ export function WelcomeGuideSheet({
               >
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>· 顶部「示例：公司电脑（演示用）」是什么？</strong>
-                  <div>首次打开内置的一份体验清单，方便你先看看双机对比效果；配对真实电脑后即可切到自己的设备。</div>
+                  <div>示例清单仅供预览，无法安装。配对自己的电脑后，可在顶部切换设备。</div>
                 </div>
                 <div>
-                  <strong style={{ color: "var(--ink-primary)" }}>· 我的软件清单和密钥会被上传到作者服务器吗？</strong>
+                  <strong style={{ color: "var(--ink-primary)" }}>· 本机软件清单和密钥会被上传到作者服务器吗？</strong>
                   <div>配对会分享设备名、常用软件、版本、来源和图标。公网配对使用 ntfy.sh 中继加密快照。请只向可信设备分享配对码。</div>
                 </div>
                 <div>
@@ -212,7 +203,7 @@ export function WelcomeGuideSheet({
                 color: "var(--ink-primary)",
               }}
             >
-              先看我的软件
+              先看本机软件
             </button>
             <button
               onClick={() => {

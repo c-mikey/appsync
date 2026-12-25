@@ -123,7 +123,7 @@ export function WatcherEnrollPanel({
       setInspecting(null);
       setCustomName("");
       await refreshStatus();
-      onEnrolled(`已将「${name}」收录到我的软件清单`);
+      onEnrolled(`已将「${name}」收录到本机软件清单`);
     } catch (err: unknown) {
       onNotify("err", String(err));
     } finally {
@@ -276,7 +276,7 @@ export function WatcherEnrollPanel({
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
                 <PackagePlus className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                收录到我的软件清单
+                收录到本机软件清单
               </div>
               <button
                 type="button"

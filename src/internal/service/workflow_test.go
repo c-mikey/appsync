@@ -233,10 +233,9 @@ func TestComparisonDoesNotPlanAnUpgradeForALockedLocalApp(t *testing.T) {
 	remote := model.MachineManifest{MachineID: "test-peer", Apps: []model.AppEntry{{
 		AppID: local.AppID, Version: "2.0", Source: model.SourceInfo{GitHubRepo: "sample/project"},
 	}}}
-	plan := s.planComparisonLocked(remote, nil, s.defaultPortableRoot())
-	item := plan.Items[0]
-	if item.Status != model.DiffOutdatedLocal || eligibleItem(item) || item.InstallBlockedReason == "" {
-		t.Fatalf("locked software should remain visible but never execute: %+v", item)
+	plan := s.planComparisonLocked(remote)
+	if len(plan.Items) != 0 || plan.MissingCount != 0 {
+		t.Fatalf("locked local software leaked into the missing list: %+v", plan)
 	}
 }
 

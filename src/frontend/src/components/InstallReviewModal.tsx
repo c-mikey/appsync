@@ -57,9 +57,10 @@ export function InstallReviewModal({ request, close, started, isMac }: {
     }
   }
   const chosen = review?.items.filter(i => selected.has(i.appId)) || [];
-  const action = chosen.length !== 1 ? "开始处理" : chosen[0].kind === "website" ? "打开下载页"
+  const action = !chosen.length ? (review?.items.length === 1 && previewRelease(review.items[0]) ? "请先勾选预览版" : "请选择软件")
+    : chosen.length > 1 ? "确认安装所选 (" + chosen.length + ")" : chosen[0].kind === "website" ? "打开下载页"
     : chosen[0].kind === "portable" && !isMac ? chosen[0].chooseRoot ? "确认解压" : "确认替换"
-    : previewRelease(chosen[0]) ? "安装预览版" : "确认安装";
+    : previewRelease(chosen[0]) ? "安装预览版" : chosen[0].localVersion ? "确认更新" : "确认安装";
   return (
     <dialog ref={dialog} onCancel={e => { e.preventDefault(); if (!busy) close(); }}
       aria-labelledby="install-title" className="m-auto w-[min(92vw,560px)] rounded-[22px] p-0 backdrop:bg-black/35 backdrop:backdrop-blur-sm"
@@ -101,10 +102,15 @@ export function InstallReviewModal({ request, close, started, isMac }: {
                 <div className="mt-1 font-medium" style={{color:row.reason ? "var(--warn)" : "var(--accent)"}}>{installAction(row,isMac)}</div>
                 {row.target && <div className="mt-1 select-text break-all">位置 · {row.target}</div>}
                 <div className="mt-1 select-text break-all text-[11px]" style={{color:"var(--ink-secondary)"}}>
-                  {row.channel === "github_release" && "GitHub · "}{row.source} {row.tag}
+                  {row.channel === "github_release" ? "GitHub · " : row.channel === "winget" ? "WinGet · " : ""}{row.source} {row.tag}
                   {row.file && <div>{row.file}</div>}
+                  {row.digest && <details className="mt-1"><summary className="cursor-pointer">SHA-256</summary>{row.digest}</details>}
                 </div>
                 {row.reason && <div className="mt-1 break-all" style={{color:"var(--warn)"}}>{row.reason}
+                  {row.channel === "winget" && row.manualUrl && <div className="mt-2">
+                    <button className="underline" onClick={() => void Browser.OpenURL(row.manualUrl!).catch(e => setError(String(e)))}>打开下载页</button>
+                    <span className="ml-2 select-text">{row.manualUrl}</span>
+                  </div>}
                   {row.channel === "github_release" && /^[\w.-]+\/[\w.-]+$/.test(row.source) &&
                     <button className="ml-2 underline" onClick={() => void Browser.OpenURL("https://github.com/" + row.source + "/releases").catch(e => setError(String(e)))}>查看发布页</button>}
                 </div>}

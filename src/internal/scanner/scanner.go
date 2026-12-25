@@ -42,10 +42,13 @@ type candidateApp struct {
 	UninstallString      string
 	QuietUninstallString string
 	RegKeyPath           string
+	WinGetPackageID      string
+	WinGetSourceID       string
 	InstallKind          model.InstallKind
 	DiscoverySource      string
 	FromDirectory        bool
 	MSIXFamily           string
+	MSIXSignature        string
 	UserAssistRuns       int
 }
 
@@ -131,100 +134,26 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			zoneURL = ReadZoneIdentifierURL(c.ExePath)
 		}
 
-		exactSignals := []string{}
-		clueSignals := []string{}
-		source := model.SourceInfo{Kind: "unknown"}
-
-		if msixFamily != "" {
-			exactSignals = append(exactSignals, "msix:"+msixFamily)
-			source.Kind = "msix"
-			source.MSIXFamily = msixFamily
-			source.Confidence = 0.98
-			source.ResolvedBy = "msix"
+		version := NormalizeVersion(firstNonEmpty(c.Version, pe.ProductVersion))
+		publisher := firstNonEmpty(c.Publisher, pe.CompanyName)
+		displayName := c.Name
+		if (c.DiscoverySource == "muicache" || c.DiscoverySource == "portable_dir") && strings.TrimSpace(pe.ProductName) != "" {
+			displayName = pe.ProductName
 		}
-		if gh := electron.GitHubRepo(); gh != "" {
-			exactSignals = append(exactSignals, "electron_github:"+gh)
-			source.Kind = "github_release"
-			source.GitHubRepo = gh
-			source.Confidence = 0.98
-			source.ResolvedBy = "electron_meta"
-		} else if electron != nil && (electron.Homepage != "" || electron.URL != "") {
-			u := firstNonEmpty(electron.Homepage, electron.URL)
-			if !IsMachineUpdaterURL(u) {
-				exactSignals = append(exactSignals, "electron_url")
-				if source.Kind == "unknown" {
-					source.Kind = "official_web"
-					source.HomepageURL = u
-					source.Confidence = 0.90
-					source.ResolvedBy = "electron_meta"
-				}
-			}
+		app := model.AppEntry{
+			DisplayName: displayName, Publisher: publisher, PEProductName: pe.ProductName,
+			DiscoverySource: c.DiscoverySource, SignerSubject: extractSignerCN(pe.Signer),
 		}
-		if updaterMeta != nil {
-			if updaterMeta.GitHubRepo != "" {
-				exactSignals = append(exactSignals, "app_updater_github:"+updaterMeta.GitHubRepo)
-				if source.Kind == "unknown" || source.GitHubRepo == "" {
-					source.Kind = "github_release"
-					source.GitHubRepo = updaterMeta.GitHubRepo
-					source.Confidence = 0.98
-					source.ResolvedBy = "app_updater_meta"
-				}
-			} else if updaterMeta.HomepageURL != "" {
-				exactSignals = append(exactSignals, "app_updater_url")
-				if source.Kind == "unknown" {
-					source.Kind = "official_web"
-					source.HomepageURL = updaterMeta.HomepageURL
-					source.Confidence = 0.92
-					source.ResolvedBy = "app_updater_meta"
-				}
-			}
+		if c.DiscoverySource == "registry" {
+			app.Publisher = c.Publisher
 		}
-		if goMod != "" && strings.Contains(goMod, "/") {
-			exactSignals = append(exactSignals, "go_buildinfo:"+goMod)
-			if gh := extractGitHubRepoFromURL("https://" + goMod); gh != "" {
-				source.Kind = "github_release"
-				source.GitHubRepo = gh
-				source.Confidence = 0.96
-				source.ResolvedBy = "go_buildinfo"
-			} else if source.Kind == "unknown" {
-				source.Kind = "official_web"
-				source.HomepageURL = "https://" + goMod
-				source.Confidence = 0.92
-				source.ResolvedBy = "go_buildinfo"
-			}
+		if hasVerifiedCatalogSigner(c.ExePath, app) {
+			app.ClueSignals = []string{"verified_product_signer"}
 		}
-		if strings.HasPrefix(c.URLInfo, "http://") || strings.HasPrefix(c.URLInfo, "https://") {
-			if !IsMachineUpdaterURL(c.URLInfo) {
-				exactSignals = append(exactSignals, "registry_url")
-				if source.HomepageURL == "" {
-					source.HomepageURL = c.URLInfo
-				}
-				if gh := extractGitHubRepoFromURL(c.URLInfo); gh != "" && source.GitHubRepo == "" {
-					source.Kind = "github_release"
-					source.GitHubRepo = gh
-					source.Confidence = 0.95
-					source.ResolvedBy = "registry_url"
-				} else if source.Kind == "unknown" {
-					source.Kind = "official_web"
-					source.Confidence = 0.85
-					source.ResolvedBy = "registry_url"
-				}
-			}
-		}
-		if zoneURL != "" {
-			exactSignals = append(exactSignals, "zone_identifier")
-			if source.DownloadPageURL == "" {
-				source.DownloadPageURL = zoneURL
-			}
-			if source.Kind == "unknown" {
-				source.Kind = "official_web"
-				source.Confidence = 0.80
-				source.ResolvedBy = "zone_id"
-			}
-		}
-
-		if pe.SigStatus == "SignedOffline" && pe.Signer != "" {
-			clueSignals = append(clueSignals, "valid_signature")
+		source, exactSignals, clueSignals := windowsSource(c, app, electron, updaterMeta, goMod, zoneURL)
+		clueSignals = append(clueSignals, app.ClueSignals...)
+		if len(app.ClueSignals) == 0 && pe.SigStatus == "SignedOffline" && pe.Signer != "" {
+			clueSignals = append(clueSignals, "embedded_signer")
 		}
 		if pe.ProductName != "" || pe.CompanyName != "" {
 			clueSignals = append(clueSignals, "pe_version_info")
@@ -233,21 +162,9 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			clueSignals = append(clueSignals, "registry_publisher")
 		}
 
-		version := NormalizeVersion(firstNonEmpty(c.Version, pe.ProductVersion))
-		publisher := firstNonEmpty(c.Publisher, pe.CompanyName)
-		displayName := c.Name
-		if (c.DiscoverySource == "muicache" || c.DiscoverySource == "portable_dir") && strings.TrimSpace(pe.ProductName) != "" {
-			displayName = pe.ProductName
-		}
-
-		// 若仍未识别出官方下载源，尝试命中内置常见官方软件权威目录（Node.js / WinRAR / Tailscale / VS Code / Sip 等）
-		if msixFamily == "" && ApplyKnownOfficialSource(displayName, &source) {
-			exactSignals = append(exactSignals, "builtin_catalog")
-		}
-
 		tier := model.Tier3Unknown
 		srcStatus := model.SourceUnresolved
-		if len(exactSignals) > 0 {
+		if source.Kind != "unknown" {
 			tier = model.Tier1Exact
 			srcStatus = model.SourceIdentified
 		} else if len(clueSignals) > 0 {
@@ -267,7 +184,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			Version:         strings.TrimSpace(version),
 			Publisher:       strings.TrimSpace(publisher),
 			PEProductName:   strings.TrimSpace(pe.ProductName),
-			SignerSubject:   extractSignerCN(pe.Signer),
+			SignerSubject:   app.SignerSubject,
 			InstallKind:     c.InstallKind,
 			DiscoverySource: c.DiscoverySource,
 			ActuallyUsed:    actuallyUsed,

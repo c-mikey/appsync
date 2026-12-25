@@ -114,6 +114,8 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			UninstallString:      app.UninstallString,
 			QuietUninstallString: app.QuietUninstallString,
 			RegKeyPath:           app.RegKeyPath,
+			WinGetPackageID:      app.WinGetPackageID,
+			WinGetSourceID:       app.WinGetSourceID,
 			InstallKind:          model.InstallKindInstaller,
 			DiscoverySource:      "registry",
 		})
@@ -126,6 +128,7 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			InstallKind:     model.InstallKindMSIX,
 			DiscoverySource: "msix",
 			MSIXFamily:      app.Family,
+			MSIXSignature:   app.SignatureKind,
 			UserAssistRuns:  app.UserAssistRuns,
 		})
 	}

@@ -32,7 +32,8 @@ func actionableItems(diff model.DiffResult) map[string]model.DiffItem {
 
 func eligibleItem(item model.DiffItem) bool {
 	return item.RemoteApp != nil && item.InstallBlockedReason == "" &&
-		(item.Status == model.DiffMissingOnLocal || item.Status == model.DiffOutdatedLocal)
+		!item.RemoteApp.CustomLocked && !item.RemoteApp.LocationUnavailable && item.RemoteApp.UserState != model.StateIgnored &&
+		item.Status == model.DiffMissingOnLocal && item.LocalApp == nil && item.InstallChannel != ""
 }
 
 type appPlanIdentity struct {
@@ -90,16 +91,14 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 	if _, err := s.ScanLocalApps(); err != nil {
 		return installer.InstallBatchState{}, err
 	}
-	root, roots := s.installRoot(cfg), s.portableRoots(cfg.PortableDirs)
 	selection := make(map[string]model.DiffItem)
 	versions := make(map[string]string)
 	channels := make(map[string]string)
-	targets, originalEntries := make(map[string]string), make(map[string]string)
 	apps := make([]model.AppEntry, 0, len(appIDs))
 	var planErr error
 
 	s.mu.RLock()
-	current := actionableItems(s.planComparisonLocked(*remote, roots, root))
+	current := actionableItems(s.planComparisonLocked(*remote))
 	previous := p.items
 	for _, id := range appIDs {
 		if _, included := selection[id]; included {
@@ -110,15 +109,15 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		case item.InstallBlockedReason != "":
 			planErr = fmt.Errorf("%s · %s", item.DisplayName, item.InstallBlockedReason)
 		case !eligibleItem(item) || !samePlan(previous[id], item):
-			planErr = errors.New("安装计划已变更，请刷新对比并重新确认")
+			planErr = errors.New("安装计划已变更，请刷新差异清单并重新确认")
 		}
 		if planErr != nil {
 			break
 		}
 		entry := *item.RemoteApp
 		entry.PortableShareAvailable = item.InstallChannel == "lan_peer"
-		versions[id] = item.RemoteVersion
-		channels[id] = item.InstallChannel
+		versions[id] = p.versions[id]
+		channels[id] = p.channels[id]
 		if !backupMatchesVersion(entry) || item.InstallChannel != "private_vault" {
 			entry.BackupAsset = nil
 		}
@@ -127,23 +126,6 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		}
 		if item.InstallChannel == "lan_peer" {
 			entry.Source.HomepageURL, entry.Source.DownloadPageURL = "", ""
-		}
-		if item.LocalApp != nil {
-			local := s.localMeta[item.LocalApp.AppID]
-			if localPathKey(p.entries[id]) != localPathKey(local.RawExePath) {
-				planErr = errors.New("原程序入口已变更，请重新确认")
-				break
-			}
-			if item.LocalApp.InstallKind == model.InstallKindPortable && item.InstallChannel != "website" {
-				dir, err := peer.PortableShareDir(local, roots)
-				if err != nil {
-					planErr = err
-					break
-				}
-				targets[id] = dir
-				entry.ExeName = item.LocalApp.ExeName
-			}
-			originalEntries[id] = local.RawExePath
 		}
 		selection[id] = item
 		apps = append(apps, entry)
@@ -160,17 +142,14 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		}
 		s.mu.RLock()
 		defer s.mu.RUnlock()
-		item := actionableItems(s.planComparisonLocked(*latest, roots, root))[app.AppID]
+		item := actionableItems(s.planComparisonLocked(*latest))[app.AppID]
 		if !eligibleItem(item) || !samePlan(selection[app.AppID], item) {
 			return errors.New("软件或来源已变更，请刷新并重新确认安装")
-		}
-		if item.LocalApp != nil && localPathKey(originalEntries[app.AppID]) != localPathKey(s.localMeta[item.LocalApp.AppID].RawExePath) {
-			return errors.New("本机原程序入口已变更，请重新确认")
 		}
 		return nil
 	}
 	verify := func(ctx context.Context, app model.AppEntry, task installer.InstallTask) error {
-		return s.verifyInstalled(ctx, app, task, originalEntries[app.AppID])
+		return s.verifyInstalled(ctx, app, task, "")
 	}
 	var pairedPeer *peer.PairedPeerInfo
 	if s.peerMgr != nil {
@@ -179,7 +158,7 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		}
 	}
 	return s.installMgr.StartBatchWithOptions(apps, p.root, pairedPeer, s.store.DecryptGitHubToken(cfg), installer.BatchOptions{
-		GitHubPackages: p.packages, TargetDirs: targets, ExpectedVersions: versions, Channels: channels, Authorize: authorize, Verify: verify,
+		GitHubPackages: p.packages, ExpectedVersions: versions, Channels: channels, Authorize: authorize, Verify: verify,
 		OnFinished: func() { _, _ = s.ScanLocalApps() },
 	})
 }
@@ -187,9 +166,12 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 type checkedUpdate struct {
 	before  appPlanIdentity
 	version string
+	channel string
 }
 
 func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
 	if _, err := s.GetLastScan(); err != nil {
 		return nil, err
 	}
@@ -200,7 +182,7 @@ func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
 	var candidates []model.AppEntry
 	s.mu.RLock()
 	for _, app := range s.lastScan.Manifest.Apps {
-		if app.InstallKind != model.InstallKindUnknown && app.InstallKind != model.InstallKindMSIX && !app.LocationUnavailable && !s.localMeta[app.AppID].Manual && !sourceIsUnconfirmedAI(app.Source) {
+		if app.InstallKind != model.InstallKindUnknown && app.InstallKind != model.InstallKindMSIX && app.UserState != model.StateIgnored && !app.LocationUnavailable && !s.localMeta[app.AppID].Manual && !sourceIsUnconfirmedAI(app.Source) {
 			candidates = append(candidates, app)
 		}
 	}
@@ -211,7 +193,7 @@ func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
 		update := result.Results[app.AppID]
 		order, known := syncer.CompareAppVersions(app.Version, update.LatestVersion)
 		if update.HasUpdate && known && order < 0 {
-			plans[app.AppID] = checkedUpdate{before: appIdentity(&app), version: update.LatestVersion}
+			plans[app.AppID] = checkedUpdate{before: appIdentity(&app), version: update.LatestVersion, channel: update.Channel}
 		} else if update.HasUpdate {
 			update.HasUpdate = false
 			update.Message = "无法确认本机和新发布的版本顺序"
@@ -274,9 +256,10 @@ func (s *AppService) upgradeLocalApp(appID string, p *installPlan) (installer.In
 	}
 	app.BackupAsset = nil
 	return s.installMgr.StartBatchWithOptions([]model.AppEntry{app}, s.installRoot(cfg), nil, s.store.DecryptGitHubToken(cfg), installer.BatchOptions{
-		GitHubPackages: p.packages, TargetDirs: map[string]string{appID: targetDir}, ExpectedVersions: map[string]string{appID: update.version},
-		Channels:  map[string]string{appID: "github_release"},
-		Authorize: authorize, Verify: verify, OnFinished: func() { _, _ = s.ScanLocalApps() },
+		GitHubPackages: p.packages, TargetDirs: map[string]string{appID: targetDir}, ExpectedVersions: p.versions,
+		WingetUpgrades: map[string]bool{appID: p.channels[appID] == "winget"},
+		Channels:       map[string]string{appID: p.channels[appID]},
+		Authorize:      authorize, Verify: verify, OnFinished: func() { _, _ = s.ScanLocalApps() },
 	})
 }
 
@@ -291,6 +274,7 @@ func (s *AppService) verifyInstalled(ctx context.Context, want model.AppEntry, t
 	defer s.mu.RUnlock()
 	entry, original := localPathKey(task.TargetPath), localPathKey(originalEntry)
 	confirmed := 0
+	var verified model.AppEntry
 	for _, app := range s.lastScan.Manifest.Apps {
 		meta := s.localMeta[app.AppID]
 		path := localPathKey(meta.RawExePath)
@@ -313,10 +297,12 @@ func (s *AppService) verifyInstalled(ctx context.Context, want model.AppEntry, t
 		}
 		if versionMatches(version, task.ExpectedVersion) {
 			confirmed++
+			verified = app
 		}
 	}
 	if confirmed != 1 {
 		return fmt.Errorf("复扫未能唯一确认版本 %s 和可用程序入口", task.ExpectedVersion)
 	}
+	s.recordDeployment(verified, s.localMeta[verified.AppID].RawExePath, task.Channel)
 	return nil
 }

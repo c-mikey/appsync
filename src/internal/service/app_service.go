@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/appsync-project/appsync/internal/ai"
 	"github.com/appsync-project/appsync/internal/autostart"
@@ -59,9 +60,17 @@ type PeerConnectResult struct {
 }
 
 // AppService 暴露给 Wails v3 前端调用的核心业务服务（自动生成 TypeScript 绑定）
+type cleanupSession struct {
+	id      string
+	meta    scanner.LocalAppMeta
+	expires time.Time
+}
+
 type AppService struct {
+	cleanup        cleanupSession
 	mu             sync.RWMutex
 	scanMu         sync.Mutex
+	updateMu       sync.Mutex
 	sourceRevision map[string]uint64
 	pendingInstall *installPlan
 	confirmedDiffs map[string]model.DiffResult
@@ -421,12 +430,34 @@ func (s *AppService) RunStandardUninstall(appID string) (*uninstaller.StandardUn
 		return nil, err
 	}
 	res := uninstaller.RunStandardUninstall(context.Background(), meta)
+	if res.Success && !res.Skipped && uninstaller.CanScanLeftovers(meta) {
+		s.mu.Lock()
+		s.cleanup = cleanupSession{id: appID, meta: meta, expires: time.Now().Add(15 * time.Minute)}
+		s.mu.Unlock()
+	}
 	return &res, nil
+}
+
+// Tray scans may drop an uninstalled program from the inventory between
+// the standard uninstaller and the leftovers dialog. Retain only its cleanup
+// context. Never use it to start a new uninstaller or target a replacement.
+func (s *AppService) cleanupMeta(id string) (scanner.LocalAppMeta, error) {
+	s.mu.RLock()
+	session := s.cleanup
+	current, exists := s.localMeta[id]
+	s.mu.RUnlock()
+	if session.id == id && time.Now().Before(session.expires) {
+		if (exists && current != session.meta) || (session.meta.RawExePath != "" && entryAvailable(session.meta.RawExePath)) {
+			return scanner.LocalAppMeta{}, errors.New("程序入口已变化，请刷新后重新核对")
+		}
+		return session.meta, nil
+	}
+	return s.getMeta(id)
 }
 
 // ScanAppLeftovers 第二步：卸载后深度残留扫描（安装目录 / AppData / 快捷方式 / 注册表）
 func (s *AppService) ScanAppLeftovers(appID string) (*uninstaller.LeftoverScanResult, error) {
-	meta, err := s.getMeta(appID)
+	meta, err := s.cleanupMeta(appID)
 	if err != nil {
 		return nil, err
 	}
@@ -435,15 +466,16 @@ func (s *AppService) ScanAppLeftovers(appID string) (*uninstaller.LeftoverScanRe
 		return nil, err
 	}
 	if !uninstaller.CanScanLeftovers(meta) {
-		return nil, fmt.Errorf("Windows 打包应用由系统管理，无需清理目录")
+		return nil, fmt.Errorf("此软件当前不支持残留清理")
 	}
 	res := uninstaller.ScanLeftovers(context.Background(), meta, s.portableRoots(cfg.PortableDirs))
+	s.excludeSharedLeftovers(appID, &res)
 	return &res, nil
 }
 
 // CleanAppLeftovers 第三步：安全清理选中残留（文件移入 Windows 回收站，注册表先导出 .reg 备份）
 func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.LeftoverItem) (*uninstaller.CleanResult, error) {
-	meta, err := s.getMeta(appID)
+	meta, err := s.cleanupMeta(appID)
 	if err != nil {
 		return nil, err
 	}
@@ -453,14 +485,21 @@ func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.Leftove
 	}
 	portableDirs := s.portableRoots(cfg.PortableDirs)
 	if !uninstaller.CanScanLeftovers(meta) {
-		return nil, fmt.Errorf("Windows 打包应用由系统管理，无需清理目录")
+		return nil, fmt.Errorf("此软件当前不支持残留清理")
 	}
 	current := uninstaller.ScanLeftovers(context.Background(), meta, portableDirs)
-	if err := uninstaller.ValidateSelection(items, current.Items); err != nil {
+	s.excludeSharedLeftovers(appID, &current)
+	selected, err := uninstaller.ResolveSelection(items, current.Items)
+	if err != nil {
 		return nil, err
 	}
 	backupRoot := filepath.Join(s.store.DataDir(), "uninstall-backups")
-	res := uninstaller.CleanLeftovers(context.Background(), backupRoot, meta.DisplayName, items, portableDirs)
+	res := uninstaller.CleanLeftovers(context.Background(), backupRoot, meta.DisplayName, selected, portableDirs)
+	s.mu.Lock()
+	if s.cleanup.id == appID {
+		s.cleanup = cleanupSession{}
+	}
+	s.mu.Unlock()
 	return &res, nil
 }
 

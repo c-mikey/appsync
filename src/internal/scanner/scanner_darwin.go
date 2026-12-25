@@ -52,7 +52,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	searchDirs = append(searchDirs, portableDirs...)
 	searchDirs = append(searchDirs, managedPortableRoots...)
 
-	caskByAppName := scanHomebrewCasks()
+	caskByInstallPath := scanHomebrewCasks()
 	seenBundle := make(map[string]bool)
 	entries := make([]model.AppEntry, 0, 64)
 	metaMap := make(map[string]LocalAppMeta, 64)
@@ -82,7 +82,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			}
 			seenBundle[lowPath] = true
 
-			entry, meta := inspectMacAppBundle(ctx, appPath, caskByAppName, now)
+			entry, meta := inspectMacAppBundle(ctx, appPath, caskByInstallPath, now)
 			if entry.DisplayName == "" || meta.RawExePath == "" {
 				continue
 			}
@@ -143,7 +143,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 
 func LooksLikeInstalledApp(string) bool { return true }
 
-func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[string]string, now string) (model.AppEntry, LocalAppMeta) {
+func inspectMacAppBundle(ctx context.Context, appPath string, caskByInstallPath map[string]string, now string) (model.AppEntry, LocalAppMeta) {
 	plistPath := filepath.Join(appPath, "Contents", "Info.plist")
 	plist := readMacInfoPlist(plistPath)
 
@@ -174,120 +174,44 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[
 		discovery = "app_store"
 	}
 
-	var exactSignals []string
-	var clueSignals []string
-	src := model.SourceInfo{Kind: "unknown"}
-
-	// 1. Electron app-update.yml 血统（macOS 位于 Contents/Resources/app-update.yml）
+	var electron *ElectronPedigree
+	var updater *AppUpdaterPedigree
+	var goModule string
 	if rawExe != "" {
-		electron := DetectElectronPedigree(rawExe)
-		if gh := electron.GitHubRepo(); gh != "" {
-			exactSignals = append(exactSignals, "electron_github:"+gh)
-			src.Kind = "github_release"
-			src.GitHubRepo = gh
-			src.Confidence = 0.98
-			src.ResolvedBy = "electron_meta"
-		} else if electron.URL != "" {
-			exactSignals = append(exactSignals, "electron_url")
-			src.Kind = "official_web"
-			src.HomepageURL = electron.URL
-			src.Confidence = 0.90
-			src.ResolvedBy = "electron_meta"
-		}
-		// 1.5 现代框架更新清单（如 nsh-updater.json / updater.json）
-		if updMeta := DetectAppUpdaterPedigree(rawExe); updMeta != nil {
-			if updMeta.GitHubRepo != "" {
-				exactSignals = append(exactSignals, "app_updater_github:"+updMeta.GitHubRepo)
-				if src.Kind == "unknown" || src.GitHubRepo == "" {
-					src.Kind = "github_release"
-					src.GitHubRepo = updMeta.GitHubRepo
-					src.Confidence = 0.98
-					src.ResolvedBy = "app_updater_meta"
-				}
-			} else if updMeta.HomepageURL != "" {
-				exactSignals = append(exactSignals, "app_updater_url")
-				if src.Kind == "unknown" {
-					src.Kind = "official_web"
-					src.HomepageURL = updMeta.HomepageURL
-					src.Confidence = 0.92
-					src.ResolvedBy = "app_updater_meta"
-				}
-			}
-		}
-		// 2. Go buildinfo 血统
-		if goMod := DetectGoBuildInfo(rawExe); goMod != "" && strings.Contains(goMod, "/") {
-			exactSignals = append(exactSignals, "go_buildinfo:"+goMod)
-			if src.Kind == "unknown" {
-				if strings.Contains(strings.ToLower(goMod), "github.com/") {
-					parts := strings.Split(goMod, "/")
-					if len(parts) >= 3 {
-						src.Kind = "github_release"
-						src.GitHubRepo = parts[1] + "/" + parts[2]
-						src.Confidence = 0.96
-						src.ResolvedBy = "go_buildinfo"
-					}
-				} else {
-					src.Kind = "official_web"
-					src.HomepageURL = "https://" + goMod
-					src.Confidence = 0.90
-					src.ResolvedBy = "go_buildinfo"
-				}
-			}
-		}
+		electron = DetectElectronPedigree(rawExe)
+		updater = DetectAppUpdaterPedigree(rawExe)
+		goModule = DetectGoBuildInfo(rawExe)
 	}
+	src, exactSignals, clueSignals := sourceFromLocalMetadata(electron, updater, "", goModule)
 
-	// 3. Homebrew Cask 精确命中
-	if cask, ok := caskByAppName[strings.ToLower(filepath.Base(appPath))]; ok && cask != "" {
-		kind = model.InstallKindPkgManager
-		discovery = "homebrew_cask"
-		exactSignals = append(exactSignals, "homebrew_cask:"+cask)
-		if src.Kind == "unknown" {
-			src.Kind = "homebrew_cask"
-			src.WingetID = "brew:" + cask // 复用跨平台包管理器 ID 槽位
-			src.Confidence = 0.98
-			src.ResolvedBy = "homebrew_cask"
-		} else if src.WingetID == "" {
-			src.WingetID = "brew:" + cask
-		}
+	if dlURL := readMacWhereFromURL(ctx, appPath); publicMetadataURL(dlURL) != nil {
+		clueSignals = append(clueSignals, "file_download_origin:mac_wherefrom")
 	}
-
-	// 4. Sparkle 自动更新源（SUFeedURL）——仅记录非机器 feed 的真实主页
-	if sparkleURL != "" && (strings.HasPrefix(sparkleURL, "http://") || strings.HasPrefix(sparkleURL, "https://")) && !IsMachineUpdaterURL(sparkleURL) {
-		exactSignals = append(exactSignals, "sparkle_feed")
-		if src.Kind == "unknown" {
-			src.Kind = "official_web"
-			src.HomepageURL = sparkleURL
-			src.Confidence = 0.86
-			src.ResolvedBy = "sparkle_feed"
-		}
+	if publicMetadataURL(sparkleURL) != nil {
+		clueSignals = append(clueSignals, "sparkle_feed")
 	}
-
-	// 5. macOS 下载来源扩展属性 (kMDItemWhereFroms)
-	if dlURL := readMacWhereFromURL(ctx, appPath); dlURL != "" {
-		exactSignals = append(exactSignals, "mac_wherefrom")
-		src.DownloadPageURL = dlURL
-		if src.Kind == "unknown" {
-			src.Kind = "official_web"
-			src.Confidence = 0.85
-			src.ResolvedBy = "mac_wherefrom"
-		}
-	}
-
 	if discovery == "app_store" {
-		exactSignals = append(exactSignals, "mac_app_store")
-		src.MSIXFamily = bundleID
-		if src.Kind == "unknown" {
-			src.Kind = "app_store"
-			src.Confidence = 0.95
-			src.ResolvedBy = "mas_receipt"
+		exactSignals = []string{"install_channel:app_store"}
+		src = model.SourceInfo{Kind: "app_store", MSIXFamily: bundleID, Confidence: .95, ResolvedBy: "mas_receipt"}
+	} else if installedPath, err := filepath.EvalSymlinks(appPath); err == nil {
+		if cask := caskByInstallPath[installedPath]; cask != "" {
+			kind = model.InstallKindPkgManager
+			discovery = "homebrew_cask"
+			exactSignals = append(exactSignals, "install_channel:homebrew")
+			src.WingetID = "brew:" + cask
+			if src.Kind == "unknown" {
+				src.Kind = "homebrew_cask"
+				src.Confidence = 0.98
+				src.ResolvedBy = "homebrew_cask"
+			}
 		}
-	}
-
-	if ApplyKnownOfficialSource(displayName, &src) {
-		exactSignals = append(exactSignals, "builtin_catalog")
 	}
 
 	publisher := inferPublisherFromBundleID(bundleID, copyright)
+	app := model.AppEntry{DisplayName: displayName, Publisher: publisher, DiscoverySource: discovery}
+	if discovery != "app_store" && ApplyKnownOfficialSource(app, &src) {
+		exactSignals = append(exactSignals, "builtin_catalog")
+	}
 	if bundleID != "" {
 		clueSignals = append(clueSignals, "bundle_id:"+bundleID)
 	}
@@ -297,7 +221,7 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[
 
 	tier := model.Tier3Unknown
 	status := model.SourceUnresolved
-	if len(exactSignals) > 0 {
+	if src.Kind != "unknown" {
 		tier = model.Tier1Exact
 		status = model.SourceIdentified
 	} else if len(clueSignals) > 0 {
@@ -389,7 +313,9 @@ func scanHomebrewCasks() map[string]string {
 				}
 				for _, it := range items {
 					if strings.HasSuffix(strings.ToLower(it.Name()), ".app") {
-						out[strings.ToLower(it.Name())] = caskName
+						if installedPath, err := filepath.EvalSymlinks(filepath.Join(root, caskName, v.Name(), it.Name())); err == nil {
+							out[installedPath] = caskName
+						}
 					}
 				}
 			}

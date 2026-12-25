@@ -252,6 +252,7 @@ export interface UninstallPlan {
   displayName: string;
   installKind: InstallKind;
   hasUninstaller: boolean;
+  quietUninstaller?: boolean;
   uninstallCmd?: string;
   installDir?: string;
   msixFamily?: string;
@@ -377,6 +378,8 @@ export interface InstallReviewItem {
   source: string;
   kind: string;
   tag: string;
+  prerelease?: boolean;
+  manualUrl?: string;
   file: string;
   digest: string;
   target: string;

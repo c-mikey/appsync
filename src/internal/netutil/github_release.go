@@ -25,10 +25,12 @@ type GitHubAsset struct {
 
 // GitHubRelease 表示解析得到的 GitHub 最新正式版信息
 type GitHubRelease struct {
-	ID      int64         `json:"id"`
-	TagName string        `json:"tag_name"`
-	HTMLURL string        `json:"html_url"`
-	Assets  []GitHubAsset `json:"assets"`
+	ID         int64         `json:"id"`
+	TagName    string        `json:"tag_name"`
+	HTMLURL    string        `json:"html_url"`
+	Draft      bool          `json:"draft"`
+	Prerelease bool          `json:"prerelease"`
+	Assets     []GitHubAsset `json:"assets"`
 }
 
 var expandedAssetHrefRe = regexp.MustCompile(`href="(/[^"]+/releases/download/[^"]+)"`)

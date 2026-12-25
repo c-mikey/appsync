@@ -13,3 +13,12 @@ func TestSelectionMustStillBelongToProduct(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveSelectionUsesCurrentScanDetails(t *testing.T) {
+	selected := LeftoverItem{Path: "example", Kind: LeftoverFile, SizeBytes: 999}
+	current := LeftoverItem{Path: "example", Kind: LeftoverFile, SizeBytes: 5}
+	items, err := ResolveSelection([]LeftoverItem{selected}, []LeftoverItem{current})
+	if err != nil || len(items) != 1 || items[0].SizeBytes != current.SizeBytes {
+		t.Fatalf("selection reused stale metadata: %+v, %v", items, err)
+	}
+}

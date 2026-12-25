@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
+	"net/url"
+	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/syncer"
 )
 
 // UpdateInfo 单个软件的新版本检测结果
@@ -20,6 +24,7 @@ type UpdateInfo struct {
 	CurrentVersion string `json:"currentVersion"`
 	LatestVersion  string `json:"latestVersion"`
 	HasUpdate      bool   `json:"hasUpdate"`
+	Channel        string `json:"channel,omitempty"`
 	SkippedLocked  bool   `json:"skippedLocked"` // 锁定为自定义来源，自动跳过防止官版误覆盖
 	ReleaseURL     string `json:"releaseUrl,omitempty"`
 	CheckedAt      string `json:"checkedAt"`
@@ -35,8 +40,10 @@ type CheckAllResult struct {
 	Results       map[string]UpdateInfo `json:"results"` // appId -> UpdateInfo
 }
 
-// CheckUpdates 对清单中已识别 GitHub 仓库且未锁定自定义来源的软件并发检测官方最新版本
+// CheckUpdates checks corroborated GitHub or WinGet sources for installed apps.
 func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string) CheckAllResult {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
 	now := model.NowRFC3339()
 	out := CheckAllResult{
 		CheckedAt: now,
@@ -50,7 +57,7 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 	clients := buildUpdaterClients(9 * time.Second)
 
 	for _, app := range apps {
-		if !app.ActuallyUsed {
+		if app.LocationUnavailable || app.UserState == model.StateIgnored {
 			continue
 		}
 		if app.CustomLocked {
@@ -67,17 +74,42 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 			mu.Unlock()
 			continue
 		}
-		if app.Source.GitHubRepo == "" {
+		channel := localUpdateChannel(app, runtime.GOOS == "windows")
+		if channel == "" || ctx.Err() != nil {
 			continue
 		}
 
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
-		go func(a model.AppEntry) {
+		go func(a model.AppEntry, checkedChannel string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			info := checkGitHubLatest(ctx, clients, a, githubToken, now)
+			appCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+			defer stop()
+			var info UpdateInfo
+			if checkedChannel == "github_release" {
+				info = checkGitHubLatest(appCtx, clients, a, githubToken, now)
+			} else {
+				info = checkWingetLatest(appCtx, a, now)
+			}
+			info.Channel = checkedChannel
+			if info.LatestVersion != "" {
+				order, known := syncer.CompareAppVersions(info.LatestVersion, info.CurrentVersion)
+				info.HasUpdate = known && order > 0
+				switch {
+				case !known:
+					info.Message = "无法确认本机和新发布的版本顺序"
+				case info.HasUpdate:
+					info.Message = fmt.Sprintf("发现新版本 %s（当前 %s）", info.LatestVersion, info.CurrentVersion)
+				default:
+					info.Message = "已是最新版本"
+				}
+			}
 			mu.Lock()
 			out.CheckedCount++
 			if info.HasUpdate {
@@ -85,189 +117,140 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 			}
 			out.Results[a.AppID] = info
 			mu.Unlock()
-		}(app)
+		}(app, channel)
 	}
 
 	wg.Wait()
 	return out
 }
 
-func checkGitHubLatest(ctx context.Context, clients []*http.Client, app model.AppEntry, token, now string) UpdateInfo {
-	repo := strings.TrimSpace(app.Source.GitHubRepo)
-	for _, client := range clients {
-		// 无 Token 时优先走零限流 github.com/releases/latest 重定向，彻底免除 60 次/小时 API 限流，适合后台静默检测
-		if strings.TrimSpace(token) == "" {
-			if tag, relURL, ok := fetchLatestTagViaWebRedirect(ctx, client, repo); ok {
-				hasUpd := CompareSemver(tag, app.Version) > 0
-				msg := "已是最新版本"
-				if hasUpd {
-					msg = fmt.Sprintf("发现新版本 %s（当前 %s）", tag, app.Version)
-				}
-				return UpdateInfo{
-					AppID:          app.AppID,
-					DisplayName:    app.DisplayName,
-					CurrentVersion: app.Version,
-					LatestVersion:  tag,
-					HasUpdate:      hasUpd,
-					ReleaseURL:     relURL,
-					CheckedAt:      now,
-					Message:        msg,
-				}
-			}
-		}
+var githubRepoPattern = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
 
-		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-		if err != nil {
-			continue
-		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", "AppSync/1.0")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			if tag, relURL, ok := fetchLatestTagViaWebRedirect(ctx, client, repo); ok {
-				hasUpd := CompareSemver(tag, app.Version) > 0
-				msg := "已是最新版本"
-				if hasUpd {
-					msg = fmt.Sprintf("发现新版本 %s（当前 %s）", tag, app.Version)
-				}
-				return UpdateInfo{
-					AppID:          app.AppID,
-					DisplayName:    app.DisplayName,
-					CurrentVersion: app.Version,
-					LatestVersion:  tag,
-					HasUpdate:      hasUpd,
-					ReleaseURL:     relURL,
-					CheckedAt:      now,
-					Message:        msg,
-				}
-			}
-			continue
-		}
-		if resp.StatusCode >= 400 {
-			resp.Body.Close()
-			if tag, relURL, ok := fetchLatestTagViaWebRedirect(ctx, client, repo); ok {
-				hasUpd := CompareSemver(tag, app.Version) > 0
-				msg := "已是最新版本"
-				if hasUpd {
-					msg = fmt.Sprintf("发现新版本 %s（当前 %s）", tag, app.Version)
-				}
-				return UpdateInfo{
-					AppID:          app.AppID,
-					DisplayName:    app.DisplayName,
-					CurrentVersion: app.Version,
-					LatestVersion:  tag,
-					HasUpdate:      hasUpd,
-					ReleaseURL:     relURL,
-					CheckedAt:      now,
-					Message:        msg,
-				}
-			}
-			continue
-		}
-
-		var rel struct {
-			TagName string `json:"tag_name"`
-			HTMLURL string `json:"html_url"`
-		}
-		decErr := json.NewDecoder(resp.Body).Decode(&rel)
-		resp.Body.Close()
-		if decErr != nil {
-			continue
-		}
-
-		hasUpd := CompareSemver(rel.TagName, app.Version) > 0
-		msg := "已是最新版本"
-		if hasUpd {
-			msg = fmt.Sprintf("发现新版本 %s（当前 %s）", rel.TagName, app.Version)
-		}
-		return UpdateInfo{
-			AppID:          app.AppID,
-			DisplayName:    app.DisplayName,
-			CurrentVersion: app.Version,
-			LatestVersion:  rel.TagName,
-			HasUpdate:      hasUpd,
-			ReleaseURL:     rel.HTMLURL,
-			CheckedAt:      now,
-			Message:        msg,
+func localUpdateChannel(app model.AppEntry, windows bool) string {
+	if app.LocationUnavailable || app.CustomLocked || app.UserState == model.StateIgnored ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(app.Source.ResolvedBy)), "ai") ||
+		app.SourceStatus == model.SourceNeedsAI || app.SourceStatus == model.SourceUnresolved {
+		return ""
+	}
+	switch app.InstallKind {
+	case model.InstallKindInstaller, model.InstallKindPortable, model.InstallKindPkgManager:
+	default:
+		return ""
+	}
+	if _, known := syncer.CompareAppVersions(app.Version, app.Version); !known {
+		return ""
+	}
+	source := app.Source
+	resolved := strings.ToLower(strings.TrimSpace(source.ResolvedBy))
+	repo := strings.TrimSpace(source.GitHubRepo)
+	if githubRepoPattern.MatchString(repo) && !strings.HasSuffix(repo, "/.") && !strings.HasSuffix(repo, "/..") {
+		switch resolved {
+		case "electron_meta", "app_updater_meta", "registry_url", "builtin_catalog", "known_source", "manual_user":
+			return "github_release"
 		}
 	}
-	return UpdateInfo{AppID: app.AppID, DisplayName: app.DisplayName, CurrentVersion: app.Version, CheckedAt: now, Message: "网络访问失败"}
+	if !windows || source.WingetID == "" || app.InstallKind == model.InstallKindPortable {
+		return ""
+	}
+	if resolved == "winget_registration" || resolved == "winget_catalog" || resolved == "manual_user" ||
+		slices.Contains(app.ExactSignals, "winget_catalog_match") || slices.Contains(app.ExactSignals, "install_channel:winget") {
+		return "winget"
+	}
+	return ""
+}
+
+func checkGitHubLatest(ctx context.Context, clients []*http.Client, app model.AppEntry, token, now string) UpdateInfo {
+	info := UpdateInfo{AppID: app.AppID, DisplayName: app.DisplayName, CurrentVersion: app.Version, CheckedAt: now}
+	repo := strings.TrimSpace(app.Source.GitHubRepo)
+	token = strings.TrimSpace(token)
+	for _, baseClient := range clients {
+		client := *baseClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		var tag, releaseURL string
+		var ok bool
+		if token == "" {
+			tag, releaseURL, ok = fetchLatestTagViaWebRedirect(ctx, &client, repo)
+		}
+		if !ok {
+			tag, releaseURL, ok = fetchLatestTagViaAPI(ctx, &client, repo, token)
+		}
+		if !ok && token != "" {
+			tag, releaseURL, ok = fetchLatestTagViaWebRedirect(ctx, &client, repo)
+		}
+		if ok {
+			info.LatestVersion, info.ReleaseURL = tag, releaseURL
+			return info
+		}
+	}
+	info.Message = "无法读取所选 GitHub 仓库的最新正式发布"
+	return info
 }
 
 // CompareSemver 语义化版本比较：a > b 返回 1，a < b 返回 -1，相等或无法比较返回 0
 func CompareSemver(a, b string) int {
-	clean := func(s string) string {
-		s = strings.TrimSpace(s)
-		s = strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
-		if idx := strings.IndexAny(s, " +-"); idx > 0 {
-			s = s[:idx]
-		}
-		return s
-	}
-	ca, cb := clean(a), clean(b)
-	if ca == "" || cb == "" || ca == cb {
-		return 0
-	}
-	pa := strings.Split(ca, ".")
-	pb := strings.Split(cb, ".")
-	n := len(pa)
-	if len(pb) > n {
-		n = len(pb)
-	}
-	for i := 0; i < n; i++ {
-		na, nb := 0, 0
-		if i < len(pa) {
-			na, _ = strconv.Atoi(pa[i])
-		}
-		if i < len(pb) {
-			nb, _ = strconv.Atoi(pb[i])
-		}
-		if na > nb {
-			return 1
-		}
-		if na < nb {
-			return -1
-		}
-	}
-	return 0
+	order, _ := syncer.CompareAppVersions(a, b)
+	return order
 }
 
-func fetchLatestTagViaWebRedirect(ctx context.Context, baseClient *http.Client, repo string) (string, string, bool) {
-	noRedirect := *baseClient
-	noRedirect.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
-		if nextReq != nil && strings.Contains(nextReq.URL.Path, "/releases/tag/") {
-			return http.ErrUseLastResponse
-		}
-		if len(via) >= 3 {
-			return http.ErrUseLastResponse
-		}
-		return nil
+func fetchLatestTagViaAPI(ctx context.Context, client *http.Client, repo, token string) (string, string, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)
+	if err != nil {
+		return "", "", false
 	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "AppSync/1.0")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", false
+	}
+	defer resp.Body.Close()
+	var release struct {
+		TagName string `json:"tag_name"`
+		HTMLURL string `json:"html_url"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&release) != nil {
+		return "", "", false
+	}
+	page, err := url.Parse(release.HTMLURL)
+	if err != nil || !matchesGitHubReleasePage(page, repo, release.TagName) {
+		return "", "", false
+	}
+	return release.TagName, page.String(), true
+}
+
+func fetchLatestTagViaWebRedirect(ctx context.Context, client *http.Client, repo string) (string, string, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://github.com/%s/releases/latest", strings.Trim(repo, "/")), nil)
 	if err != nil {
 		return "", "", false
 	}
 	req.Header.Set("User-Agent", "AppSync/1.0")
-	resp, err := noRedirect.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", false
 	}
 	resp.Body.Close()
-	loc := strings.TrimSpace(resp.Header.Get("Location"))
-	if resp.StatusCode < 300 || resp.StatusCode >= 400 || !strings.Contains(loc, "/releases/tag/") {
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
 		return "", "", false
 	}
-	tag := strings.TrimSpace(loc[strings.Index(loc, "/releases/tag/")+len("/releases/tag/"):])
-	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
-		tag = tag[:q]
-	}
-	if tag == "" {
+	page, err := resp.Location()
+	if err != nil {
 		return "", "", false
 	}
-	return tag, loc, true
+	_, tag, found := strings.Cut(page.Path, "/releases/tag/")
+	if !found || !matchesGitHubReleasePage(page, repo, tag) {
+		return "", "", false
+	}
+	return tag, page.String(), true
+}
+
+func matchesGitHubReleasePage(page *url.URL, repo, tag string) bool {
+	if tag == "" || strings.ContainsAny(tag, "/\\?#") || page.Scheme != "https" ||
+		!strings.EqualFold(page.Host, "github.com") || page.User != nil || page.RawQuery != "" || page.Fragment != "" {
+		return false
+	}
+	base, actualTag, found := strings.Cut(page.Path, "/releases/tag/")
+	return found && strings.EqualFold(base, "/"+repo) && actualTag == tag
 }

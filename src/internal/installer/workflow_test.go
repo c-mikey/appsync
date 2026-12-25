@@ -5,6 +5,7 @@ package installer
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,6 +126,27 @@ func TestPackageDigestMustMatch(t *testing.T) {
 		if err := checkPackageDigest(want, known); err == nil {
 			t.Fatalf("accepted unverified package for %q", want)
 		}
+	}
+}
+
+func TestDownloadedPackageMatchesPublishedSize(t *testing.T) {
+	for _, tc := range []struct {
+		name, body    string
+		contentLength int64
+		shouldSucceed bool
+	}{
+		{"complete", "12345", -1, true},
+		{"wrong response length", "1234", 4, false},
+		{"truncated stream", "1234", -1, false},
+		{"oversized stream", "123456", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := installJob{ctx: t.Context()}
+			resp := &http.Response{ContentLength: tc.contentLength, Body: io.NopCloser(strings.NewReader(tc.body))}
+			if _, err := job.saveResponse(resp, filepath.Join(t.TempDir(), "asset.zip"), 5); (err == nil) != tc.shouldSucceed {
+				t.Fatalf("unexpected download result: %v", err)
+			}
+		})
 	}
 }
 

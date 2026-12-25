@@ -5,9 +5,14 @@ package uninstaller
 import (
 	"encoding/binary"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"unicode/utf16"
+
+	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/scanner"
+	"golang.org/x/sys/windows"
 )
 
 func TestVerifyRegExport(t *testing.T) {
@@ -45,6 +50,12 @@ func TestProtectedPathsGuardrail(t *testing.T) {
 		`C:\Windows\System32`,
 		`C:\Program Files`,
 		`C:\Program Files (x86)`,
+		`D:\Windows\System32`,
+		`E:\$Recycle.Bin\Example`,
+		`C:\Windows.\System32`,
+		`C:\Example.exe:alternate-stream`,
+		`\\server\share\Example`,
+		`\\?\C:\Windows\System32`,
 		`E:\Software`,
 		`D:\Tools`,
 		os.Getenv("USERPROFILE"),
@@ -70,6 +81,84 @@ func TestProtectedPathsGuardrail(t *testing.T) {
 		if !IsSafeDeletablePath(p, protected) {
 			t.Fatalf("expected valid app subfolder to be allowed: %s", p)
 		}
+	}
+}
+
+func TestCleanupDirectoryNeedsAppOwnershipEvidence(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, "VendorCollection")
+	if err := os.Mkdir(shared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(shared, "Example.exe")
+	if err := os.WriteFile(exe, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	protected := buildProtectedRoots([]string{root})
+	meta := scanner.LocalAppMeta{DisplayName: "Example", RawInstallDir: shared, RawExePath: exe, InstallKind: model.InstallKindInstaller}
+	if dir := leftoverInstallDir(meta, protected); dir != "" {
+		t.Fatalf("shared location accepted as owned: %s", dir)
+	}
+	meta.InstallKind = model.InstallKindPortable
+	if dir := leftoverInstallDir(meta, protected); dir != shared {
+		t.Fatalf("portable location not found: %s", dir)
+	}
+	meta.Manual = true
+	if dir := leftoverInstallDir(meta, protected); dir != "" {
+		t.Fatalf("manual entry claimed an entire directory: %s", dir)
+	}
+	if _, ok := safeExistingItem(exe, LeftoverFile, protected); !ok {
+		t.Fatal("standalone executable was not eligible for explicit selection")
+	}
+}
+
+func TestCleanupRejectsLinkedAncestors(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.Mkdir(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "Example.exe"), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	systemDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(filepath.Join(systemDir, "cmd.exe"), "/d", "/c", "mklink", "/J", link, realDir)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("creating fixture directory junction: %v: %s", err, output)
+	}
+	if _, ok := safeExistingItem(filepath.Join(link, "Example.exe"), LeftoverFile, nil); ok {
+		t.Fatal("executable accessed through a link was accepted")
+	}
+}
+
+func TestStartupMatchesOnlyRegisteredExecutableTarget(t *testing.T) {
+	dir := `E:\Software\Example`
+	exe := filepath.Join(dir, "Example.exe")
+	for _, command := range []string{`"E:\Software\Example\Example.exe" --start`, `E:\Software\Example\helper.exe --start`} {
+		if !startupMatchesApp(command, dir, exe) {
+			t.Errorf("missed a direct startup executable: %s", command)
+		}
+	}
+	for _, command := range []string{`E:\Software\ExampleElse\Other.exe`, `E:\Tools\Other.exe "E:\Software\Example\data"`, `"E:\Software\Example\helper.exe" --start`} {
+		if startupMatchesApp(command, "", exe) {
+			t.Errorf("accepted startup by name or argument alone: %s", command)
+		}
+	}
+	if startupMatchesApp(`E:\Software\ExampleElse\Other.exe`, dir, exe) {
+		t.Fatal("directory prefix incorrectly matched its sibling")
+	}
+}
+
+func TestRunRegistryValueDoesNotAllowDeletingEntireRunKey(t *testing.T) {
+	const run = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+	if isSafeRegistryItem(LeftoverItem{Kind: LeftoverRegKey, Path: run}) ||
+		isSafeRegistryItem(LeftoverItem{Kind: LeftoverRegValue, Path: run}) ||
+		!isSafeRegistryItem(LeftoverItem{Kind: LeftoverRegValue, Path: run, ValueName: "Example"}) {
+		t.Fatal("startup cleanup must target only a named value")
 	}
 }
 

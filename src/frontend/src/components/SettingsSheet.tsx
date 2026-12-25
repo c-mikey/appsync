@@ -545,7 +545,7 @@ export function SettingsSheet(p: Props) {
             </div>
 
             <Field
-              label={`GitHub Token（用于私有兜底包与新版检测 · ${p.cfg?.hasGitHubToken ? "已 DPAPI 加密" : "可选"}）`}
+              label={`GitHub Token（用于私有备份与新版检测 · ${p.cfg?.hasGitHubToken ? "已 DPAPI 加密" : "可选"}）`}
               value={p.formGitHubToken}
               onChange={p.setFormGitHubToken}
               type="password"

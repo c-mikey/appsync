@@ -30,7 +30,7 @@ func TestMSIXInventoryUsesRegisteredFamilyAndStartApps(t *testing.T) {
 		"example.editor_zyxwvutsrqpon!app":     20,
 	}
 	got := inventory.launchablePackages(`C:\Windows`, runs)
-	want := msixPackage{Name: "示例编辑器", Family: family, Version: "2.10.0.0", Publisher: "示例公司", UserAssistRuns: 5}
+	want := msixPackage{Name: "示例编辑器", Family: family, Version: "2.10.0.0", Publisher: "示例公司", SignatureKind: "Developer", UserAssistRuns: 5}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("expected %+v, got %+v", want, got)
 	}

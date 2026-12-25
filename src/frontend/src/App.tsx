@@ -22,8 +22,6 @@ import {
   Search,
   Settings,
   ShieldAlert,
-  ShieldCheck,
-  Sparkles,
   Square,
   Sun,
   X,
@@ -32,7 +30,7 @@ import appIconImg from "./assets/appicon.png";
 import { api } from "./api";
 import { InstallReviewModal, type InstallRequest } from "./components/InstallReviewModal";
 import { ActionReview, type Review } from "./components/ActionReview";
-import { batchSummary, canInstall, channelLabel, matchesFilter, statusNames, working, type Filter } from "./workflow";
+import { batchSummary, canInstall, channelLabel, matchesMissing, downloadSource, working } from "./workflow";
 import { AppIcon } from "./components/AppIcon";
 import { CircularProgress } from "./components/CircularProgress";
 import { InstallProgressModal } from "./components/InstallProgressModal";
@@ -106,9 +104,6 @@ export default function App() {
   // Core Navigation & Modals
   const [stage, setStage] = useState<StageTab>("apps");
   const [appsLayout, setAppsLayout] = useState<AppsLayout>("list");
-  const [showOnboarding, setShowOnboarding] = useState<boolean>(
-    () => localStorage.getItem("appsync_strip_hidden") !== "1"
-  );
   const [showGuide, setShowGuide] = useState<boolean>(
     () => localStorage.getItem("appsync_guide_seen") !== "1"
   );
@@ -140,13 +135,14 @@ export default function App() {
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
   const [omniText, setOmniText] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | "installer" | "portable" | "msix" | "unknown" | "upgradable">("all");
-  const [syncFilter, setSyncFilter] = useState<Filter>("actionable");
+  const [chosen, setChosen] = useState<string[]>([]);
+  useEffect(() => setChosen([]), [stage, omniText]);
   const [peerInput, setPeerInput] = useState("");
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState("");
   const compareID = useRef(0);
   const selectedID = useRef("");
-  const [onlyUsed, setOnlyUsed] = useState(true);
+  const [onlyUsed, setOnlyUsed] = useState(false);
 
   // Local Scan & Real Icons
   const [scan, setScan] = useState<ScanResult | null>(null);
@@ -159,6 +155,7 @@ export default function App() {
   const [batchAI, setBatchAI] = useState<BatchIdentifyState | null>(null);
   const [pendingEnrollPath, setPendingEnrollPath] = useState("");
   const [updatesRes, setUpdatesRes] = useState<CheckAllUpdatesResult | null>(null);
+  const updateRequest = useRef(0);
   const lastSilentAppCheckRef = useRef<number>(0);
 
   // Cross-Device Diff & Install
@@ -405,9 +402,9 @@ export default function App() {
       }
       // 后台异步加载真实 .exe 图标（首次 <0.8s，后续 0ms 读本地缓存）
       void api.getAppIcons().then(setIcons).catch(() => {});
-      // 延迟 2.8 秒后后台静默检测第三方软件是否有官方新版本（零限流重定向通道，不打扰用户）
+      // 首次扫描完成后在后台检查受支持的更新来源。
       setTimeout(() => {
-        void runSilentAppUpdatesCheck(true);
+        void runSilentAppUpdatesCheck();
       }, 2800);
     } catch (e: unknown) {
       showToast("err", `初始化失败: ${String(e)}`);
@@ -440,8 +437,10 @@ export default function App() {
       return;
     }
     lastSilentAppCheckRef.current = now;
+    const id = ++updateRequest.current;
     try {
       const r = await api.checkAllUpdates();
+      if (id !== updateRequest.current) return;
       setUpdatesRes(r);
       if (!r.updatesFound) setKindFilter(cur => cur === "upgradable" ? "all" : cur);
     } catch {
@@ -455,9 +454,10 @@ export default function App() {
       const s = await api.scanLocalApps();
       setScan(s);
       void api.getAppIcons().then(setIcons).catch(() => {});
-      void runSilentAppUpdatesCheck(false);
+      setUpdatesRes(null);
+      void runSilentAppUpdatesCheck(true);
       if (selectedID.current) void handleCompare(selectedID.current);
-      showToast("ok", `已刷新软件列表（${s.summary.actuallyUsed} 款常用软件 · ${s.summary.durationMs}ms）`);
+      showToast("ok", `已刷新本机软件，共 ${s.manifest.apps.length} 款`);
     } catch (e: unknown) {
       showToast("err", `刷新列表失败: ${String(e)}`);
     } finally {
@@ -489,9 +489,10 @@ export default function App() {
 
   async function handleCompare(machineId: string, refresh = false) {
     const request = ++compareID.current;
+    setChosen([]);
     if (selectedID.current !== machineId) {
       setDiff(null);
-      setSyncFilter("actionable");
+
       setOmniText("");
     }
     selectedID.current = machineId;
@@ -510,6 +511,7 @@ export default function App() {
         setMachines(list);
         setIcons(images);
         setScan(scan);
+        void runSilentAppUpdatesCheck(true);
         if (result.freshness === "live") showToast("ok", "已从对方电脑取得最新清单");
         else showToast("err", result.refreshError || "无法取得实时清单，当前使用已保存的快照");
       }
@@ -571,6 +573,8 @@ export default function App() {
           execute: async () => {
             setScan(await api.updateAppSource(app.appId, res.githubRepo || "", res.wingetId || "", res.homepageUrl || "", res.downloadPageUrl || "", ""));
             setUpdatesRes(null);
+            void runSilentAppUpdatesCheck(true);
+            if (selectedID.current) void handleCompare(selectedID.current);
             showToast("ok", "已保存所选来源");
           },
         });
@@ -636,6 +640,8 @@ export default function App() {
   async function handleToggleCustomLock(app: AppEntry) {
     try {
       setScan(await api.toggleCustomLock(app.appId, !app.customLocked));
+      setUpdatesRes(null);
+      void runSilentAppUpdatesCheck(true);
       if (selectedID.current) void handleCompare(selectedID.current);
       showToast("ok", !app.customLocked ? `已锁定「${app.displayName}」为自定义来源` : `已解除「${app.displayName}」锁定`);
     } catch (e: unknown) {
@@ -679,17 +685,17 @@ export default function App() {
     const update = updatesRes?.results?.[app.appId];
     if (!update?.hasUpdate || app.customLocked || app.locationUnavailable) return;
     if (installBatch?.running) { setShowInstallModal(true); return; }
-    setInstallRequest({ machine: "", ids: [app.appId], title: "升级「" + app.displayName + "」", isCurrent: () => true });
+    setInstallRequest({ machine: "", ids: [app.appId], title: "更新「" + app.displayName + "」", isCurrent: () => true });
   }
 
   function reviewInstall(items: DiffItem[]) {
-    if (!selectedRemote || !items.length) return;
+    if (comparing || !selectedRemote || !items.length || !items.every(canInstall)) return;
     if (installBatch?.running) { setShowInstallModal(true); return; }
     const machine = selectedRemote;
     const request = compareID.current;
     setInstallRequest({
       machine, ids: items.map(i => i.appId),
-      title: "从「" + (diff?.remoteMachineName || "对方电脑") + "」补装到本机",
+      title: "确认安装到本机",
       isCurrent: () => request === compareID.current && selectedID.current === machine,
     });
   }
@@ -700,7 +706,7 @@ export default function App() {
     const help = selectedRemote === "demo-office-pc" ? "请先配对自己的电脑。"
       : app?.installKind === "msix" ? "Windows 打包应用需要从商店或发布者重新获取，包名不能直接用于下载。"
       : item.localApp ? "请查看本机的软件详情，核对版本和安装方式。"
-      : "对方发来的是软件清单，未包含安装文件。可在对方电脑打开「我的软件」，点击该软件补充下载地址，再刷新对比。";
+      : "对方发来的是软件清单，未包含安装文件。可在对方电脑打开「本机软件」，点击该软件补充下载地址，再刷新清单。";
     setReview({
       title: item.displayName + " · 如何处理",
       details: [identity, item.installBlockedReason, help].filter(Boolean).join("\n\n"),
@@ -911,7 +917,7 @@ export default function App() {
     if (!scan) return [];
     const q = omniText.trim().toLowerCase();
     return scan.manifest.apps.filter((a) => {
-      if (onlyUsed && !a.actuallyUsed && !a.locationUnavailable) return false;
+      if (kindFilter !== "upgradable" && onlyUsed && !a.actuallyUsed && !a.locationUnavailable) return false;
       if (kindFilter === "upgradable") {
         const upd = updatesRes?.results?.[a.appId];
         if (!upd?.hasUpdate || a.customLocked || a.locationUnavailable) return false;
@@ -934,14 +940,15 @@ export default function App() {
     [machines, selectedRemote]
   );
 
-  const pendingCount = diff ? diff.missingCount + diff.outdatedCount : 0;
+  const pendingCount = diff?.missingCount;
   const kinds = useMemo(() => new Set(scan?.manifest.apps.map(a => a.installKind)), [scan]);
   useEffect(() => {
     if (scan && kindFilter !== "all" && kindFilter !== "upgradable" && !kinds.has(kindFilter)) setKindFilter("all");
   }, [scan, kinds, kindFilter]);
   const filteredDiffItems = useMemo(() =>
-    (diff?.items || []).filter(item => matchesFilter(item, syncFilter, omniText)), [diff, syncFilter, omniText]);
-  const visibleActions = filteredDiffItems.filter(canInstall);
+    (diff?.items || []).filter(item => matchesMissing(item, omniText)), [diff, omniText]);
+  const selectedItems = filteredDiffItems.filter(item =>
+    chosen.includes(item.appId) && canInstall(item) && item.installChannel !== "website");
 
   const quickLookApp = useMemo(
     () => scan?.manifest.apps.find((a) => a.appId === quickLookAppId) || null,
@@ -949,8 +956,6 @@ export default function App() {
   );
 
   const remoteMachines = machines.filter((m) => !m.isCurrent);
-  const activeProviderHealth = providers.find((p) => p.kind === cfg?.activeAiProvider);
-  const aiReady = Boolean(connResult?.success || activeProviderHealth?.available);
   const pendingAI = filteredApps.filter(app => !app.customLocked && !app.locationUnavailable && app.sourceStatus !== "identified");
   const pendingAICount = pendingAI.length;
 
@@ -1117,33 +1122,7 @@ export default function App() {
           )}
         </div>
 
-        {/* Right Controls: Live AI Dot + Theme + Settings + Seamless Window Controls */}
         <div className="wails-no-drag flex items-center gap-1.5">
-          <button
-            onClick={() => setShowSettings(true)}
-            className="apple-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-medium"
-            style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
-            title="点击查看或测试 AI 后台引擎"
-          >
-            <span
-              className="h-2 w-2 rounded-full"
-              style={{
-                background: connResult?.success
-                  ? "var(--ok)"
-                  : activeProviderHealth?.available
-                  ? "var(--accent)"
-                  : "var(--warn)",
-              }}
-            />
-            <span>
-              {connResult?.success
-                ? `AI ${connResult.latencyMs}ms`
-                : activeProviderHealth?.available
-                ? "AI 就绪"
-                : "配置 AI"}
-            </span>
-          </button>
-
           <button
             onClick={() => setShowGuide(true)}
             className="apple-press rounded-full p-2"
@@ -1253,12 +1232,11 @@ export default function App() {
               >
                 {(
                   [
-                    ["sync", "跨机对比", pendingCount || undefined],
-                    ["apps", "我的软件", scan?.summary.actuallyUsed],
-                    ["watcher", "动态记账", undefined],
+                    ["sync", "差异清单", pendingCount],
+                    ["apps", "本机软件", scan?.manifest.apps.length],
                   ] as const
                 ).map(([key, label, count]) => {
-                  const active = stage === key;
+                  const active = stage === key || (stage === 'watcher' && key === 'apps');
                   return (
                     <button
                       key={key}
@@ -1303,7 +1281,7 @@ export default function App() {
                   onChange={(e) => {
                     setOmniText(e.target.value);
                   }}
-                  placeholder={stage === "sync" ? "搜索当前对比 · 或粘贴配对码" : "搜本机软件 · 或粘贴配对码"}
+                  placeholder={stage === "sync" ? "搜索差异清单或粘贴配对码" : "搜索本机软件或粘贴配对码"}
                   className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-[var(--ink-muted)]"
                   style={{ color: "var(--ink-primary)" }}
                 />
@@ -1328,33 +1306,27 @@ export default function App() {
               </form>
             </div>
 
-            {/* Row 2 (Frozen): Contextual List Header Bar for "我的软件" */}
+            {/* Row 2 (Frozen): Contextual List Header Bar for "本机软件" */}
             {stage === "apps" && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      ["all", "全部"],
-                      ["installer", "安装版"],
-                      ["portable", "便携版"],
-                      ["msix", isMac ? "App Store" : "Windows 打包应用"],
-                      ["unknown", "待确认"],
-                    ] as const
-                  ).filter(([k]) => k === "all" || kinds.has(k)).map(([k, label]) => (
-                    <button
-                      key={k}
-                      aria-pressed={kindFilter === k}
-                      onClick={() => setKindFilter(k)}
-                      className="apple-press rounded-full px-3 py-1 font-medium"
-                      style={{
-                        background: kindFilter === k ? "var(--ink-primary)" : "transparent",
-                        color: kindFilter === k ? "var(--bg-surface)" : "var(--ink-secondary)",
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-
+                  <label className="inline-flex items-center gap-2 font-medium">
+                    <select className="cursor-pointer rounded-lg border py-1.5 pl-3 pr-2 text-xs"
+                      style={{background:"var(--bg-surface)", borderColor:"var(--border-hairline)"}}
+                      aria-label="筛选本机软件" value={kindFilter}
+                      onChange={e => setKindFilter(e.target.value as typeof kindFilter)}>
+                      <option value="all">全部类型</option>
+                      {kinds.has("installer") && <option value="installer">安装版</option>}
+                      {kinds.has("portable") && <option value="portable">便携版</option>}
+                      {kinds.has("msix") && <option value="msix">{isMac ? "App Store" : "Windows 应用包"}</option>}
+                      {kinds.has("unknown") && <option value="unknown">安装方式待确认</option>}
+                      {kindFilter === "upgradable" && <option value="upgradable">可更新</option>}
+                    </select>
+                  </label>
+                  {kindFilter !== "upgradable" && <label className="mx-2 inline-flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
+                    <input type="checkbox" className="accent-[var(--accent)]" checked={onlyUsed}
+                      onChange={e => setOnlyUsed(e.target.checked)} />仅看常用
+                  </label>}
                   {/* 仅当后台静默检测发现可升级软件时，克制亮出「可升级」筛选胶囊，彻底取代杂乱的手动检查按钮 */}
                   {updatesRes && updatesRes.updatesFound > 0 && (
                     <button
@@ -1378,50 +1350,25 @@ export default function App() {
                     </button>
                   )}
 
-                  <span
-                    className="mx-1 h-3.5 w-px"
-                    style={{ background: "var(--border-strong)" }}
-                  />
-
-                  <button
-                    type="button"
-                    onClick={() => setOnlyUsed((v) => !v)}
-                    className="apple-press inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium"
-                    style={{
-                      background: onlyUsed ? "var(--accent-soft)" : "transparent",
-                      borderColor: onlyUsed ? "transparent" : "var(--border-hairline)",
-                      color: onlyUsed ? "var(--accent)" : "var(--ink-secondary)",
-                    }}
-                    title={onlyUsed ? "当前仅展示真正在用的软件，点击查看全部扫描项" : "当前显示全部项，点击仅看常用"}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ background: onlyUsed ? "var(--accent)" : "var(--ink-muted)" }}
-                    />
-                    {onlyUsed ? "仅看常用" : "显示全部"} · {filteredApps.length}
-                  </button>
                 </div>
-
-                {/* Right of Software List Header: AI Source Fill + Refresh List + View Mode */}
                 <div className="flex items-center gap-2">
-                  {pendingAICount > 0 && (
-                    <button
-                      onClick={handleStartBatchIdentify}
-                      disabled={Boolean(batchAI?.running)}
-                      className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold disabled:opacity-50"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                    >
-                      {batchAI?.running ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
-                      )}
-                      {batchAI?.running
-                        ? `识别中 ${batchAI.completed}/${batchAI.total}`
-                        : `补齐 ${pendingAICount} 款来源`}
-                    </button>
-                  )}
-
+                  <details className="relative text-[var(--ink-secondary)]"
+                    onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false; }}
+                    onKeyDown={e => { if (e.key === "Escape") e.currentTarget.open = false; }}>
+                    <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]">
+                      更多 <ChevronDown size={13} />
+                    </summary>
+                    <div className="apple-surface absolute right-0 top-full z-10 mt-1 w-44 rounded-xl p-1.5"
+                      onClick={e => { e.currentTarget.closest("details")!.open = false; }}>
+                      <button className="w-full rounded-lg px-3 py-2 text-left hover:bg-[var(--bg-hover)]"
+                        onClick={() => setStage("watcher")}>收录记录与手动添加</button>
+                      {pendingAICount > 0 && <button
+                        onClick={handleStartBatchIdentify} disabled={!!batchAI?.running}
+                        className="w-full rounded-lg px-3 py-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50">
+                        {batchAI?.running ? "正在查找来源…" : "AI 查找下载来源 (" + pendingAICount + ")"}
+                      </button>}
+                    </div>
+                  </details>
                   <button
                     onClick={handleRescan}
                     disabled={scanning}
@@ -1468,53 +1415,18 @@ export default function App() {
               </div>
             )}
 
-            {/* Row 2 (Frozen): Clickable Diff Filter Pills for "跨机对比" */}
             {stage === "sync" && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {diff ? (
-                    (
-                      [
-                        ["actionable", "待处理", diff.missingCount + diff.outdatedCount, "var(--accent)"],
-                        ["missing_on_local", "本机缺失", diff.missingCount, "var(--accent)"],
-                        ["outdated_local", "本机较旧", diff.outdatedCount, "var(--warn)"],
-                        ["local_newer", "本机较新", diff.localNewerCount, "var(--ink-secondary)"],
-                        ["review", "需核对", diff.versionUnknownCount + diff.ambiguousCount, "var(--warn)"],
-                        ["synced", "版本一致", diff.syncedCount, "var(--ok)"],
-                        ["local_only", "本机独有", diff.localOnlyCount, "var(--ink-secondary)"],
-                        ["all", "全部", diff.items.length, "var(--ink-secondary)"],
-                      ] as const
-                    ).map(([key, label, count, dotColor]) => {
-                      const active = syncFilter === key;
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => setSyncFilter(key)}
-                          className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium"
-                          style={{
-                            background: active ? "var(--ink-primary)" : "transparent",
-                            color: active ? "var(--bg-surface)" : "var(--ink-secondary)",
-                          }}
-                        >
-                          <span>{label}</span>
-                          <span
-                            className="font-mono text-[11px] font-semibold"
-                            style={{ color: active ? "var(--bg-surface)" : dotColor }}
-                          >
-                            {count}
-                          </span>
-                        </button>
-                      );
-                    })
-                  ) : (
-                    <span style={{ color: "var(--ink-secondary)" }}>
-                      连接另一台电脑后，可在此对比并补装本机缺少的软件
-                    </span>
-                  )}
-                </div>
-
+                <span className="min-w-0 flex-1 truncate text-[var(--ink-secondary)]">
+                  {diff ? (selectedRemote === "demo-office-pc" ? "示例清单 · 仅供预览" :
+                    "来自「" + diff.remoteMachineName + "」· 本机未安装") : "配对后可选装本机缺少的软件"}
+                </span>
                 <div className="flex items-center gap-2">
+                  {selectedItems.length > 0 && <button
+                    className="apple-press rounded-full bg-[var(--accent)] px-4 py-1.5 font-semibold text-white disabled:opacity-50"
+                    disabled={comparing} onClick={() => reviewInstall(selectedItems)}>
+                    安装所选 ({selectedItems.length})
+                  </button>}
                   <button
                     type="button"
                     onClick={() => setShowPeerSheet(true)}
@@ -1560,7 +1472,7 @@ export default function App() {
                       title="若对方同在局域网将自动拉取最新实时清单，再重新比对"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
-                      {comparing ? "正在刷新…" : "刷新对比"}
+                      {comparing ? "正在刷新…" : "刷新清单"}
                     </button>
                   )}
                 </div>
@@ -1570,72 +1482,6 @@ export default function App() {
         </div>
 
         <div className="mx-auto max-w-[960px] px-6 pt-4">
-
-          {/* 3-Step First-Principles Onboarding Strip (Auto-retires once user has connected a peer device) */}
-          {showOnboarding && remoteMachines.length === 0 && stage !== "watcher" && (
-            <div
-              className="apple-surface mb-5 flex items-center justify-between rounded-[14px] px-4 py-2.5 text-xs"
-            >
-              <div className="flex flex-wrap items-center gap-5">
-                <span className="inline-flex items-center gap-1.5 font-medium">
-                  <span
-                    className="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                    style={{ background: "var(--ok)" }}
-                  >
-                    1
-                  </span>
-                  已识别本机 {scan?.summary.actuallyUsed ?? 0} 款常用软件
-                </span>
-                <button
-                  onClick={() => setShowSettings(true)}
-                  className="inline-flex items-center gap-1.5 font-medium transition hover:opacity-80"
-                  style={{ color: aiReady ? "var(--ink-primary)" : "var(--accent)" }}
-                >
-                  <span
-                    className="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                    style={{ background: aiReady ? "var(--ok)" : "var(--accent)" }}
-                  >
-                    2
-                  </span>
-                  {aiReady ? "后台 AI 引擎已就绪" : "连接你的 AI 引擎（可选）"}
-                </button>
-                <button
-                  onClick={() => setShowPeerSheet(true)}
-                  className="inline-flex items-center gap-1.5 font-medium transition hover:opacity-80"
-                  style={{ color: remoteMachines.length > 0 ? "var(--ink-primary)" : "var(--accent)" }}
-                >
-                  <span
-                    className="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                    style={{ background: remoteMachines.length > 0 ? "var(--ok)" : "var(--accent)" }}
-                  >
-                    3
-                  </span>
-                  {remoteMachines.length > 0
-                    ? `已保存 ${remoteMachines.length} 台设备`
-                    : "用配对码连上另一台电脑 →"}
-                </button>
-              </div>
-              <div className="flex items-center gap-3">
-                <button
-                  onClick={() => setShowGuide(true)}
-                  className="font-medium hover:underline"
-                  style={{ color: "var(--accent)" }}
-                >
-                  使用说明
-                </button>
-                <button
-                  onClick={() => {
-                    setShowOnboarding(false);
-                    localStorage.setItem("appsync_strip_hidden", "1");
-                  }}
-                  className="text-xs opacity-45 hover:opacity-80"
-                  aria-label="隐藏引导"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-          )}
 
           {/* Live Install / Upgrade Activity Strip (always visible when running or recently finished) */}
           {installBatch && installBatch.tasks.length > 0 && !showInstallModal && (
@@ -1762,7 +1608,7 @@ export default function App() {
             </div>
           )}
 
-          {/* ============== VIEW A: 我的软件（清爽列表 / 精工画廊） ============== */}
+          {/* ============== VIEW A: 本机软件（清爽列表 / 精工画廊） ============== */}
           {stage === "apps" && (
             <div className="space-y-4">
               {scan?.summary.storeScanError && <p role="status" className="my-2 text-xs" style={{color:"var(--warn)"}} title={scan.summary.storeScanError}>Windows 打包应用扫描未完成，请刷新软件列表重试。</p>}
@@ -1779,9 +1625,9 @@ export default function App() {
                       ? activeTask!.message || "正在准备安装包…"
                       : app.locationUnavailable ? "原位置失效 · 请核对程序路径"
                       : app.source.shareCode ? "网盘来源 · 提取码仅详情可见"
-                      : app.source.githubRepo
-                      ? `GitHub · ${app.source.githubRepo}`
-                      : app.publisher || app.signerSubject || (app.installKind === "portable" ? "便携版" : app.installKind === "unknown" ? "安装方式待确认" : "已安装");
+                      : downloadSource(app).label
+                      ? downloadSource(app).prefix + " · " + downloadSource(app).label
+                      : app.publisher || app.signerSubject || "下载来源待确认";
 
                     return (
                       <div
@@ -1798,9 +1644,11 @@ export default function App() {
                         <div className="flex min-w-0 items-center gap-3.5">
                           <AppIcon name={app.displayName} iconDataUrl={icons[app.appId]} />
                           <div className="min-w-0">
-                            <div className="truncate text-[13.5px] font-semibold tracking-tight">
+                            <button className="block max-w-full truncate text-left text-[13.5px] font-semibold tracking-tight"
+                              aria-label={"查看 " + app.displayName + " 详情"}
+                              onClick={e => {e.stopPropagation(); setQuickLookAppId(app.appId);}}>
                               {app.displayName}
-                            </div>
+                            </button>
                             <div
                               className="mt-0.5 truncate text-[11.5px]"
                               style={{ color: isTaskBusy ? "var(--accent)" : "var(--ink-secondary)" }}
@@ -1836,7 +1684,7 @@ export default function App() {
                               className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold"
                               style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
                             >
-                              核对新版 {upd.latestVersion}
+                              核对更新 {upd.latestVersion}
                             </button>
                           ) : app.customLocked ? (
                             <span className="text-[11px] font-medium" style={{ color: "var(--warn)" }}>
@@ -1844,10 +1692,10 @@ export default function App() {
                             </span>
                           ) : app.backupAsset ? (
                             <span className="text-[11px] font-medium" style={{ color: "var(--ok)" }}>
-                              已备兜底
+                              已备份
                             </span>
                           ) : app.sourceStatus === "identified" ? (
-                            <span className="h-2 w-2 rounded-full" style={{ background: "var(--ok)" }} title="来源已识别" />
+                            <span className="h-2 w-2 rounded-full" style={{ background: "var(--ok)" }} title="已有下载或应用包信息" />
                           ) : (
                             <span className="h-2 w-2 rounded-full" style={{ background: "var(--border-strong)" }} title="待识别" />
                           )}
@@ -1917,116 +1765,51 @@ export default function App() {
             <div className="space-y-4">
               {diff ? (
                 <>
-                  {/* Hero Action Card */}
-                  <div
-                    className="flex items-center justify-between rounded-[18px] px-5 py-4"
-                    style={{ background: "var(--ink-primary)", color: "var(--bg-surface)" }}
-                  >
-                    <div>
-                      <div className="text-[15px] font-semibold tracking-tight">
-                        {selectedRemote === "demo-office-pc" ? "示例清单 · 仅供预览" : "对比「" + diff.remoteMachineName + "」"}
-                        {" · 本机缺失 " + diff.missingCount + " 款，较旧 " + diff.outdatedCount + " 款"}
-                      </div>
-                      <div className="mt-1 text-xs opacity-80">
-                        {diff.freshness === "live" ? "实时扫描" : "已保存快照"}
-                        {diff.remoteUpdatedAt && " · 对方扫描时间 " + new Date(diff.remoteUpdatedAt).toLocaleString()}
-                        {diff.refreshError && <div className="mt-1 break-words">刷新失败，已保留快照。{diff.refreshError}</div>}
-                      </div>
-                    </div>
-                    {visibleActions.length > 0 && (
-                      <button
-                        disabled={comparing}
-                        onClick={() => reviewInstall(visibleActions)}
-                        className="apple-press shrink-0 rounded-full px-4 py-2 text-xs font-bold"
-                        style={{ background: "var(--bg-surface)", color: "var(--ink-primary)" }}
-                      >
-                        核对可处理项（{visibleActions.length}）
-                      </button>
-                    )}
+                  <div className="text-xs leading-relaxed text-[var(--ink-secondary)]" role="status">
+                    {diff.freshness === "live" ? "实时清单" : "已保存的清单"}
+                    {diff.remoteUpdatedAt && " · " + new Date(diff.remoteUpdatedAt).toLocaleString()}
+                    {diff.refreshError && <p className="break-words text-[var(--warn)]">刷新失败，已保留上次的清单。{diff.refreshError}</p>}
+                    {diff.ambiguousCount > 0 && <p className="text-[var(--warn)]">
+                      另有 {diff.ambiguousCount} 项无法确认是否已安装，暂未列入。请刷新本机软件后核对。
+                    </p>}
                   </div>
-
-                  {/* Actionable Diff List with Honest Source Labels & Clickable Category Filtering */}
                   <div className="apple-surface overflow-hidden rounded-[16px]">
                     {filteredDiffItems.map((it, idx) => {
                       const activeTask = installBatch?.tasks.find((t) => t.appId === it.appId && working(t));
-                      const isActionable = canInstall(it);
-                      const truthfulSubtitle = activeTask?.message || channelLabel(it, isMac);
+                      const available = canInstall(it);
+                      const website = it.installChannel === "website";
+                      const selectable = available && !website;
                       return (
-                        <div
-                          key={`${it.status}-${it.appId}`}
-                          className="flex items-center justify-between gap-4 px-4 py-3.5"
-                          style={{
-                            borderBottom:
-                              idx === filteredDiffItems.length - 1
-                                ? "none"
-                                : "1px solid var(--border-hairline)",
-                          }}
-                        >
-                          <div className="flex min-w-0 items-center gap-3.5">
-                            <AppIcon
-                              name={it.displayName}
-                              iconDataUrl={
-                                icons[it.appId] ||
-                                (it.remoteApp ? icons[it.remoteApp.appId] : undefined) ||
-                                (it.localApp ? icons[it.localApp.appId] : undefined)
-                              }
-                            />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-[13.5px] font-semibold">
-                                  {it.displayName}
-                                </span>
-                                {it.status === "missing_on_local" && (
-                                  <span
-                                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                                  >
-                                    本机缺失
-                                  </span>
-                                )}
-                                {it.status === "outdated_local" && (
-                                  <span
-                                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                                    style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
-                                  >
-                                    本机较旧
-                                  </span>
-                                )}
-                              </div>
-                              <div title={truthfulSubtitle} className="mt-0.5 truncate text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-                                {truthfulSubtitle}
-                              </div>
-                            </div>
+                        <div key={it.appId} className="flex items-center gap-3.5 px-4 py-3"
+                          style={{borderBottom: idx === filteredDiffItems.length - 1 ? "none" : "1px solid var(--border-hairline)"}}>
+                          <div className="w-4 shrink-0">
+                            {selectable && <input type="checkbox" aria-label={"选择 " + it.displayName}
+                              disabled={comparing || !!activeTask} className="h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                              checked={chosen.includes(it.appId)}
+                              onChange={e => {
+                                const checked = e.target.checked;
+                                setChosen(prev => checked ? [...prev, it.appId] : prev.filter(id => id !== it.appId));
+                              }} />}
                           </div>
-
-                          <div className="flex shrink-0 items-center gap-3">
-                            <span className="font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                              {it.localApp && it.remoteApp
-                                ? "本机 " + (it.localVersion || "?") + " · 对方 " + (it.remoteVersion || "?")
-                                : it.remoteVersion || it.localVersion || ""}
-                            </span>
-                            {activeTask ? (
-                              <CircularProgress progress={activeTask.progress} />
-                            ) : isActionable ? (
-                              <button disabled={comparing} onClick={() => reviewInstall([it])}
-                                className="apple-press rounded-full px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
-                                {it.installChannel === "website" ? "查看下载页" : it.status === "outdated_local" ? "核对升级" : "核对安装"}
-                              </button>
-                            ) : (
-                              <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
-                                {it.installBlockedReason && ["missing_on_local", "outdated_local"].includes(it.status)
-                                  ? <button className="apple-press rounded-full px-3 py-1.5 font-medium" style={{color:"var(--accent)",background:"var(--accent-soft)"}} onClick={() => explainBlocked(it)}>查看原因</button>
-                                  : statusNames[it.status]}
-                              </span>
-                            )}
+                          <AppIcon name={it.displayName} iconDataUrl={icons[it.appId] || icons[it.remoteApp!.appId]} />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13.5px] font-semibold">{it.displayName}</div>
+                            <p className="mt-0.5 break-words text-[11.5px] text-[var(--ink-secondary)]">
+                              {activeTask?.message || channelLabel(it, isMac)}
+                            </p>
                           </div>
+                          <span className="max-w-28 truncate font-mono text-[11.5px] text-[var(--ink-muted)]">{it.remoteVersion}</span>
+                          <button disabled={comparing} className="apple-press shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                            style={{background: available ? "var(--accent-soft)" : "var(--bg-surface-alt)", color: available ? "var(--accent)" : "var(--ink-secondary)"}}
+                            onClick={() => activeTask ? setShowInstallModal(true) : available ? reviewInstall([it]) : explainBlocked(it)}>
+                            {activeTask ? "查看进度" : !available ? "查看原因" : website ? "下载页" : "安装"}
+                          </button>
                         </div>
                       );
                     })}
                     {filteredDiffItems.length === 0 && (
                       <div className="py-14 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
-                        {omniText ? "当前分类下没有匹配项，可切换到「全部」搜索" : "当前分类下没有软件项"}
+                        {omniText.trim() ? "没有匹配的软件" : diff.ambiguousCount ? "暂未发现可确认缺少的软件" : "这份清单中没有本机缺少的软件"}
                       </div>
                     )}
                   </div>
@@ -2046,7 +1829,7 @@ export default function App() {
                   </div>
                   <h3 className="text-[16px] font-semibold">还没有连上另一台电脑</h3>
                   <p className="mt-1 max-w-sm text-xs leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                    使用配对码交换清单，或先载入示例清单体验跨机对比。
+                    用配对码交换软件清单，再选择要安装到本机的软件。
                   </p>
                   <div className="mt-5 flex items-center gap-2.5">
                     <button
@@ -2061,7 +1844,7 @@ export default function App() {
                       className="apple-press rounded-full px-4 py-2 text-xs font-semibold"
                       style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
                     >
-                      体验示例对比
+                      查看示例
                     </button>
                   </div>
                 </div>
@@ -2070,6 +1853,9 @@ export default function App() {
           )}
 
           {/* ============== VIEW C: 动态记账与手动收录 ============== */}
+          {stage === "watcher" && (
+            <button className="mb-3 text-xs font-medium text-[var(--accent)]" onClick={() => setStage("apps")}>‹ 返回本机软件</button>
+          )}
           {stage === "watcher" && (
             <WatcherEnrollPanel
               pendingEnrollPath={pendingEnrollPath}
@@ -2108,8 +1894,7 @@ export default function App() {
 
       {showGuide && (
         <WelcomeGuideSheet
-          appCount={scan?.summary.actuallyUsed ?? 0}
-          aiReady={aiReady}
+          appCount={scan?.manifest.apps.length ?? 0}
           onClose={closeGuide}
           onStartPair={() => setShowPeerSheet(true)}
           onOpenSettings={() => setShowSettings(true)}
@@ -2213,11 +1998,12 @@ export default function App() {
       {installRequest && <InstallReviewModal request={installRequest} isMac={isMac}
         close={() => setInstallRequest(null)} started={state => {
           setInstallRequest(null);
+          setChosen([]);
           setInstallBatch(state);
           setShowInstallModal(true);
           if (!state.running) void refreshAfterInstall();
         }}/>}
-      {review && <ActionReview review={review} isMac={isMac} close={() => setReview(null)} />}
+      {review && <ActionReview review={review} close={() => setReview(null)} />}
 
       {showSelfUpdateModal && (
         <SelfUpdateModal

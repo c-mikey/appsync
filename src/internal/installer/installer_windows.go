@@ -74,7 +74,7 @@ var windowPackageID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 
 func (j installJob) installWinget() installResult {
 	id := strings.TrimSpace(j.app.Source.WingetID)
-	args, err := wingetInstallArgs(id, j.version)
+	args, err := wingetInstallArgs(id, j.version, j.wingetUpgrade)
 	if err != nil {
 		return failedInstallation(err)
 	}
@@ -88,11 +88,15 @@ func (j installJob) installWinget() installResult {
 	return completedInstallation("WinGet 安装程序已结束")
 }
 
-func wingetInstallArgs(id, version string) ([]string, error) {
-	if !windowPackageID.MatchString(id) || !windowPackageID.MatchString(version) {
+func wingetInstallArgs(id, version string, upgrade bool) ([]string, error) {
+	if !wingetPackageID.MatchString(id) || !windowPackageID.MatchString(version) {
 		return nil, errors.New("WinGet 软件包标识或所选版本无效")
 	}
-	return []string{"install", "--id", id, "--exact", "--version", version, "--interactive"}, nil
+	command := "install"
+	if upgrade {
+		command = "upgrade"
+	}
+	return []string{command, "--id", id, "--exact", "--version", version, "--source", "winget", "--interactive"}, nil
 }
 
 func runWinGetConsole(ctx context.Context, args []string) error {
@@ -208,6 +212,11 @@ func (j installJob) runInstaller(channel, setup string) installResult {
 	if j.targetDir != "" {
 		return installResult{status: StatusUnverified, message: "所选版本是标准安装包，无法替换当前便携软件的原入口"}
 	}
+	if strings.EqualFold(filepath.Ext(setup), ".exe") {
+		if err := verifyWindowsExecutable(setup); err != nil {
+			return failedInstallation(fmt.Errorf("安装程序校验失败：%w", err))
+		}
+	}
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
@@ -218,7 +227,7 @@ func (j installJob) runInstaller(channel, setup string) installResult {
 	return completedInstallation("安装程序已结束")
 }
 
-var installerName = regexp.MustCompile(`(?i)(^|[._ -])(setup|installer|install)([._ -]|$)`)
+var installerName = regexp.MustCompile(`(^|[._ -])(?i:setup|installer|install)([._ -]|$)|[a-z0-9](Setup|Installer)([._ -]|$)`)
 
 func locatePortablePayload(unpacked, exeName, displayName string, requireKnownEntry bool) (string, string, error) {
 	dir := unpacked
@@ -254,7 +263,7 @@ func locatePortablePayload(unpacked, exeName, displayName string, requireKnownEn
 func verifyWindowsExecutable(file string) error {
 	executable, err := pe.Open(file)
 	if err != nil {
-		return fmt.Errorf("ZIP 主程序不是有效的 Windows 可执行文件: %w", err)
+		return fmt.Errorf("无法读取 Windows 可执行文件：%w", err)
 	}
 	defer executable.Close()
 	machine := executable.FileHeader.Machine
@@ -266,7 +275,7 @@ func verifyWindowsExecutable(file string) error {
 		supported = supported || machine == pe.IMAGE_FILE_MACHINE_ARM64
 	}
 	if !supported || executable.FileHeader.Characteristics&pe.IMAGE_FILE_DLL != 0 {
-		return errors.New("ZIP 主程序与当前 Windows 架构不兼容")
+		return errors.New("可执行文件与当前 Windows 架构不兼容")
 	}
 	return nil
 }
@@ -326,37 +335,23 @@ func bestWindowsAsset(assets []netutil.GitHubAsset, arch string, portable bool) 
 	for _, asset := range assets {
 		name := strings.ToLower(asset.Name)
 		ext := filepath.Ext(name)
-		if (ext != ".exe" && ext != ".msi" && ext != ".zip") || hasAny(name, "darwin", "macos", "osx", "linux", "appimage", "symbols", "checksums", "debug", "sourcecode") || hasPlatformToken(name, "mac") {
+		if (ext != ".exe" && ext != ".msi" && ext != ".zip") || nonWindowsPackageName.MatchString(name) {
 			continue
 		}
-		installer := hasAny(name, "setup", "installer") || hasPlatformToken(name, "install")
-		if (portable && ext != ".zip") || (ext == ".zip" && installer) || (ext == ".exe" && !installer) {
+		installer := installerName.MatchString(strings.TrimSuffix(asset.Name, filepath.Ext(asset.Name)))
+		if (portable && ext != ".zip") || (ext == ".zip" && installer) ||
+			(ext == ".exe" && (!installer || hasPlatformToken(name, "portable"))) {
 			continue
 		}
-		score := 10
-		switch {
-		case hasAny(name, "arm64", "aarch64"):
-			if arch != "arm64" {
-				continue
-			}
-			score += 30
-		case hasAny(name, "x64", "amd64", "x86_64", "win64"):
-			if arch == "386" {
-				continue
-			}
-			if arch == "amd64" {
-				score += 30
-			}
-		case hasAny(name, "x86", "ia32", "win32"):
-			if arch == "386" {
-				score += 30
-			}
+		score := windowsArchitectureScore(name, arch)
+		if score < 0 {
+			continue
 		}
-		if strings.Contains(name, "win") {
+		if windowsPlatformName.MatchString(name) {
 			score += 25
 		}
-		if hasAny(name, "setup", "installer") || ext == ".msi" {
-			score += 15
+		if ext != ".zip" {
+			score += 75
 		}
 		if ext == ".exe" {
 			score += 10
@@ -368,6 +363,54 @@ func bestWindowsAsset(assets []netutil.GitHubAsset, arch string, portable bool) 
 	return best
 }
 
-func platformReleaseAsset(assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
+var (
+	nonWindowsPackageName = regexp.MustCompile(`(^|[._ -])(darwin|mac(?:os)?|osx|linux|android|freebsd|appimage|symbols|checksums|debug|sourcecode|uninstall(?:er)?|updater)([._ -]|$)`)
+	windowsPlatformName   = regexp.MustCompile(`(^|[._ -])(windows|win(?:32|64)?)([._ -]|$)`)
+	windowsArm64Name      = regexp.MustCompile(`(^|[._ -])(arm64|aarch64)([._ -]|$)`)
+	windowsX64Name        = regexp.MustCompile(`(^|[._ -])(x64|amd64|x86_64|win64|64bit)([._ -]|$)`)
+	windowsX86Name        = regexp.MustCompile(`(^|[._ -])(x86|i[3-6]86|ia32|win32|32bit)([._ -]|$)`)
+	windowsArm32Name      = regexp.MustCompile(`(^|[._ -])(arm|arm32|armhf|armv7l?)([._ -]|$)`)
+	obsidianReleaseTag    = regexp.MustCompile(`^v?([0-9]+\.[0-9]+\.[0-9]+)$`)
+)
+
+func windowsArchitectureScore(name, arch string) int {
+	switch {
+	case windowsArm64Name.MatchString(name):
+		if arch == "arm64" {
+			return 40
+		}
+	case windowsX64Name.MatchString(name):
+		if arch == "amd64" {
+			return 40
+		}
+		if arch == "arm64" {
+			return 20
+		}
+	case windowsX86Name.MatchString(name):
+		if arch == "386" {
+			return 40
+		}
+		if arch == "amd64" || arch == "arm64" {
+			return 10
+		}
+	case !windowsArm32Name.MatchString(name):
+		return 0
+	}
+	return -1
+}
+
+func platformReleaseAsset(repo, tag string, assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
+	// Obsidian's Windows download page labels this asset Universal. WinGet's
+	// Obsidian.Obsidian manifests list this same NSIS package for x86, x64 and ARM64.
+	if !portableOnly && strings.EqualFold(repo, "obsidianmd/obsidian-releases") && (arch == "386" || arch == "amd64" || arch == "arm64") {
+		if version := obsidianReleaseTag.FindStringSubmatch(tag); len(version) == 2 {
+			want := "Obsidian-" + version[1] + ".exe"
+			for _, asset := range assets {
+				if asset.Name == want {
+					return asset
+				}
+			}
+		}
+	}
 	return bestWindowsAsset(assets, arch, portableOnly)
 }

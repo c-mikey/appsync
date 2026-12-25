@@ -111,7 +111,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose, onView }
           <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
             {state.running
               ? "停止会取消待处理项，已启动的系统安装程序可能继续运行。"
-              : state.succeeded === state.total ? "已验证的软件可在「我的软件」查看，不再列入本机缺失。" : "需手动安装的项目，请在安装后刷新软件列表。"}
+              : state.succeeded === state.total ? "已验证的软件可在「本机软件」查看。" : "需手动安装的项目，请在安装后刷新软件列表。"}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             {state.running && (
@@ -194,7 +194,7 @@ function TaskRow({ task, onView }: { task: InstallTask; onView: Props["onView"] 
                 : task.channel === "lan_peer"
                 ? "局域网直传"
                 : task.channel === "private_vault"
-                ? "私有云兜底包"
+                ? "私有备份"
                 : task.channel === "homebrew" ? "Homebrew" : "来源页面"}
             </span>
           )}
@@ -232,7 +232,7 @@ function TaskRow({ task, onView }: { task: InstallTask; onView: Props["onView"] 
       {isDone && <div className="mt-2 space-y-1">
         {task.targetPath?.toLowerCase().endsWith(".exe") && <p>已解压到上方位置，无需运行安装向导。</p>}
         <div className="flex gap-4 font-semibold" style={{color:"var(--accent)"}}>
-          <button onClick={() => onView(task)}>在我的软件中查看</button>
+          <button onClick={() => onView(task)}>在本机软件中查看</button>
           {task.targetPath && <button onClick={() => void api.revealInstalledApp(task.appId).catch(e => setError(String(e)))}>打开文件位置</button>}
         </div>
         {error && <p role="alert">{error}</p>}

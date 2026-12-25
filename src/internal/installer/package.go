@@ -28,9 +28,13 @@ import (
 type manualPackageError struct {
 	reason string
 	page   string
+	cause  error
 }
 
+const maxDownloadSize = 3 << 30
+
 func (e *manualPackageError) Error() string { return e.reason }
+func (e *manualPackageError) Unwrap() error { return e.cause }
 
 func defaultInstallChannel(app model.AppEntry) string {
 	src := app.Source
@@ -119,13 +123,13 @@ func (j installJob) getVaultPackage() (string, func(), error) {
 	if asset.Version != "" {
 		j.change(func(task *InstallTask) { task.ExpectedVersion = asset.Version })
 	}
-	return j.getPackage("private_vault", asset.AssetName, asset.APIURL, want, map[string]string{
+	return j.getPackage("private_vault", asset.AssetName, asset.APIURL, want, 0, map[string]string{
 		"Authorization": "Bearer " + j.token,
 		"Accept":        "application/octet-stream",
 	})
 }
 
-func (j installJob) getPackage(channel, name, rawURL, want string, headers map[string]string) (string, func(), error) {
+func (j installJob) getPackage(channel, name, rawURL, want string, expectedSize int64, headers map[string]string) (string, func(), error) {
 	if !validPackageName(name) {
 		return "", nil, errors.New("发布附件名称无效")
 	}
@@ -140,7 +144,7 @@ func (j installJob) getPackage(channel, name, rawURL, want string, headers map[s
 		cleanup()
 		return "", nil, err
 	}
-	sum, err := j.saveResponse(resp, file)
+	sum, err := j.saveResponse(resp, file, expectedSize)
 	if err != nil {
 		cleanup()
 		return "", nil, err
@@ -224,7 +228,7 @@ func (j installJob) getPeerPackage(p *peer.PairedPeerInfo) (string, func(), erro
 	}
 	file := filepath.Join(dir, "portable.zip")
 	j.progress("lan_peer", StatusDownloading, 20, "正在接收对方确认的便携软件版本 "+j.version)
-	if _, err := j.saveResponse(resp, file); err != nil {
+	if _, err := j.saveResponse(resp, file, 0); err != nil {
 		cleanup()
 		return "", nil, err
 	}
@@ -258,17 +262,19 @@ func (j installJob) newDownloadDir() (string, func(), error) {
 	return dir, func() { _ = os.RemoveAll(dir) }, nil
 }
 
-func (j installJob) saveResponse(resp *http.Response, dest string) (string, error) {
+func (j installJob) saveResponse(resp *http.Response, dest string, expectedSize int64) (string, error) {
 	defer resp.Body.Close()
+	if resp.ContentLength > maxDownloadSize {
+		return "", errors.New("安装附件超过允许大小")
+	}
+	if expectedSize > 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedSize {
+		return "", errors.New("下载附件大小与发布记录不一致")
+	}
 	file, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
-	const maxBytes = 3 << 30
-	if resp.ContentLength > maxBytes {
-		return "", errors.New("安装附件超过允许大小")
-	}
 	hash := sha256.New()
 	var written int64
 	buf := make([]byte, 64<<10)
@@ -280,8 +286,11 @@ func (j installJob) saveResponse(resp *http.Response, dest string) (string, erro
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			written += int64(n)
-			if written > maxBytes {
+			if written > maxDownloadSize {
 				return "", errors.New("安装附件超过允许大小")
+			}
+			if expectedSize > 0 && written > expectedSize {
+				return "", errors.New("下载附件大小与发布记录不一致")
 			}
 			if _, err := file.Write(buf[:n]); err != nil {
 				return "", err
@@ -301,6 +310,9 @@ func (j installJob) saveResponse(resp *http.Response, dest string) (string, erro
 	}
 	if written == 0 || (resp.ContentLength >= 0 && written != resp.ContentLength) {
 		return "", errors.New("下载附件不完整")
+	}
+	if expectedSize > 0 && written != expectedSize {
+		return "", errors.New("下载附件大小与发布记录不一致")
 	}
 	if err := file.Close(); err != nil {
 		return "", err

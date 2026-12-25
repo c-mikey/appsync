@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/appsync-project/appsync/internal/config"
@@ -65,6 +66,7 @@ func (s *AppService) scanLocalApps(ctx context.Context) (*model.ScanResult, erro
 		return nil, err
 	}
 	mergeManualRecords(&res, meta, manual, overrides)
+	s.applyDeployments(res.Manifest.Apps, meta)
 	s.lastScan, s.localMeta = &res, meta
 	return &res, nil
 }
@@ -99,7 +101,9 @@ func applyOverride(app *model.AppEntry, ov AppOverride) {
 	if ov.BackupAsset != nil {
 		app.BackupAsset = ov.BackupAsset
 	}
-	if ov.Source == nil {
+	// Refresh catalog suggestions from the current scan. Persisted guesses
+	// from older releases must never replace better evidence or a manual edit.
+	if ov.Source == nil || ov.Source.ResolvedBy == "builtin_catalog" {
 		return
 	}
 	app.Source = *ov.Source
@@ -108,6 +112,27 @@ func applyOverride(app *model.AppEntry, ov AppOverride) {
 	}
 	if ov.PedigreeTier != "" {
 		app.PedigreeTier = ov.PedigreeTier
+	}
+}
+
+// Older inventories guessed WinGet IDs from product names. Retain explicit
+// choices and newly corroborated package IDs, never upgrade from an old guess.
+func discardStaleCatalogSource(app *model.AppEntry) {
+	src := &app.Source
+	if src.WingetID == "" || sourceIsManual(*src) || strings.HasPrefix(src.WingetID, "brew:") ||
+		(src.ResolvedBy != "builtin_catalog" && !slices.Contains(app.ExactSignals, "builtin_catalog")) ||
+		slices.Contains(app.ExactSignals, "winget_catalog_match") || slices.Contains(app.ExactSignals, "install_channel:winget") {
+		return
+	}
+	src.WingetID = ""
+	switch {
+	case src.GitHubRepo != "":
+		src.Kind = "github_release"
+	case src.HomepageURL != "" || src.DownloadPageURL != "":
+		src.Kind = "official_web"
+	default:
+		*src = model.SourceInfo{Kind: "unknown"}
+		app.SourceStatus, app.PedigreeTier = model.SourceUnresolved, model.Tier3Unknown
 	}
 }
 
@@ -132,6 +157,7 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 	}
 	for _, record := range manual {
 		app, local := record.Entry, record.Meta
+		discardStaleCatalogSource(&app)
 		path := localPathKey(local.RawExePath)
 		if existing, ok := byPath[path]; ok {
 			auto := &apps[existing]

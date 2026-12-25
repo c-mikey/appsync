@@ -222,3 +222,22 @@ func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 	return (a.DiscoverySource == "registry" && background(b, nameB, productB)) ||
 		(b.DiscoverySource == "registry" && background(a, nameA, productA))
 }
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func normalizeKey(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0x4e00 && r <= 0x9fff) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}

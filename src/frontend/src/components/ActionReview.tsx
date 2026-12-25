@@ -1,18 +1,13 @@
 import { useEffect, useState } from "react";
 import { Loader2, X } from "lucide-react";
-import type { DiffItem } from "../types";
-import { channelLabel, statusNames } from "../workflow";
-
 export interface Review {
   title: string;
   details: string;
   confirm: string;
-  items?: DiffItem[];
-  execute: (selected: DiffItem[]) => Promise<void>;
+  execute: () => Promise<void>;
 }
 
-export function ActionReview({ review, isMac, close }: { review: Review; isMac: boolean; close: () => void }) {
-  const [selected, setSelected] = useState(() => new Set(review.items?.map(i => i.appId)));
+export function ActionReview({ review, close }: { review: Review; close: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -30,7 +25,7 @@ export function ActionReview({ review, isMac, close }: { review: Review; isMac: 
     setBusy(true);
     setError("");
     try {
-      await review.execute(review.items?.filter(i => selected.has(i.appId)) || []);
+      await review.execute();
       close();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -45,43 +40,14 @@ export function ActionReview({ review, isMac, close }: { review: Review; isMac: 
           <h3 id="review-title" className="text-base font-semibold">{review.title}</h3>
           <button type="button" aria-label="关闭" onClick={close} disabled={busy} className="apple-press p-1"><X size={16} /></button>
         </div>
-        <p className="whitespace-pre-line break-words text-xs leading-relaxed" style={{color:"var(--ink-secondary)"}}>{review.details}</p>
-        {review.items && (
-          <div className="min-h-0 divide-y overflow-y-auto rounded-xl text-xs" style={{background:"var(--bg-surface-alt)"}}>
-            {review.items.map(item => (
-              <label key={item.appId} className="flex cursor-pointer items-start gap-3 px-4 py-3">
-                <input type="checkbox" disabled={busy} checked={selected.has(item.appId)}
-                  onChange={e => {
-                    const next = new Set(selected);
-                    if (e.target.checked) next.add(item.appId);
-                    else next.delete(item.appId);
-                    setSelected(next);
-                  }} className="mt-1" />
-                <div className="min-w-0 flex-1 break-words">
-                  <div className="flex justify-between gap-2 font-semibold">
-                    <span>{item.displayName}</span>
-                    <span className="shrink-0">{statusNames[item.status]}</span>
-                  </div>
-                  <div className="mt-1 leading-relaxed" style={{color:"var(--ink-secondary)"}}>
-                    {item.localApp && "本机 " + (item.localVersion || "未知") + " · "}
-                    {item.installChannel === "website" ? "对方" : "目标"} {item.remoteVersion || "版本未知"} · {channelLabel(item, isMac)}
-                    {item.installChannel === "website" && (
-                      <div className="break-all">{item.remoteApp?.source.downloadPageUrl || item.remoteApp?.source.homepageUrl}</div>
-                    )}
-                    {item.installTargetPath && <div>{item.installChannel === "website" ? "后续操作" : "安装位置"} · {item.installTargetPath}</div>}
-                  </div>
-                </div>
-              </label>
-            ))}
-          </div>
-        )}
+        <p className="overflow-y-auto whitespace-pre-line break-words text-xs leading-relaxed" style={{color:"var(--ink-secondary)"}}>{review.details}</p>
         {error && <p role="alert" className="break-words text-xs" style={{color:"var(--danger)"}}>{error}</p>}
         <div className="flex justify-end gap-2 text-xs font-semibold">
           <button onClick={close} disabled={busy} className="apple-press rounded-full px-4 py-2" style={{background:"var(--bg-surface-alt)"}}>取消</button>
-          <button onClick={submit} disabled={busy || (!!review.items && !selected.size)}
+          <button onClick={submit} disabled={busy}
             className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-white disabled:opacity-50" style={{background:"var(--accent)"}}>
             {busy && <Loader2 size={14} className="animate-spin" />}
-            {busy ? "正在处理…" : review.confirm + (review.items ? " (" + selected.size + ")" : "")}
+            {busy ? "正在处理…" : review.confirm}
           </button>
         </div>
       </section>
