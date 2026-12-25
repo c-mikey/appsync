@@ -1,3 +1,4 @@
+import { api } from "../api";
 import { useState } from "react";
 import {
   Ban,
@@ -14,11 +15,12 @@ import type { InstallBatchState, InstallTask } from "../types";
 
 interface Props {
   initialState: InstallBatchState;
+  onView: (task: InstallTask) => void;
   onCancel: () => Promise<void>;
   onClose: (refreshed: boolean) => void;
 }
 
-export function InstallProgressModal({ initialState, onCancel, onClose }: Props) {
+export function InstallProgressModal({ initialState, onCancel, onClose, onView }: Props) {
   const state = initialState;
   const [cancelling, setCancelling] = useState(false);
   async function handleStopClick() {
@@ -95,7 +97,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
 
         <div className="flex-1 space-y-2.5 overflow-auto p-6">
           {state.tasks.map((t) => (
-            <TaskRow key={t.appId} task={t} />
+            <TaskRow key={t.appId} task={t} onView={onView} />
           ))}
         </div>
 
@@ -109,7 +111,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
           <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
             {state.running
               ? "停止会取消待处理项，已启动的系统安装程序可能继续运行。"
-              : "如需手动安装，请在完成后刷新软件列表。"}
+              : state.succeeded === state.total ? "已验证的软件可在「我的软件」查看，不再列入本机缺失。" : "需手动安装的项目，请在安装后刷新软件列表。"}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             {state.running && (
@@ -152,7 +154,8 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
   );
 }
 
-function TaskRow({ task }: { task: InstallTask }) {
+function TaskRow({ task, onView }: { task: InstallTask; onView: Props["onView"] }) {
+  const [error, setError] = useState("");
   const isDone = task.status === "done";
   const isBrowser = task.status === "opened_browser";
   const isCancelled = task.status === "cancelled";
@@ -221,16 +224,25 @@ function TaskRow({ task }: { task: InstallTask }) {
       </div>
 
       <div className="mt-1.5 text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-        {isBrowser ? "需手动安装 · " : unverified ? "待复核 · " : isDone ? "已验证 · " : ""}
+        {isBrowser ? "需手动安装 · " : unverified ? "待复核 · " : ""}
         {task.message || (isWorking ? "正在准备…" : "")}
         {task.expectedVersion && <div>目标版本 {task.expectedVersion}</div>}
         {task.targetPath && <div className="break-all">目标位置 {task.targetPath}</div>}
       </div>
-      {task.sha256 && (
-        <div className="mt-1 break-all font-mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
-          文件指纹 SHA-256 {task.sha256}
-          {task.signer ? ` | 证书主体 ${task.signer}` : ""}
+      {isDone && <div className="mt-2 space-y-1">
+        {task.targetPath?.toLowerCase().endsWith(".exe") && <p>已解压到上方位置，无需运行安装向导。</p>}
+        <div className="flex gap-4 font-semibold" style={{color:"var(--accent)"}}>
+          <button onClick={() => onView(task)}>在我的软件中查看</button>
+          {task.targetPath && <button onClick={() => void api.revealInstalledApp(task.appId).catch(e => setError(String(e)))}>打开文件位置</button>}
         </div>
+        {error && <p role="alert">{error}</p>}
+      </div>}
+      {task.sha256 && (
+        <details className="mt-2 break-all font-mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
+          <summary className="cursor-pointer">查看文件校验信息</summary>
+          SHA-256 {task.sha256}
+          {task.signer ? ` | 证书主体 ${task.signer}` : ""}
+        </details>
       )}
     </div>
   );

@@ -134,6 +134,17 @@ func githubReleaseDownloadURL(rawURL string) (*url.URL, bool) {
 		githubRepoRe.MatchString(parts[0]+"/"+parts[1])
 }
 
+// GitHubReleaseAssetMatches binds a download URL to the repository, tag and exact asset name.
+func GitHubReleaseAssetMatches(repo, tag string, asset GitHubAsset) bool {
+	u, ok := githubReleaseDownloadURL(asset.BrowserDownloadURL)
+	if !ok {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	return len(parts) == 6 && strings.EqualFold(parts[0]+"/"+parts[1], repo) &&
+		parts[4] == tag && parts[5] == asset.Name
+}
+
 // DoGitHubAssetRequest keeps release and vault authentication on GitHub's
 // API and allows downloads to redirect only to GitHub's asset storage.
 func DoGitHubAssetRequest(ctx context.Context, timeout time.Duration, rawURL string, headers map[string]string) (*http.Response, error) {

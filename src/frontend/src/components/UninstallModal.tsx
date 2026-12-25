@@ -45,6 +45,10 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
   const [scanResult, setScanResult] = useState<LeftoverScanResult | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [cleanResult, setCleanResult] = useState<CleanResult | null>(null);
+  const storeOnly = plan?.recommendedFlow === "msix_only";
+  const unavailable = plan?.recommendedFlow === "unavailable";
+  const canScanLeftovers =
+    plan?.recommendedFlow === "standard_then_scan" || plan?.recommendedFlow === "portable_direct_scan";
 
   useEffect(() => {
     let active = true;
@@ -66,6 +70,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
   }, [app.appId]);
 
   async function runScanOnly(note?: string) {
+    if (!canScanLeftovers) return;
     if (note) setStatusNote(note);
     setErrorMsg("");
     setStage("scanning");
@@ -85,6 +90,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
   }
 
   async function handleStartStandardUninstall() {
+    if (!plan?.hasUninstaller || unavailable) return;
     setErrorMsg("");
     setStage("uninstalling");
     try {
@@ -92,6 +98,10 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
       if (!res.success || res.skipped) {
         setErrorMsg(res.message || "卸载未完成，已停止后续清理");
         setStage("plan");
+        return;
+      }
+      if (storeOnly) {
+        onCompleted(res.message || `已卸载 ${app.displayName}`);
         return;
       }
       await runScanOnly(res.message);
@@ -102,7 +112,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
   }
 
   async function handleCleanSelected() {
-    if (!scanResult) return;
+    if (!canScanLeftovers || !scanResult) return;
     const chosen = scanResult.items.filter((it) => selected[it.id]);
     if (chosen.length === 0) {
       onCompleted(`未选择清理项目`);
@@ -149,11 +159,13 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
             </div>
             <div>
               <h3 className="text-[15px] font-semibold" style={{ color: "var(--ink-primary)" }}>
-                深度卸载与清理 · {app.displayName}
+                {canScanLeftovers ? "深度卸载与清理" : "卸载应用"} · {app.displayName}
               </h3>
-              <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                先卸载，再核对需要清理的项目
-              </p>
+              {canScanLeftovers && (
+                <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
+                  先卸载，再核对需要清理的项目
+                </p>
+              )}
             </div>
           </div>
           {stage !== "uninstalling" && stage !== "cleaning" && (
@@ -210,22 +222,26 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                       {plan.installKind === "installer"
                         ? "安装版"
                         : plan.installKind === "msix"
-                        ? "Windows MSIX / Store 应用"
+                        ? (storeOnly || unavailable ? "Windows 打包应用" : "App Store 应用")
+                        : unavailable
+                        ? "安装方式未确认"
                         : "应用程序 / 便携版"}
                     </div>
                   </div>
-                  <div>
-                    <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                      安装目录
-                    </span>
-                    <div
-                      className="mt-0.5 truncate font-mono text-[11px]"
-                      style={{ color: "var(--ink-secondary)" }}
-                      title={plan.installDir}
-                    >
-                      {plan.installDir || "未登记目录"}
+                  {!unavailable && (
+                    <div>
+                      <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                        {storeOnly ? "包家庭标识" : "安装目录"}
+                      </span>
+                      <div
+                        className="mt-0.5 truncate font-mono text-[11px]"
+                        style={{ color: "var(--ink-secondary)" }}
+                        title={storeOnly ? plan.msixFamily : plan.installDir}
+                      >
+                        {storeOnly ? plan.msixFamily : plan.installDir || "未登记目录"}
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
                 {plan.uninstallCmd && (
                   <div
@@ -245,26 +261,38 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                 )}
               </div>
 
-              <div
-                className="rounded-2xl border p-4 text-xs"
-                style={{
-                  borderColor: "transparent",
-                  background: "var(--ok-soft)",
-                  color: "var(--ink-primary)",
-                }}
-              >
-                <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--ok)" }}>
-                  <ShieldCheck className="h-4 w-4" />
-                  清理前请核对文件位置
-                </div>
-                <ul
-                  className="mt-1.5 list-disc space-y-1 pl-5 text-[11px]"
-                  style={{ color: "var(--ink-secondary)" }}
+              {canScanLeftovers && (
+                <div
+                  className="rounded-2xl border p-4 text-xs"
+                  style={{
+                    borderColor: "transparent",
+                    background: "var(--ok-soft)",
+                    color: "var(--ink-primary)",
+                  }}
                 >
-                  <li>文件将移入回收站或废纸篓。请保留仍需使用的配置与文档。</li>
-                  <li>清理 Windows 注册表前会导出并检查备份，备份未通过时保留原项。</li>
-                </ul>
-              </div>
+                  <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--ok)" }}>
+                    <ShieldCheck className="h-4 w-4" />
+                    清理前请核对文件位置
+                  </div>
+                  <ul
+                    className="mt-1.5 list-disc space-y-1 pl-5 text-[11px]"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    <li>文件将移入回收站或废纸篓。请保留仍需使用的配置与文档。</li>
+                    <li>清理 Windows 注册表前会导出并检查备份，备份未通过时保留原项。</li>
+                  </ul>
+                </div>
+              )}
+              {storeOnly && (
+                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  Windows 将从当前账户卸载此应用，并可能移除它的应用数据。
+                </p>
+              )}
+              {unavailable && (
+                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  此应用目前没有可确认的卸载方式。
+                </p>
+              )}
             </div>
           )}
 
@@ -272,10 +300,12 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Loader2 className="mb-3 h-8 w-8 animate-spin" style={{ color: "var(--accent)" }} />
               <p className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-                正在运行官方卸载程序...
+                {storeOnly ? "Windows 正在卸载应用…" : "正在运行官方卸载程序…"}
               </p>
               <p className="mt-1 max-w-md text-xs" style={{ color: "var(--ink-secondary)" }}>
-                请在弹出的软件卸载窗口中完成卸载步骤（如触发 UAC 请允许）。官方卸载结束后，这里会自动开始深度残留扫描。
+                {storeOnly
+                  ? "完成后将检查应用包状态并刷新软件清单。"
+                  : "请在弹出的软件卸载窗口中完成卸载步骤。官方卸载结束后，这里会开始扫描残留。"}
               </p>
             </div>
           )}
@@ -495,14 +525,16 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
         >
           {stage === "plan" && plan && (
             <>
-              <button
-                onClick={() => runScanOnly("已跳过标准卸载。请确认程序已移除，勿删除仍在使用的文件。")}
-                className="text-xs font-medium hover:underline"
-                style={{ color: "var(--warn)" }}
-              >
-                卸载器损坏？强制扫描残留
-              </button>
-              <div className="flex gap-2">
+              {canScanLeftovers && plan.hasUninstaller && (
+                <button
+                  onClick={() => runScanOnly("已跳过标准卸载。请确认程序已移除，勿删除仍在使用的文件。")}
+                  className="text-xs font-medium hover:underline"
+                  style={{ color: "var(--warn)" }}
+                >
+                  卸载器损坏？强制扫描残留
+                </button>
+              )}
+              <div className="ml-auto flex gap-2">
                 <button
                   onClick={onClose}
                   className="apple-press rounded-full border px-4 py-1.5 text-xs font-medium"
@@ -512,25 +544,26 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                     color: "var(--ink-primary)",
                   }}
                 >
-                  取消
+                  {unavailable ? "关闭" : "取消"}
                 </button>
-                {plan.recommendedFlow === "portable_direct_scan" ? (
+                {canScanLeftovers && !plan.hasUninstaller && (
                   <button
-                    onClick={() => runScanOnly("绿色免安装软件：已扫描软件目录、快捷方式及数据残留")}
+                    onClick={() => runScanOnly()}
                     className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white"
                     style={{ background: "var(--danger)" }}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    扫描绿色版目录与残留
+                    {plan.recommendedFlow === "portable_direct_scan" ? "扫描软件目录与残留" : "扫描残留"}
                   </button>
-                ) : (
+                )}
+                {plan.hasUninstaller && !unavailable && (
                   <button
                     onClick={handleStartStandardUninstall}
                     className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white"
                     style={{ background: "var(--danger)" }}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    第一步：启动标准卸载
+                    {storeOnly ? "卸载应用" : "启动标准卸载"}
                   </button>
                 )}
               </div>

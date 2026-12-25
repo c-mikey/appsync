@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canInstall, matchesFilter, channelLabel, working, batchSummary } from "../src/workflow.ts";
+import { previewRelease, installAction, canInstall, matchesFilter, channelLabel, working, batchSummary } from "../src/workflow.ts";
 
+test("confirm makes the install method and preview consent explicit", () => {
+  assert.equal(previewRelease({tag:"v0.3.11-platform-preview.1"}),true);
+  assert.equal(previewRelease({tag:"v0.4.7"}),false);
+  assert.match(installAction({kind:"portable",chooseRoot:true},false),/解压.*无安装向导/);
+  assert.match(installAction({kind:"portable",chooseRoot:false},false),/替换原便携目录/);
+  assert.match(installAction({kind:"installer"},false),/运行安装程序/);
+  assert.match(installAction({kind:"website"},false),/打开下载页/);
+  assert.match(installAction({kind:"installer",reason:"不匹配"},false),/无法继续/);
+});
 const app = {displayName: "Sip", source: {githubRepo: "joeseesun/sip", wingetId:"Test.Sip"}};
 const missing = {displayName: "Sip", status:"missing_on_local", remoteApp:app, installChannel:"github_release"};
 const older = {...missing, status:"outdated_local", localApp:app};

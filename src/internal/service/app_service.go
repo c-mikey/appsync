@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -62,6 +63,7 @@ type AppService struct {
 	mu             sync.RWMutex
 	scanMu         sync.Mutex
 	sourceRevision map[string]uint64
+	pendingInstall *installPlan
 	confirmedDiffs map[string]model.DiffResult
 	pairedStoreMu  sync.Mutex
 	peerCacheMu    sync.Mutex
@@ -396,6 +398,9 @@ func (s *AppService) getMeta(appID string) (scanner.LocalAppMeta, error) {
 	if !ok {
 		return scanner.LocalAppMeta{}, fmt.Errorf("未找到软件 %s 的本地卸载信息，请先刷新扫描", appID)
 	}
+	if meta.InstallKind == model.InstallKindUnknown || meta.InstallKind == "" {
+		return scanner.LocalAppMeta{}, fmt.Errorf("安装方式待确认，请在系统设置中管理该软件")
+	}
 	return meta, nil
 }
 
@@ -429,6 +434,9 @@ func (s *AppService) ScanAppLeftovers(appID string) (*uninstaller.LeftoverScanRe
 	if err != nil {
 		return nil, err
 	}
+	if !uninstaller.CanScanLeftovers(meta) {
+		return nil, fmt.Errorf("Windows 打包应用由系统管理，无需清理目录")
+	}
 	res := uninstaller.ScanLeftovers(context.Background(), meta, s.portableRoots(cfg.PortableDirs))
 	return &res, nil
 }
@@ -444,6 +452,9 @@ func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.Leftove
 		return nil, err
 	}
 	portableDirs := s.portableRoots(cfg.PortableDirs)
+	if !uninstaller.CanScanLeftovers(meta) {
+		return nil, fmt.Errorf("Windows 打包应用由系统管理，无需清理目录")
+	}
 	current := uninstaller.ScanLeftovers(context.Background(), meta, portableDirs)
 	if err := uninstaller.ValidateSelection(items, current.Items); err != nil {
 		return nil, err
@@ -645,6 +656,9 @@ func (s *AppService) ConfirmManualEnroll(exePath string, customName string, sour
 
 	rec := watcher.BuildManualRecord(insp, customName)
 	rec.Meta.Manual = true
+	if runtime.GOOS == "windows" {
+		rec.Entry.InstallKind, rec.Meta.InstallKind = model.InstallKindUnknown, model.InstallKindUnknown
+	}
 	if scanner.LooksLikeInstalledApp(rec.Meta.RawExePath) {
 		rec.Entry.InstallKind, rec.Meta.InstallKind = model.InstallKindInstaller, model.InstallKindInstaller
 	}

@@ -99,11 +99,12 @@ export function QuickLookSheet({
 
   const kindLabel =
     app.installKind === "installer"
-      ? "官方安装版"
+      ? "安装版"
       : app.installKind === "portable"
-      ? "绿色免安装"
+      ? "便携版"
       : app.installKind === "msix"
-      ? "Microsoft Store / MSIX"
+      ? (navigator.userAgent.includes("Macintosh") ? "Mac App Store" : "Windows 打包应用（MSIX / AppX）")
+      : app.installKind === "unknown" ? "安装方式待确认"
       : "包管理器";
 
   const primarySource =
@@ -154,7 +155,7 @@ export function QuickLookSheet({
           >
             <div className="flex items-center gap-2 font-medium">
               <ArrowUpCircle className="h-4 w-4 shrink-0" />
-              <span>发现官方新版本 {updateInfo.latestVersion}</span>
+              <span>发现新版本 {updateInfo.latestVersion}</span>
             </div>
             <button
               onClick={() => onUpgrade(app)}
@@ -374,7 +375,7 @@ export function QuickLookSheet({
             {app.backupAsset ? "更新私有兜底包" : "备份私有兜底包"}
           </button>
           <button
-            disabled={app.locationUnavailable}
+            disabled={app.locationUnavailable || app.installKind === "unknown"}
             onClick={() => {
               onClose();
               onUninstall(app);
@@ -383,7 +384,7 @@ export function QuickLookSheet({
             style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
           >
             <Trash2 className="h-3.5 w-3.5" />
-            深度卸载与残留清理
+            {app.installKind === "unknown" ? "安装方式待确认，暂不清理" : app.installKind === "msix" ? "卸载应用" : "深度卸载与残留清理"}
           </button>
         </div>
       </div>

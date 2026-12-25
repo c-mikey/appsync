@@ -1,0 +1,262 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/appsync-project/appsync/internal/installer"
+	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/peer"
+)
+
+type InstallReviewItem struct {
+	AppID        string `json:"appId"`
+	DisplayName  string `json:"displayName"`
+	LocalVersion string `json:"localVersion"`
+	Version      string `json:"version"`
+	Channel      string `json:"channel"`
+	Source       string `json:"source"`
+	Kind         string `json:"kind"`
+	Tag          string `json:"tag"`
+	File         string `json:"file"`
+	Digest       string `json:"digest"`
+	Target       string `json:"target"`
+	ChooseRoot   bool   `json:"chooseRoot"`
+	Reason       string `json:"reason"`
+}
+
+type InstallReview struct {
+	ID    string              `json:"id"`
+	Root  string              `json:"root"`
+	Roots []string            `json:"roots"`
+	Items []InstallReviewItem `json:"items"`
+}
+
+// Only opaque, single-use confirmation IDs cross back from the webview.
+type installPlan struct {
+	id, machine, root string
+	expires           time.Time
+	items             map[string]model.DiffItem
+	update            checkedUpdate
+	packages          map[string]installer.GitHubPackage
+	entries           map[string]string
+}
+
+func (s *AppService) PrepareInstall(machine string, ids []string, root string) (*InstallReview, error) {
+	if len(ids) == 0 || (machine == "" && len(ids) != 1) {
+		return nil, errors.New("请先选择软件")
+	}
+	cfg, err := s.store.Load()
+	if err != nil {
+		return nil, err
+	}
+	roots := s.portableRoots(cfg.PortableDirs)
+	if root == "" {
+		root = s.installRoot(cfg)
+	}
+	if !slices.Contains(roots, root) {
+		return nil, errors.New("可用目录已改变，请重新选择")
+	}
+	plan := &installPlan{id: rand.Text(), machine: machine, root: root, items: map[string]model.DiffItem{}, packages: map[string]installer.GitHubPackage{}, entries: map[string]string{}}
+	review := &InstallReview{ID: plan.id, Root: root, Roots: roots}
+	s.mu.Lock()
+	if s.lastScan == nil {
+		s.mu.Unlock()
+		return nil, errors.New("请先扫描本机")
+	}
+	items := actionableItems(s.confirmedDiffs[machine])
+	if machine == "" {
+		idx := s.appIndexLocked(ids[0])
+		plan.update = s.checkedUpdates[ids[0]]
+		if idx < 0 || plan.update.version == "" || appIdentity(&s.lastScan.Manifest.Apps[idx]) != plan.update.before {
+			s.mu.Unlock()
+			return nil, errors.New("更新信息已变更，请重新检查更新")
+		}
+		a := s.lastScan.Manifest.Apps[idx]
+		items[a.AppID] = model.DiffItem{AppID: a.AppID, DisplayName: a.DisplayName, Status: model.DiffOutdatedLocal, LocalVersion: a.Version, RemoteVersion: plan.update.version, RemoteApp: &a, LocalApp: &a, InstallChannel: "github_release"}
+	}
+	for _, id := range ids {
+		item, ok := items[id]
+		if !ok || !eligibleItem(item) {
+			s.mu.Unlock()
+			return nil, errors.New("清单已改变，请返回列表重新选择")
+		}
+		if _, exists := plan.items[id]; exists {
+			continue
+		}
+		plan.items[id] = item
+		row := InstallReviewItem{AppID: id, DisplayName: item.DisplayName, Version: item.RemoteVersion, LocalVersion: item.LocalVersion, Channel: item.InstallChannel}
+		if item.LocalApp != nil {
+			local := s.localMeta[item.LocalApp.AppID]
+			plan.entries[id] = local.RawExePath
+			if item.InstallChannel != "website" && item.LocalApp.InstallKind == model.InstallKindPortable {
+				dir, e := peer.PortableShareDir(local, roots)
+				if e != nil {
+					row.Reason = e.Error()
+				} else {
+					row.Target = dir
+				}
+			}
+			if item.InstallChannel != "website" && (item.LocalApp.InstallKind == model.InstallKindUnknown || item.LocalApp.InstallKind == model.InstallKindMSIX) {
+				row.Reason = "请通过软件本身或系统更新，无法安全覆盖现有安装"
+			}
+		}
+		review.Items = append(review.Items, row)
+	}
+	s.pendingInstall = plan
+	s.mu.Unlock()
+	token := s.store.DecryptGitHubToken(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	packages := make([]installer.GitHubPackage, len(review.Items))
+	for i := range review.Items {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			row := &review.Items[i]
+			item := plan.items[row.AppID]
+			if row.Reason != "" {
+				return
+			}
+			packages[i] = preparePackage(ctx, row, item, root, token)
+		})
+	}
+	wg.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingInstall != plan {
+		return nil, errors.New("请使用最近一次核对的安装信息")
+	}
+	for i, row := range review.Items {
+		if row.Reason != "" {
+			delete(plan.items, row.AppID)
+			continue
+		}
+		if row.Channel == "github_release" {
+			plan.packages[row.AppID] = packages[i]
+		}
+	}
+	plan.expires = time.Now().Add(10 * time.Minute)
+	return review, nil
+}
+
+func preparePackage(ctx context.Context, row *InstallReviewItem, item model.DiffItem, root, token string) (pkg installer.GitHubPackage) {
+	app := *item.RemoteApp
+	row.Kind = row.Channel
+	switch row.Channel {
+	case "github_release":
+		row.Source = app.Source.GitHubRepo
+		var err error
+		pkg, err = installer.PreflightGitHubPackage(ctx, app, row.Version, token, row.Target != "")
+		if err != nil {
+			row.Reason = err.Error()
+			return
+		}
+		row.File, row.Tag, row.Digest, row.Kind = pkg.Name, pkg.Version, pkg.Digest, pkg.Kind
+		if runtime.GOOS == "windows" && row.Kind == "portable" && item.LocalApp != nil && row.Target == "" {
+			row.Reason = "发布的是便携包，不能覆盖本机安装版。请从发布页选择安装程序"
+		}
+	case "winget":
+		row.Source = app.Source.WingetID
+		if row.Target != "" {
+			row.Reason = "WinGet 无法覆盖原便携目录"
+		}
+	case "website":
+		row.Source = app.Source.DownloadPageURL
+		if row.Source == "" {
+			row.Source = app.Source.HomepageURL
+		}
+		return
+	case "lan_peer", "private_vault":
+		row.Kind = "portable"
+		if row.Channel == "private_vault" {
+			row.Source = "私有备份"
+		} else {
+			row.Source = "局域网配对电脑"
+		}
+	default:
+		row.Reason = "没有可用的安装方式"
+	}
+	if runtime.GOOS == "windows" && row.Kind == "portable" && row.Target == "" && row.Reason == "" {
+		row.ChooseRoot = true
+		row.Target = installer.PortableInstallDirectory(root, app.DisplayName)
+		if !filepath.IsAbs(row.Target) {
+			row.Reason = "请在设置中填写完整的便携软件目录"
+		} else if _, err := os.Lstat(row.Target); !os.IsNotExist(err) {
+			row.Reason = "目标已存在或无法访问。请更换目录，避免覆盖原文件"
+		}
+	}
+	return
+}
+
+func (s *AppService) takeInstallPlan(id string, ids []string) (*installPlan, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.pendingInstall
+	if p == nil || p.id != id || !time.Now().Before(p.expires) || len(ids) == 0 {
+		return nil, errors.New("确认已过期，请重新核对安装信息")
+	}
+	for _, appID := range ids {
+		if _, ok := p.items[appID]; !ok {
+			return nil, errors.New("所选软件未通过安装核对")
+		}
+	}
+	s.pendingInstall = nil
+	return p, nil
+}
+
+func (s *AppService) StartBatchInstall(id string, ids []string) (installer.InstallBatchState, error) {
+	p, err := s.takeInstallPlan(id, ids)
+	if err != nil {
+		return installer.InstallBatchState{}, err
+	}
+	cfg, err := s.store.Load()
+	if err != nil {
+		return installer.InstallBatchState{}, err
+	}
+	if !slices.Contains(s.portableRoots(cfg.PortableDirs), p.root) {
+		return installer.InstallBatchState{}, errors.New("安装目录已变更，请重新确认")
+	}
+	if p.machine == "" {
+		return s.upgradeLocalApp(ids[0], p)
+	}
+	return s.startReviewedBatch(p, ids)
+}
+
+// Only reveal an entry verified by the current batch. Never run the application.
+func (s *AppService) RevealInstalledApp(id string) error {
+	for _, task := range s.installMgr.GetState().Tasks {
+		if task.AppID != id || task.Status != installer.StatusDone || task.TargetPath == "" {
+			continue
+		}
+		path := task.TargetPath
+		if !filepath.IsAbs(path) || !entryAvailable(path) {
+			break
+		}
+		var cmd *exec.Cmd
+		switch runtime.GOOS {
+		case "windows":
+			cmd = exec.Command("explorer.exe", "/select,", path)
+		case "darwin":
+			cmd = exec.Command("/usr/bin/open", "-R", path)
+		default:
+			return fmt.Errorf("请手动打开所在文件夹")
+		}
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		return cmd.Process.Release()
+	}
+	return errors.New("无法定位程序，请刷新本机列表后查看")
+}

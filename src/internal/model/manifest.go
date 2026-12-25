@@ -8,6 +8,7 @@ const CurrentSchemaVersion = "1.0"
 type InstallKind string
 
 const (
+	InstallKindUnknown    InstallKind = "unknown"
 	InstallKindInstaller  InstallKind = "installer"
 	InstallKindPortable   InstallKind = "portable"
 	InstallKindMSIX       InstallKind = "msix"
@@ -114,6 +115,7 @@ type MachineManifest struct {
 
 // ScanSummary 本次本地扫描的汇总统计
 type ScanSummary struct {
+	StoreScanError  string `json:"storeScanError,omitempty"`
 	ScannedAt       string `json:"scannedAt"`
 	DurationMs      int64  `json:"durationMs"`
 	TotalFound      int    `json:"totalFound"`

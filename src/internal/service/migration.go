@@ -71,7 +71,8 @@ func backupMatchesVersion(app model.AppEntry) bool {
 	return app.BackupAsset != nil && app.BackupAsset.APIURL != "" && versionMatches(app.BackupAsset.Version, app.Version)
 }
 
-func (s *AppService) StartBatchInstall(machineID string, appIDs []string) (installer.InstallBatchState, error) {
+func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (installer.InstallBatchState, error) {
+	machineID := p.machine
 	if len(appIDs) == 0 {
 		return installer.InstallBatchState{}, errors.New("请先选择要安装的软件")
 	}
@@ -99,7 +100,7 @@ func (s *AppService) StartBatchInstall(machineID string, appIDs []string) (insta
 
 	s.mu.RLock()
 	current := actionableItems(s.planComparisonLocked(*remote, roots, root))
-	previous := actionableItems(s.confirmedDiffs[machineID])
+	previous := p.items
 	for _, id := range appIDs {
 		if _, included := selection[id]; included {
 			continue
@@ -129,6 +130,10 @@ func (s *AppService) StartBatchInstall(machineID string, appIDs []string) (insta
 		}
 		if item.LocalApp != nil {
 			local := s.localMeta[item.LocalApp.AppID]
+			if localPathKey(p.entries[id]) != localPathKey(local.RawExePath) {
+				planErr = errors.New("原程序入口已变更，请重新确认")
+				break
+			}
 			if item.LocalApp.InstallKind == model.InstallKindPortable && item.InstallChannel != "website" {
 				dir, err := peer.PortableShareDir(local, roots)
 				if err != nil {
@@ -173,8 +178,8 @@ func (s *AppService) StartBatchInstall(machineID string, appIDs []string) (insta
 			pairedPeer = &info
 		}
 	}
-	return s.installMgr.StartBatchWithOptions(apps, root, pairedPeer, s.store.DecryptGitHubToken(cfg), installer.BatchOptions{
-		TargetDirs: targets, ExpectedVersions: versions, Channels: channels, Authorize: authorize, Verify: verify,
+	return s.installMgr.StartBatchWithOptions(apps, p.root, pairedPeer, s.store.DecryptGitHubToken(cfg), installer.BatchOptions{
+		GitHubPackages: p.packages, TargetDirs: targets, ExpectedVersions: versions, Channels: channels, Authorize: authorize, Verify: verify,
 		OnFinished: func() { _, _ = s.ScanLocalApps() },
 	})
 }
@@ -195,7 +200,7 @@ func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
 	var candidates []model.AppEntry
 	s.mu.RLock()
 	for _, app := range s.lastScan.Manifest.Apps {
-		if !app.LocationUnavailable && !s.localMeta[app.AppID].Manual && !sourceIsUnconfirmedAI(app.Source) {
+		if app.InstallKind != model.InstallKindUnknown && app.InstallKind != model.InstallKindMSIX && !app.LocationUnavailable && !s.localMeta[app.AppID].Manual && !sourceIsUnconfirmedAI(app.Source) {
 			candidates = append(candidates, app)
 		}
 	}
@@ -220,7 +225,7 @@ func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
 	return &result, nil
 }
 
-func (s *AppService) UpgradeLocalApp(appID string) (installer.InstallBatchState, error) {
+func (s *AppService) upgradeLocalApp(appID string, p *installPlan) (installer.InstallBatchState, error) {
 	if s.installMgr.GetState().Running {
 		return installer.InstallBatchState{}, errors.New("当前已有安装任务正在运行")
 	}
@@ -245,7 +250,7 @@ func (s *AppService) UpgradeLocalApp(appID string) (installer.InstallBatchState,
 	if app.CustomLocked || app.LocationUnavailable || app.UserState == model.StateIgnored || local.Manual {
 		return installer.InstallBatchState{}, errors.New("软件已锁定、忽略或缺少可确认的自动升级入口")
 	}
-	if update.version == "" || update.before != appIdentity(&app) {
+	if update != p.update || localPathKey(p.entries[appID]) != localPathKey(local.RawExePath) || update.version == "" || update.before != appIdentity(&app) {
 		return installer.InstallBatchState{}, errors.New("软件或来源已变更，请重新检查更新后确认新版")
 	}
 	if app.InstallKind == model.InstallKindPortable {
@@ -269,7 +274,7 @@ func (s *AppService) UpgradeLocalApp(appID string) (installer.InstallBatchState,
 	}
 	app.BackupAsset = nil
 	return s.installMgr.StartBatchWithOptions([]model.AppEntry{app}, s.installRoot(cfg), nil, s.store.DecryptGitHubToken(cfg), installer.BatchOptions{
-		TargetDirs: map[string]string{appID: targetDir}, ExpectedVersions: map[string]string{appID: update.version},
+		GitHubPackages: p.packages, TargetDirs: map[string]string{appID: targetDir}, ExpectedVersions: map[string]string{appID: update.version},
 		Channels:  map[string]string{appID: "github_release"},
 		Authorize: authorize, Verify: verify, OnFinished: func() { _, _ = s.ScanLocalApps() },
 	})

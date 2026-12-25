@@ -14,6 +14,7 @@ import type {
   IdentifyResult,
   InspectExeResult,
   InstallBatchState,
+  InstallReview,
   LeftoverItem,
   LeftoverScanResult,
   MachineSummary,
@@ -100,8 +101,11 @@ export const api = {
     AppService.ConnectByLANPeer(ips, port, pin) as unknown as Promise<PeerConnectResult>,
   connectByPairCode: (code: string, customRelayUrl = "") =>
     AppService.ConnectByPairCode(code, customRelayUrl) as unknown as Promise<PeerConnectResult>,
-  startBatchInstall: (remoteMachineId: string, appIds: string[]) =>
-    AppService.StartBatchInstall(remoteMachineId, appIds) as unknown as Promise<InstallBatchState>,
+  prepareInstall: (machine: string, ids: string[], root: string) =>
+    AppService.PrepareInstall(machine, ids, root) as unknown as Promise<InstallReview>,
+  startBatchInstall: (reviewId: string, appIds: string[]) =>
+    AppService.StartBatchInstall(reviewId, appIds) as unknown as Promise<InstallBatchState>,
+  revealInstalledApp: (appId: string) => AppService.RevealInstalledApp(appId),
   getInstallBatchState: () =>
     AppService.GetInstallBatchState() as unknown as Promise<InstallBatchState>,
   cancelInstallBatch: () =>
@@ -128,8 +132,7 @@ export const api = {
     AppService.ToggleCustomLock(appId, locked) as unknown as Promise<ScanResult>,
   checkAllUpdates: () =>
     AppService.CheckAllUpdates() as unknown as Promise<CheckAllUpdatesResult>,
-  upgradeLocalApp: (appId: string) =>
-    AppService.UpgradeLocalApp(appId) as unknown as Promise<InstallBatchState>,
+
   getBackupScope: (appId: string) => AppService.GetBackupScope(appId) as unknown as Promise<{
     folder: string; repository: string; version: string;
   }>,

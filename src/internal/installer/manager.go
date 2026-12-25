@@ -57,6 +57,7 @@ type BatchOptions struct {
 	TargetDirs       map[string]string
 	ExpectedVersions map[string]string
 	Channels         map[string]string
+	GitHubPackages   map[string]GitHubPackage
 	Authorize        func(context.Context, model.AppEntry) error
 	Verify           func(context.Context, model.AppEntry, InstallTask) error
 	OnFinished       func()
@@ -117,6 +118,7 @@ func (m *Manager) startBatch(apps []model.AppEntry, portableRoot string, pairedP
 	options.TargetDirs = maps.Clone(options.TargetDirs)
 	options.ExpectedVersions = maps.Clone(options.ExpectedVersions)
 	options.Channels = maps.Clone(options.Channels)
+	options.GitHubPackages = maps.Clone(options.GitHubPackages)
 	if useLegacyTargets {
 		options.TargetDirs = m.targetDirs
 		m.targetDirs = make(map[string]string)
@@ -149,6 +151,7 @@ func (m *Manager) runBatch(ctx context.Context, cancel context.CancelFunc, apps 
 		job := installJob{
 			ctx: ctx, manager: m, index: i, app: app, root: portableRoot, targetDir: options.TargetDirs[app.AppID],
 			version: strings.TrimSpace(options.ExpectedVersions[app.AppID]), token: token, authorize: options.Authorize,
+			githubPackage: options.GitHubPackages[app.AppID],
 		}
 		job.change(func(task *InstallTask) { job.channel = task.Channel })
 		result := job.checkAuthorization()
@@ -214,16 +217,17 @@ func (m *Manager) finishTask(i int, status TaskStatus, message string) {
 }
 
 type installJob struct {
-	ctx       context.Context
-	manager   *Manager
-	index     int
-	app       model.AppEntry
-	root      string
-	targetDir string
-	version   string
-	channel   string
-	token     string
-	authorize func(context.Context, model.AppEntry) error
+	githubPackage GitHubPackage
+	ctx           context.Context
+	manager       *Manager
+	index         int
+	app           model.AppEntry
+	root          string
+	targetDir     string
+	version       string
+	channel       string
+	token         string
+	authorize     func(context.Context, model.AppEntry) error
 }
 
 type installResult struct {

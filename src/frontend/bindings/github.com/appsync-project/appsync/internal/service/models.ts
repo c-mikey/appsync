@@ -95,6 +95,116 @@ export class BatchIdentifyState {
     }
 }
 
+export class InstallReview {
+    "id": string;
+    "root": string;
+    "roots": string[];
+    "items": InstallReviewItem[];
+
+    /** Creates a new InstallReview instance. */
+    constructor($$source: Partial<InstallReview> = {}) {
+        if (!("id" in $$source)) {
+            this["id"] = "";
+        }
+        if (!("root" in $$source)) {
+            this["root"] = "";
+        }
+        if (!("roots" in $$source)) {
+            this["roots"] = [];
+        }
+        if (!("items" in $$source)) {
+            this["items"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new InstallReview instance from a string or object.
+     */
+    static createFrom($$source: any = {}): InstallReview {
+        const $$createField2_0 = $$createType0;
+        const $$createField3_0 = $$createType2;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("roots" in $$parsedSource) {
+            $$parsedSource["roots"] = $$createField2_0($$parsedSource["roots"]);
+        }
+        if ("items" in $$parsedSource) {
+            $$parsedSource["items"] = $$createField3_0($$parsedSource["items"]);
+        }
+        return new InstallReview($$parsedSource as Partial<InstallReview>);
+    }
+}
+
+export class InstallReviewItem {
+    "appId": string;
+    "displayName": string;
+    "localVersion": string;
+    "version": string;
+    "channel": string;
+    "source": string;
+    "kind": string;
+    "tag": string;
+    "file": string;
+    "digest": string;
+    "target": string;
+    "chooseRoot": boolean;
+    "reason": string;
+
+    /** Creates a new InstallReviewItem instance. */
+    constructor($$source: Partial<InstallReviewItem> = {}) {
+        if (!("appId" in $$source)) {
+            this["appId"] = "";
+        }
+        if (!("displayName" in $$source)) {
+            this["displayName"] = "";
+        }
+        if (!("localVersion" in $$source)) {
+            this["localVersion"] = "";
+        }
+        if (!("version" in $$source)) {
+            this["version"] = "";
+        }
+        if (!("channel" in $$source)) {
+            this["channel"] = "";
+        }
+        if (!("source" in $$source)) {
+            this["source"] = "";
+        }
+        if (!("kind" in $$source)) {
+            this["kind"] = "";
+        }
+        if (!("tag" in $$source)) {
+            this["tag"] = "";
+        }
+        if (!("file" in $$source)) {
+            this["file"] = "";
+        }
+        if (!("digest" in $$source)) {
+            this["digest"] = "";
+        }
+        if (!("target" in $$source)) {
+            this["target"] = "";
+        }
+        if (!("chooseRoot" in $$source)) {
+            this["chooseRoot"] = false;
+        }
+        if (!("reason" in $$source)) {
+            this["reason"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new InstallReviewItem instance from a string or object.
+     */
+    static createFrom($$source: any = {}): InstallReviewItem {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new InstallReviewItem($$parsedSource as Partial<InstallReviewItem>);
+    }
+}
+
 /**
  * PeerConnectResult 通过配对码连接对方电脑后的返回结果
  */
@@ -149,3 +259,5 @@ export class PeerConnectResult {
 
 // Private type creation functions
 const $$createType0 = $Create.Array($Create.Any);
+const $$createType1 = InstallReviewItem.createFrom;
+const $$createType2 = $Create.Array($$createType1);

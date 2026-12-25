@@ -740,6 +740,16 @@ func CompareSemVer(a, b string) int {
 			return -1
 		}
 	}
+	// The stable release supersedes a preview of the same numeric version.
+	coreA, _, _ := strings.Cut(a, "+")
+	coreB, _, _ := strings.Cut(b, "+")
+	preA, preB := strings.Contains(coreA, "-"), strings.Contains(coreB, "-")
+	if preA != preB {
+		if preA {
+			return -1
+		}
+		return 1
+	}
 	return 0
 }
 

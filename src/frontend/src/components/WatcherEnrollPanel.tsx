@@ -88,7 +88,7 @@ export function WatcherEnrollPanel({
       onNotify(
         "ok",
         installed
-          ? "已开启右键菜单：右键任意绿色 .exe 即可一键收录"
+          ? "已开启右键菜单：右键程序 .exe 即可一键收录"
           : "已移除资源管理器右键菜单"
       );
     } catch (e: unknown) {
@@ -221,7 +221,7 @@ export function WatcherEnrollPanel({
             </div>
             <div>
               <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-                手动收录绿色软件
+                手动收录软件
               </div>
               <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
                 选中 .exe 自动认领身世
@@ -353,7 +353,7 @@ function EventRow({
 }) {
   const meta: Record<CapturedEvent["kind"], [string, string, React.ReactNode]> = {
     download_detected: ["var(--accent)", "新下载", <Download key="d" className="h-3.5 w-3.5" />],
-    portable_extracted: ["var(--ok)", "新解压绿色版", <FolderPlus key="p" className="h-3.5 w-3.5" />],
+    portable_extracted: ["var(--ok)", "发现已解压程序", <FolderPlus key="p" className="h-3.5 w-3.5" />],
     registry_installed: ["var(--accent)", "新装软件", <CheckCircle2 key="r" className="h-3.5 w-3.5" />],
     manual_enrolled: ["var(--ink-primary)", "手动收录", <PackagePlus key="m" className="h-3.5 w-3.5" />],
     cloud_link_captured: ["var(--warn)", "网盘分享", <Link2 key="c" className="h-3.5 w-3.5" />],

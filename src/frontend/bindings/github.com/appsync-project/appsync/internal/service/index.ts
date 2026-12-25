@@ -9,5 +9,7 @@ export {
 export {
     BackupScope,
     BatchIdentifyState,
+    InstallReview,
+    InstallReviewItem,
     PeerConnectResult
 } from "./models.js";

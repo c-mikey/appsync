@@ -510,10 +510,11 @@ export function SettingsSheet(p: Props) {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="mb-1 flex items-center gap-1 text-[11px] font-medium" style={{ color: "var(--ink-secondary)" }}>
-                  <FolderOpen className="h-3.5 w-3.5" /> 绿色免安装根目录（每行一个）
+                  <FolderOpen className="h-3.5 w-3.5" /> 便携软件目录（每行一个，首行默认）
                 </label>
                 <textarea
                   rows={2}
+                  placeholder="留空时使用 AppSync 数据目录下的 portable-apps"
                   value={p.formPortableDirs}
                   onChange={(e) => p.setFormPortableDirs(e.target.value)}
                   className="w-full rounded-[11px] border px-3 py-2 font-mono text-[11.5px] outline-none"

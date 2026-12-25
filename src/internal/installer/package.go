@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
@@ -97,68 +96,9 @@ func (j installJob) openWebsite() installResult {
 	return installResult{status: StatusUnverified, message: "无可用的手动下载页，请先核对软件来源"}
 }
 
-func (j installJob) resolveRelease() (*netutil.GitHubRelease, error) {
-	repo := j.app.Source.GitHubRepo
-	j.progress("github_release", StatusResolving, 10, "正在确认 GitHub 发布版本与附件")
-	var release *netutil.GitHubRelease
-	var err error
-	if j.version == "" {
-		release, err = netutil.ResolveGitHubLatestRelease(j.ctx, repo, j.token)
-		if err == nil {
-			return release, nil
-		}
-		return nil, fmt.Errorf("访问 GitHub Releases 失败: %w", err)
-	}
-	release, err = netutil.ResolveGitHubLatestRelease(j.ctx, repo, j.token)
-	if err == nil && sameReleaseVersion(release.TagName, j.version) {
-		return release, nil
-	}
-	if j.ctx.Err() != nil {
-		return nil, j.ctx.Err()
-	}
-	for _, tag := range githubTagCandidates(j.version) {
-		if release, err := netutil.ResolveGitHubTaggedRelease(j.ctx, repo, j.token, tag); err == nil && sameReleaseVersion(release.TagName, j.version) {
-			return release, nil
-		}
-		if j.ctx.Err() != nil {
-			return nil, j.ctx.Err()
-		}
-	}
-	return nil, &manualPackageError{reason: fmt.Sprintf("无法在 GitHub 确认所选版本 %s，请重新确认发布版本", j.version)}
-}
-
 func sameReleaseVersion(a, b string) bool {
 	comparison, known := syncer.CompareAppVersions(a, b)
 	return known && comparison == 0
-}
-
-func githubTagCandidates(version string) []string {
-	normalized := strings.TrimLeft(scanner.NormalizeVersion(version), "vV")
-	if !sameReleaseVersion(normalized, normalized) {
-		return nil
-	}
-	tags := []string{"v" + normalized, normalized}
-	short := strings.SplitN(normalized, "+", 2)[0]
-	if !strings.Contains(short, "-") {
-		parts := strings.Split(short, ".")
-		for len(parts) > 3 && strings.Trim(parts[len(parts)-1], "0") == "" {
-			parts = parts[:len(parts)-1]
-			short = strings.Join(parts, ".")
-		}
-	}
-	if !slices.Contains(tags, short) {
-		tags = append(tags, "v"+short, short)
-	}
-	return tags
-}
-
-func (j installJob) getReleasePackage(release *netutil.GitHubRelease, asset netutil.GitHubAsset) (string, func(), error) {
-	want, err := netutil.GitHubReleaseAssetSHA256(j.ctx, release, asset)
-	if err != nil {
-		return "", nil, &manualPackageError{reason: "无法确认 GitHub 附件的发布摘要：" + err.Error(), page: release.HTMLURL}
-	}
-	j.change(func(task *InstallTask) { task.ExpectedVersion = release.TagName })
-	return j.getPackage("github_release", asset.Name, asset.BrowserDownloadURL, want, nil)
 }
 
 func (j installJob) getVaultPackage() (string, func(), error) {
@@ -186,7 +126,7 @@ func (j installJob) getVaultPackage() (string, func(), error) {
 }
 
 func (j installJob) getPackage(channel, name, rawURL, want string, headers map[string]string) (string, func(), error) {
-	if filepath.Base(name) != name || name == "." || name == ".." || strings.ContainsAny(name, "/\\:") {
+	if !validPackageName(name) {
 		return "", nil, errors.New("发布附件名称无效")
 	}
 	dir, cleanup, err := j.newDownloadDir()
@@ -212,6 +152,10 @@ func (j installJob) getPackage(channel, name, rawURL, want string, headers map[s
 	}
 	j.change(func(task *InstallTask) { task.SHA256 = sum })
 	return file, cleanup, nil
+}
+
+func validPackageName(name string) bool {
+	return filepath.IsLocal(name) && filepath.Base(name) == name && name != "." && !strings.ContainsAny(name, "/\\:")
 }
 
 func checkPackageDigest(want, actual string) error {
@@ -279,7 +223,7 @@ func (j installJob) getPeerPackage(p *peer.PairedPeerInfo) (string, func(), erro
 		return "", nil, err
 	}
 	file := filepath.Join(dir, "portable.zip")
-	j.progress("lan_peer", StatusDownloading, 20, "正在接收对方确认的绿色软件版本 "+j.version)
+	j.progress("lan_peer", StatusDownloading, 20, "正在接收对方确认的便携软件版本 "+j.version)
 	if _, err := j.saveResponse(resp, file); err != nil {
 		cleanup()
 		return "", nil, err
@@ -372,6 +316,14 @@ func safeFileName(s string) string {
 		return "app"
 	}
 	return name
+}
+
+// PortableInstallDirectory returns the destination used for a new portable app.
+func PortableInstallDirectory(root, displayName string) string {
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, safeFileName(displayName))
 }
 
 func outputExcerpt(out []byte) string {

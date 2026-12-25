@@ -44,3 +44,34 @@ func TestApplyKnownOfficialSource(t *testing.T) {
 		t.Fatalf("expected WinRAR -> RARLab.WinRAR, got %+v", rar)
 	}
 }
+
+func TestSnapshotCleanupUsesExistingEvidence(t *testing.T) {
+	for _, tc := range [][2]string{
+		{"A安装包", "v2aky_windows_4.1.8.exe"},
+		{"DoubaoImeSettings", "DoubaoImeSettings.exe"},
+		{"Doubao Link Router", ""},
+		{"Git CMD", "git-cmd.exe"},
+		{"HP Printer Driver", ""},
+		{"打印机驱动", ""},
+	} {
+		if !IsFilteredNoiseEntry(tc[0], tc[1]) {
+			t.Errorf("old inventory still contains %q", tc[0])
+		}
+	}
+	if IsFilteredNoiseEntry("豆包", "Doubao.exe") || IsFilteredNoiseEntry("Git", "git.exe") || IsFilteredNoiseEntry("豆包输入法", "") {
+		t.Fatal("an independently installed app was treated as noise")
+	}
+	registry := model.AppEntry{
+		DisplayName: "看图王 - 2345", PEProductName: "2345看图王", Publisher: "2345移动科技", Version: "v13.7", ExeName: "2345PicViewer.exe",
+		InstallPath: `%PROGRAMFILES%\2345Pic`, DiscoverySource: "registry",
+	}
+	background := registry
+	background.DisplayName, background.ExeName, background.Version, background.DiscoverySource = "2345看图王", "2345PdfEditor.exe", "13.7.0.0", "muicache"
+	if !IsDuplicateSnapshotEntry(registry, background) {
+		t.Fatal("snapshot components at the same install location were retained as duplicate apps")
+	}
+	background.InstallPath = `D:\Other\2345Pic`
+	if IsDuplicateSnapshotEntry(registry, background) {
+		t.Fatal("independent install locations were merged")
+	}
+}

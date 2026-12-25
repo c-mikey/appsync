@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/netutil"
 	"github.com/appsync-project/appsync/internal/peer"
 )
 
@@ -27,15 +28,7 @@ func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 		if !j.sourceCanAutoInstall() {
 			return installResult{status: StatusUnverified, message: "GitHub 来源尚未确认或已被锁定"}
 		}
-		release, err := j.resolveRelease()
-		if err != nil {
-			return installationIssue(err)
-		}
-		asset := bestMacAsset(release.Assets, runtime.GOARCH, j.targetDir != "")
-		if asset.Name == "" {
-			return installationIssue(&manualPackageError{reason: "该版本没有匹配当前 macOS 架构的安装包", page: release.HTMLURL})
-		}
-		file, cleanup, err := j.getReleasePackage(release, asset)
+		file, cleanup, err := j.getConfirmedGitHubPackage()
 		if err != nil {
 			return installationIssue(err)
 		}
@@ -103,17 +96,12 @@ func (j installJob) installMacReleasePackage(file string, cleanup func()) instal
 		}
 	}()
 	const channel = "github_release"
-	switch strings.ToLower(filepath.Ext(file)) {
-	case ".zip":
+	switch j.githubPackage.Kind {
+	case GitHubPackagePortable:
 		return j.installBundleArchive(channel, file, false)
-	case ".dmg":
-		result := j.installDMG(file)
-		if result.status != StatusFailed || j.ctx.Err() != nil {
-			return result
-		}
-		retain = true
-		return j.openMacInstaller(file, result.message)
-	case ".pkg":
+	case GitHubPackageDiskImage:
+		return j.installDMG(file)
+	case GitHubPackageInstaller:
 		if j.targetDir != "" {
 			return installResult{status: StatusUnverified, message: "所选版本需要手动使用 macOS 安装向导，无法自动替换当前入口"}
 		}
@@ -121,6 +109,10 @@ func (j installJob) installMacReleasePackage(file string, cleanup func()) instal
 		return j.openMacInstaller(file, "安装包 SHA-256 已核验")
 	}
 	return failedInstallation(errors.New("不支持的 macOS 安装包类型"))
+}
+
+func platformReleaseAsset(assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
+	return bestMacAsset(assets, arch, portableOnly)
 }
 
 func (j installJob) openMacInstaller(file, note string) installResult {

@@ -16,6 +16,7 @@ import (
 
 // GitHubAsset 表示 GitHub Release 下的单个可下载附件
 type GitHubAsset struct {
+	ID                 int64  `json:"id"`
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Size               int64  `json:"size"`
@@ -24,6 +25,7 @@ type GitHubAsset struct {
 
 // GitHubRelease 表示解析得到的 GitHub 最新正式版信息
 type GitHubRelease struct {
+	ID      int64         `json:"id"`
 	TagName string        `json:"tag_name"`
 	HTMLURL string        `json:"html_url"`
 	Assets  []GitHubAsset `json:"assets"`
@@ -31,6 +33,8 @@ type GitHubRelease struct {
 
 var expandedAssetHrefRe = regexp.MustCompile(`href="(/[^"]+/releases/download/[^"]+)"`)
 var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
+
+var ErrGitHubReleaseNotFound = errors.New("GitHub 未发布此版本标签")
 
 // ResolveGitHubLatestRelease 解析任意 GitHub 仓库的最新正式版及全部附件列表：
 // 1. 优先尝试 api.github.com（若携带 Token 或未限流，信息最全）；
@@ -81,21 +85,37 @@ func resolveViaGitHubAPI(ctx context.Context, client *http.Client, repo, ghToken
 // substituting the repository's current latest release.
 func ResolveGitHubTaggedRelease(ctx context.Context, repo, ghToken, tag string) (*GitHubRelease, error) {
 	repo = strings.TrimSpace(repo)
-	if !githubRepoRe.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") || tag == "" || strings.ContainsAny(tag, "/\\?#") {
+	if !githubRepoRe.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") ||
+		tag == "" || tag == "." || tag == ".." || strings.ContainsAny(tag, "/\\?#") {
 		return nil, errors.New("无效的 GitHub 仓库或版本标签")
 	}
 	var lastErr error
 	for _, candidate := range AttemptClients(12 * time.Second) {
-		release, err := resolveViaGitHubAPIPath(ctx, candidate.Client, repo, ghToken, "tags/"+url.PathEscape(tag))
+		release, err := resolveGitHubExactTag(ctx, candidate.Client, repo, ghToken, tag)
 		if err == nil {
 			return release, nil
 		}
 		lastErr = err
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, ErrGitHubReleaseNotFound) {
 			break
 		}
 	}
 	return nil, lastErr
+}
+
+func resolveGitHubExactTag(ctx context.Context, client *http.Client, repo, ghToken, tag string) (*GitHubRelease, error) {
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	release, err := resolveViaGitHubAPIPath(ctx, &noRedirect, repo, ghToken, "tags/"+url.PathEscape(tag))
+	if err != nil {
+		return nil, err
+	}
+	if release.TagName != tag {
+		return nil, fmt.Errorf("GitHub 返回的发布标签 %q 与请求的 %q 不符", release.TagName, tag)
+	}
+	return release, nil
 }
 
 func resolveViaGitHubAPIPath(ctx context.Context, client *http.Client, repo, ghToken, releasePath string) (*GitHubRelease, error) {
@@ -115,7 +135,10 @@ func resolveViaGitHubAPIPath(ctx context.Context, client *http.Client, repo, ghT
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode == http.StatusNotFound && strings.HasPrefix(releasePath, "tags/") {
+		return nil, ErrGitHubReleaseNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
 	}
 

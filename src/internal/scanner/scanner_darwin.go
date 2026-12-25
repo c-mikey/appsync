@@ -35,13 +35,13 @@ type LocalAppMeta struct {
 }
 
 // ScanLocalMachine 执行纯本地离线扫描（/Applications + ~/Applications + Homebrew Cask + Mac App Store）
-func ScanLocalMachine(ctx context.Context, machineID, machineName string, portableDirs []string) model.ScanResult {
-	res, _ := ScanLocalMachineWithMeta(ctx, machineID, machineName, portableDirs)
+func ScanLocalMachine(ctx context.Context, machineID, machineName string, portableDirs []string, managedPortableRoots ...string) model.ScanResult {
+	res, _ := ScanLocalMachineWithMeta(ctx, machineID, machineName, portableDirs, managedPortableRoots...)
 	return res
 }
 
 // ScanLocalMachineWithMeta 扫描本机 macOS 应用并生成脱敏清单与卸载元数据
-func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string, portableDirs []string) (model.ScanResult, map[string]LocalAppMeta) {
+func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string, portableDirs []string, managedPortableRoots ...string) (model.ScanResult, map[string]LocalAppMeta) {
 	start := time.Now()
 	now := model.NowRFC3339()
 
@@ -50,6 +50,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		searchDirs = append(searchDirs, filepath.Join(home, "Applications"))
 	}
 	searchDirs = append(searchDirs, portableDirs...)
+	searchDirs = append(searchDirs, managedPortableRoots...)
 
 	caskByAppName := scanHomebrewCasks()
 	seenBundle := make(map[string]bool)

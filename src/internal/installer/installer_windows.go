@@ -1,9 +1,9 @@
 package installer
 
 import (
-	"archive/zip"
 	"context"
 	"debug/pe"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,9 +13,11 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"github.com/appsync-project/appsync/internal/netutil"
 	"github.com/appsync-project/appsync/internal/peer"
+	"golang.org/x/sys/windows"
 )
 
 func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
@@ -28,23 +30,18 @@ func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 		if !j.sourceCanAutoInstall() {
 			return installResult{status: StatusUnverified, message: "GitHub 来源尚未确认或已被锁定"}
 		}
-		release, err := j.resolveRelease()
-		if err != nil {
-			return installationIssue(err)
-		}
-		asset := bestWindowsAsset(release.Assets, runtime.GOARCH, j.targetDir != "")
-		if asset.Name == "" {
-			return installationIssue(&manualPackageError{reason: "该版本没有匹配当前 Windows 架构的附件", page: release.HTMLURL})
-		}
-		file, cleanup, err := j.getReleasePackage(release, asset)
+		file, cleanup, err := j.getConfirmedGitHubPackage()
 		if err != nil {
 			return installationIssue(err)
 		}
 		defer cleanup()
-		if strings.EqualFold(filepath.Ext(file), ".zip") {
-			return j.installArchive("github_release", file, true)
+		switch j.githubPackage.Kind {
+		case GitHubPackagePortable:
+			return j.installArchive("github_release", file)
+		case GitHubPackageInstaller:
+			return j.runInstaller("github_release", file)
 		}
-		return j.runInstaller("github_release", file)
+		return failedInstallation(errors.New("所选附件类型不适用于 Windows"))
 	case "winget":
 		if !j.sourceCanAutoInstall() || j.targetDir != "" {
 			return installResult{status: StatusUnverified, message: "无法按当前方案通过 Winget 覆盖原入口"}
@@ -58,7 +55,7 @@ func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 }
 
 func (j installJob) installPeerArchive(file string) installResult {
-	return j.installArchive("lan_peer", file, false)
+	return j.installArchive("lan_peer", file)
 }
 
 func (j installJob) restoreVault() installResult {
@@ -70,44 +67,82 @@ func (j installJob) restoreVault() installResult {
 	if !strings.EqualFold(filepath.Ext(file), ".zip") {
 		return installResult{status: StatusUnverified, message: "私有备份的附件类型需要手动确认"}
 	}
-	return j.installArchive("private_vault", file, false)
+	return j.installArchive("private_vault", file)
 }
 
 var windowPackageID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 
 func (j installJob) installWinget() installResult {
 	id := strings.TrimSpace(j.app.Source.WingetID)
-	if !windowPackageID.MatchString(id) || (j.version != "" && !windowPackageID.MatchString(j.version)) {
-		return failedInstallation(errors.New("Winget 软件包标识或所选版本无效"))
+	args, err := wingetInstallArgs(id, j.version)
+	if err != nil {
+		return failedInstallation(err)
 	}
-	args := []string{"install", "--id", id, "--exact", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"}
-	if j.version != "" {
-		args = append(args, "--version", j.version)
-	}
-	j.progress("winget", StatusInstalling, 45, "正在通过 Winget 安装 "+id)
+	j.progress("winget", StatusInstalling, 45, "请在 WinGet 窗口中查看许可并完成安装")
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
-	// A package manager can launch its own elevated installer. Keep this
-	// batch exclusively active until the manager returns.
-	cmd := exec.Command("winget", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return failedInstallation(fmt.Errorf("Winget 安装失败：%w（%s）", err, outputExcerpt(out)))
+	if err := runWinGetConsole(j.ctx, args); err != nil {
+		return failedInstallation(fmt.Errorf("WinGet 未完成安装：%w", err))
 	}
-	return completedInstallation("Winget 安装程序已结束")
+	return completedInstallation("WinGet 安装程序已结束")
 }
 
-func (j installJob) installArchive(channel, file string, allowInstaller bool) installResult {
+func wingetInstallArgs(id, version string) ([]string, error) {
+	if !windowPackageID.MatchString(id) || !windowPackageID.MatchString(version) {
+		return nil, errors.New("WinGet 软件包标识或所选版本无效")
+	}
+	return []string{"install", "--id", id, "--exact", "--version", version, "--interactive"}, nil
+}
+
+func runWinGetConsole(ctx context.Context, args []string) error {
+	exe, err := exec.LookPath("winget.exe")
+	if err != nil {
+		return err
+	}
+	path, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	commandLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{exe}, args...)))
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A new console supplies WinGet with interactive input and output.
+	// Wait for WinGet and its installer to finish before releasing the batch.
+	var process windows.ProcessInformation
+	startup := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	if err := windows.CreateProcess(path, commandLine, nil, nil, false, windows.CREATE_NEW_CONSOLE, nil, nil, &startup, &process); err != nil {
+		return err
+	}
+	defer windows.CloseHandle(process.Process)
+	windows.CloseHandle(process.Thread)
+	if _, err := windows.WaitForSingleObject(process.Process, windows.INFINITE); err != nil {
+		return err
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(process.Process, &code); err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("退出码 0x%08X", code)
+	}
+	return nil
+}
+
+func (j installJob) installArchive(channel, file string) installResult {
 	if j.root == "" && j.targetDir == "" {
-		return failedInstallation(errors.New("未配置绿色软件目录"))
+		return failedInstallation(errors.New("未配置便携软件目录"))
 	}
 	dest := j.targetDir
 	if dest == "" {
-		dest = filepath.Join(j.root, safeFileName(j.app.DisplayName))
+		dest = PortableInstallDirectory(j.root, j.app.DisplayName)
 	}
 	if !filepath.IsAbs(dest) || filepath.Dir(dest) == dest {
-		return failedInstallation(errors.New("无效的绿色软件目标目录"))
+		return failedInstallation(errors.New("无效的便携软件目标目录"))
 	}
 	if j.targetDir != "" {
 		if current, err := os.Lstat(dest); err != nil || !current.IsDir() || current.Mode()&os.ModeSymlink != 0 {
@@ -130,10 +165,7 @@ func (j installJob) installArchive(channel, file string, allowInstaller bool) in
 	if err := unpackArchive(j.ctx, file, unpacked); err != nil {
 		return failedInstallation(err)
 	}
-	if setup := detectInstallerInsideZip(file); allowInstaller && setup != "" {
-		return j.runInstaller(channel, filepath.Join(unpacked, filepath.FromSlash(setup)))
-	}
-	payload, entry, err := locatePortablePayload(unpacked, j.app.ExeName, j.app.DisplayName)
+	payload, entry, err := locatePortablePayload(unpacked, j.app.ExeName, j.app.DisplayName, channel == "github_release")
 	if err != nil {
 		return failedInstallation(err)
 	}
@@ -149,6 +181,9 @@ func (j installJob) installArchive(channel, file string, allowInstaller bool) in
 			return failedInstallation(fmt.Errorf("暂存旧版数据失败: %w", err))
 		}
 	}
+	if err := writePortableMarker(payload, entry); err != nil {
+		return failedInstallation(fmt.Errorf("无法记录便携软件的程序入口：%w", err))
+	}
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
@@ -156,12 +191,22 @@ func (j installJob) installArchive(channel, file string, allowInstaller bool) in
 		return failedInstallation(err)
 	}
 	j.change(func(task *InstallTask) { task.TargetPath = filepath.Join(dest, entry) })
-	return completedInstallation("绿色软件文件已部署")
+	return completedInstallation("便携软件文件已部署")
+}
+
+func writePortableMarker(dir, entry string) error {
+	data, err := json.Marshal(struct {
+		Entry string `json:"entry"`
+	}{Entry: entry})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, ".appsync-portable.json"), append(data, '\n'), 0o644)
 }
 
 func (j installJob) runInstaller(channel, setup string) installResult {
 	if j.targetDir != "" {
-		return installResult{status: StatusUnverified, message: "所选版本是标准安装包，无法替换当前绿色软件的原入口"}
+		return installResult{status: StatusUnverified, message: "所选版本是标准安装包，无法替换当前便携软件的原入口"}
 	}
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
@@ -175,36 +220,7 @@ func (j installJob) runInstaller(channel, setup string) installResult {
 
 var installerName = regexp.MustCompile(`(?i)(^|[._ -])(setup|installer|install)([._ -]|$)`)
 
-func detectInstallerInsideZip(file string) string {
-	reader, err := zip.OpenReader(file)
-	if err != nil {
-		return ""
-	}
-	defer reader.Close()
-	var candidates []string
-	var executables int
-	for _, entry := range reader.File {
-		if !entry.Mode().IsRegular() {
-			continue
-		}
-		name := filepath.Base(entry.Name)
-		switch strings.ToLower(filepath.Ext(name)) {
-		case ".msi":
-			candidates = append(candidates, entry.Name)
-		case ".exe":
-			executables++
-			if installerName.MatchString(strings.TrimSuffix(name, filepath.Ext(name))) {
-				candidates = append(candidates, entry.Name)
-			}
-		}
-	}
-	if len(candidates) == 1 && (strings.EqualFold(filepath.Ext(candidates[0]), ".msi") || executables == 1) {
-		return candidates[0]
-	}
-	return ""
-}
-
-func locatePortablePayload(unpacked, exeName, displayName string) (string, string, error) {
+func locatePortablePayload(unpacked, exeName, displayName string, requireKnownEntry bool) (string, string, error) {
 	dir := unpacked
 	for {
 		items, err := os.ReadDir(dir)
@@ -225,7 +241,7 @@ func locatePortablePayload(unpacked, exeName, displayName string) (string, strin
 				return dir, name, verifyWindowsExecutable(filepath.Join(dir, name))
 			}
 		}
-		if len(exes) == 1 {
+		if len(exes) == 1 && !requireKnownEntry {
 			return dir, exes[0], verifyWindowsExecutable(filepath.Join(dir, exes[0]))
 		}
 		if len(exes) != 0 || len(folders) != 1 {
@@ -263,9 +279,9 @@ func launchInstallerAndWait(ctx context.Context, setup string) error {
 $ErrorActionPreference = 'Stop'
 $file = $env:APPSYNC_INST_FILE
 if ([IO.Path]::GetExtension($file) -ieq '.msi') {
-  $p = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\msiexec.exe') -ArgumentList ('/i "' + $file + '"') -Wait -PassThru
+  $p = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\msiexec.exe') -ArgumentList ('/i "' + $file + '" /qf') -WindowStyle Normal -Wait -PassThru
 } else {
-  $p = Start-Process -FilePath $file -Wait -PassThru
+  $p = Start-Process -FilePath $file -WindowStyle Normal -Wait -PassThru
 }
 if ($null -eq $p) { exit 1 }
 if ($p.ExitCode -in 1641, 3010) { exit 0 }
@@ -310,10 +326,11 @@ func bestWindowsAsset(assets []netutil.GitHubAsset, arch string, portable bool) 
 	for _, asset := range assets {
 		name := strings.ToLower(asset.Name)
 		ext := filepath.Ext(name)
-		if (ext != ".exe" && ext != ".msi" && ext != ".zip") || hasAny(name, "darwin", "macos", "linux", "appimage", "symbols", "checksums", "debug", "sourcecode") {
+		if (ext != ".exe" && ext != ".msi" && ext != ".zip") || hasAny(name, "darwin", "macos", "osx", "linux", "appimage", "symbols", "checksums", "debug", "sourcecode") || hasPlatformToken(name, "mac") {
 			continue
 		}
-		if portable && ext != ".zip" {
+		installer := hasAny(name, "setup", "installer") || hasPlatformToken(name, "install")
+		if (portable && ext != ".zip") || (ext == ".zip" && installer) || (ext == ".exe" && !installer) {
 			continue
 		}
 		score := 10
@@ -349,4 +366,8 @@ func bestWindowsAsset(assets []netutil.GitHubAsset, arch string, portable bool) 
 		}
 	}
 	return best
+}
+
+func platformReleaseAsset(assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
+	return bestWindowsAsset(assets, arch, portableOnly)
 }

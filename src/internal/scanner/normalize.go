@@ -1,9 +1,12 @@
 package scanner
 
 import (
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/appsync-project/appsync/internal/model"
 )
 
 var (
@@ -129,7 +132,12 @@ func IsMachineUpdaterURL(raw string) bool {
 	return false
 }
 
-var crossPlatformUninstallerNameRe = regexp.MustCompile(`(?i)^(卸载|移除|删除|修复|uninstall\s+|remove\s+|repair\s+)|(卸载程序|仅用做移除|仅用于移除|driver\s*package\s*installer|\bdpinst\b)`)
+var (
+	crossPlatformUninstallerNameRe = regexp.MustCompile(`(?i)^(卸载|移除|删除|修复|uninstall\s+|remove\s+|repair\s+)|(卸载程序|仅用做移除|仅用于移除|driver\s*package\s*installer|\bdpinst\b)`)
+	printingDriverRE               = regexp.MustCompile(`(?i)\b(?:printer|printing|print|scanner)\s+drivers?\b|打印(?:机)?驱动|扫描仪驱动`)
+	numericVersion                 = regexp.MustCompile(`(?i)^v?\d+(?:\.\d+)*$`)
+	versionedAppDir                = regexp.MustCompile(`(?i)^app-v?\d+(?:\.\d+)+[a-z0-9.+-]*$`)
+)
 
 // IsFilteredNoiseEntry 跨平台判断某条目是否为卸载控件、驱动安装器或 AppSync 自身（用于在对比旧版远端快照时过滤脏条目）
 func IsFilteredNoiseEntry(displayName, exeName string) bool {
@@ -141,5 +149,76 @@ func IsFilteredNoiseEntry(displayName, exeName string) bool {
 	if exe == "uninst.exe" || exe == "uninstall.exe" || strings.HasPrefix(exe, "unins0") || strings.HasPrefix(exe, "dpinst") {
 		return true
 	}
-	return crossPlatformUninstallerNameRe.MatchString(name)
+	if isDoubaoComponent(CanonicalAppKey(name)) || isDoubaoComponent(CanonicalAppKey(strings.TrimSuffix(exe, ".exe"))) {
+		return true
+	}
+	switch CanonicalAppKey(name) {
+	case "a安装包", "安装包", "软件安装包":
+		return true
+	case "gitcmd", "gitgui", "gitbash":
+		return exe == "" || exe == "git-cmd.exe" || exe == "git-gui.exe" || exe == "git-bash.exe"
+	}
+	return crossPlatformUninstallerNameRe.MatchString(name) || printingDriverRE.MatchString(name)
+}
+
+func isDoubaoComponent(key string) bool {
+	switch key {
+	case "doubaoimesettings", "doubaoimeassist", "doubaolinkrouter":
+		return true
+	}
+	return false
+}
+
+func comparableVersion(version string) string {
+	version = strings.ToLower(NormalizeVersion(version))
+	if numericVersion.MatchString(version) {
+		version = strings.TrimPrefix(version, "v")
+		for strings.HasSuffix(version, ".0") {
+			version = strings.TrimSuffix(version, ".0")
+		}
+	}
+	return version
+}
+
+// IsDuplicateSnapshotEntry recognizes aliases of an installation in a desensitized manifest.
+func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
+	if a.InstallKind == model.InstallKindMSIX || b.InstallKind == model.InstallKindMSIX {
+		return a.Source.MSIXFamily != "" && !strings.EqualFold(a.Source.MSIXFamily, "msix_alias") &&
+			strings.EqualFold(a.Source.MSIXFamily, b.Source.MSIXFamily)
+	}
+	if a.InstallPath == "" || b.InstallPath == "" || a.Version == "" || b.Version == "" ||
+		comparableVersion(a.Version) != comparableVersion(b.Version) {
+		return false
+	}
+	if a.Publisher != "" && b.Publisher != "" && !strings.EqualFold(a.Publisher, b.Publisher) {
+		return false
+	}
+	nameA, nameB := CanonicalAppKey(a.DisplayName), CanonicalAppKey(b.DisplayName)
+	productA, productB := CanonicalAppKey(a.PEProductName), CanonicalAppKey(b.PEProductName)
+	sameProduct := productA != "" && productA == productB
+	dirA := path.Clean(strings.ToLower(strings.ReplaceAll(a.InstallPath, `\`, `/`)))
+	dirB := path.Clean(strings.ToLower(strings.ReplaceAll(b.InstallPath, `\`, `/`)))
+	root := func(dir string) string {
+		if versionedAppDir.MatchString(path.Base(dir)) {
+			return path.Dir(dir)
+		}
+		if parent := path.Dir(dir); path.Base(parent) == "versions" && numericVersion.MatchString(path.Base(dir)) {
+			return path.Dir(parent)
+		}
+		return dir
+	}
+	rootA, rootB := root(dirA), root(dirB)
+	linkedLocation := dirA == dirB || (rootA == rootB && (dirA == rootA || dirB == rootB))
+	if a.ExeName != "" && strings.EqualFold(a.ExeName, b.ExeName) && linkedLocation && (sameProduct || (nameA != "" && nameA == nameB)) {
+		return true
+	}
+	if !sameProduct || dirA != dirB || a.Publisher == "" || b.Publisher == "" {
+		return false
+	}
+	background := func(app model.AppEntry, name, product string) bool {
+		return app.DiscoverySource == "muicache" || app.DiscoverySource == "portable_dir" ||
+			(app.DiscoverySource == "shortcut" && name == product)
+	}
+	return (a.DiscoverySource == "registry" && background(b, nameB, productB)) ||
+		(b.DiscoverySource == "registry" && background(a, nameA, productA))
 }

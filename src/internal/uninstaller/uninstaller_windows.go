@@ -57,7 +57,7 @@ type UninstallPlan struct {
 	UninstallCmd    string            `json:"uninstallCmd,omitempty"`
 	InstallDir      string            `json:"installDir,omitempty"`
 	MSIXFamily      string            `json:"msixFamily,omitempty"`
-	RecommendedFlow string            `json:"recommendedFlow"` // standard_then_scan | msix_then_scan | portable_direct_scan
+	RecommendedFlow string            `json:"recommendedFlow"`
 }
 
 // StandardUninstallResult 第一步标准卸载执行结果
@@ -113,30 +113,44 @@ var forbiddenGenericTokens = map[string]bool{
 // BuildPlan 生成卸载弹窗初始方案
 func BuildPlan(meta scanner.LocalAppMeta) UninstallPlan {
 	plan := UninstallPlan{
-		AppID:          meta.AppID,
-		DisplayName:    meta.DisplayName,
-		InstallKind:    meta.InstallKind,
-		HasUninstaller: strings.TrimSpace(meta.UninstallString) != "",
-		UninstallCmd:   meta.UninstallString,
-		InstallDir:     meta.RawInstallDir,
-		MSIXFamily:     meta.MSIXFamily,
+		AppID:           meta.AppID,
+		DisplayName:     meta.DisplayName,
+		InstallKind:     meta.InstallKind,
+		RecommendedFlow: "unavailable",
 	}
 	switch {
-	case meta.InstallKind == model.InstallKindMSIX && meta.MSIXFamily != "":
-		plan.RecommendedFlow = "msix_then_scan"
-		plan.HasUninstaller = true
-	case plan.HasUninstaller:
+	case meta.InstallKind == model.InstallKindMSIX:
+		if isRemovableMSIXFamily(meta.MSIXFamily) {
+			plan.MSIXFamily = meta.MSIXFamily
+			plan.HasUninstaller = true
+			plan.RecommendedFlow = "msix_only"
+		}
+	case CanScanLeftovers(meta):
+		plan.HasUninstaller = strings.TrimSpace(meta.UninstallString) != ""
+		plan.UninstallCmd, plan.InstallDir = meta.UninstallString, meta.RawInstallDir
 		plan.RecommendedFlow = "standard_then_scan"
-	default:
-		plan.RecommendedFlow = "portable_direct_scan"
+		if !plan.HasUninstaller && meta.InstallKind == model.InstallKindPortable {
+			plan.RecommendedFlow = "portable_direct_scan"
+		}
 	}
 	return plan
 }
 
+func CanScanLeftovers(meta scanner.LocalAppMeta) bool {
+	switch meta.InstallKind {
+	case model.InstallKindInstaller, model.InstallKindPortable:
+		return true
+	}
+	return false
+}
+
 // RunStandardUninstall 第一步：调用官方卸载程序或 Remove-AppxPackage（等待用户完成标准卸载）
 func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) StandardUninstallResult {
-	if meta.InstallKind == model.InstallKindMSIX && meta.MSIXFamily != "" {
+	if meta.InstallKind == model.InstallKindMSIX {
 		return runMSIXUninstall(ctx, meta.MSIXFamily)
+	}
+	if !CanScanLeftovers(meta) {
+		return StandardUninstallResult{Message: "尚未确认软件的安装方式，无法执行卸载"}
 	}
 	cmdStr := strings.TrimSpace(meta.UninstallString)
 	if cmdStr == "" {
@@ -197,45 +211,11 @@ exit $p.ExitCode
 	}
 }
 
-func runMSIXUninstall(ctx context.Context, family string) StandardUninstallResult {
-	// 从 claude_pzs8sxrjxfjjc 提取前缀用于安全匹配
-	prefix := family
-	if idx := strings.LastIndex(family, "_"); idx > 0 {
-		prefix = family[:idx]
-	}
-	ps := `
-$fam = $env:APPSYNC_MSIX_FAM
-$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -ieq $fam -or $_.Name -ieq $env:APPSYNC_MSIX_PREFIX } | Select-Object -First 1
-if (-not $pkg) {
-  Write-Output "NOT_FOUND"
-  exit 0
-}
-Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
-Write-Output "REMOVED:$($pkg.PackageFullName)"
-`
-	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Env = append(os.Environ(),
-		"APPSYNC_MSIX_FAM="+family,
-		"APPSYNC_MSIX_PREFIX="+prefix,
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return StandardUninstallResult{
-			Success: false,
-			Message: "MSIX 卸载失败：" + strings.TrimSpace(string(out)),
-		}
-	}
-	return StandardUninstallResult{
-		Success: true,
-		Message: "MSIX 应用卸载完成：" + strings.TrimSpace(string(out)),
-	}
-}
-
 // ScanLeftovers 第二步：Geek Uninstaller 风格深度残留扫描（文件目录 + AppData + 快捷方式 + 注册表）
 func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, userPortableRoots []string) LeftoverScanResult {
+	if !CanScanLeftovers(meta) {
+		return LeftoverScanResult{AppID: meta.AppID, DisplayName: meta.DisplayName, ScannedAt: model.NowRFC3339(), Items: []LeftoverItem{}}
+	}
 	start := time.Now()
 	protected := buildProtectedRoots(userPortableRoots)
 	items := make([]LeftoverItem, 0, 16)

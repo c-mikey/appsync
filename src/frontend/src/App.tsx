@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import appIconImg from "./assets/appicon.png";
 import { api } from "./api";
+import { InstallReviewModal, type InstallRequest } from "./components/InstallReviewModal";
 import { ActionReview, type Review } from "./components/ActionReview";
 import { batchSummary, canInstall, channelLabel, matchesFilter, statusNames, working, type Filter } from "./workflow";
 import { AppIcon } from "./components/AppIcon";
@@ -138,7 +139,7 @@ export default function App() {
   const deviceMenuRef = useRef<HTMLDivElement>(null);
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
   const [omniText, setOmniText] = useState("");
-  const [kindFilter, setKindFilter] = useState<"all" | "installer" | "portable" | "msix" | "upgradable">("all");
+  const [kindFilter, setKindFilter] = useState<"all" | "installer" | "portable" | "msix" | "unknown" | "upgradable">("all");
   const [syncFilter, setSyncFilter] = useState<Filter>("actionable");
   const [peerInput, setPeerInput] = useState("");
   const [comparing, setComparing] = useState(false);
@@ -164,6 +165,7 @@ export default function App() {
   const [machines, setMachines] = useState<MachineSummary[]>([]);
   const [selectedRemote, setSelectedRemote] = useState("");
   const [diff, setDiff] = useState<DiffResult | null>(null);
+  const [installRequest, setInstallRequest] = useState<InstallRequest | null>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [installBatch, setInstallBatch] = useState<InstallBatchState | null>(null);
   const [showInstallModal, setShowInstallModal] = useState(false);
@@ -223,7 +225,17 @@ export default function App() {
       }
     };
     document.addEventListener("mousedown", onDocDown);
-    return () => document.removeEventListener("mousedown", onDocDown);
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDeviceMenuOpen(false);
+        deviceMenuRef.current?.querySelector("button")?.focus();
+      }
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      document.removeEventListener("keydown", onEscape);
+    };
   }, [deviceMenuOpen]);
 
   useEffect(() => {
@@ -666,61 +678,34 @@ export default function App() {
   function handleUpgradeLocal(app: AppEntry) {
     const update = updatesRes?.results?.[app.appId];
     if (!update?.hasUpdate || app.customLocked || app.locationUnavailable) return;
-    setReview({
-      title: "升级「" + app.displayName + "」",
-      details: "本机 " + (app.version || "未知") + " → 目标 " + update.latestVersion +
-        "\nGitHub · " + app.source.githubRepo + "\n安装位置 · " +
-        (app.installPath || "由安装程序选择") + "\n请保存工作并退出该软件，再开始升级。",
-      confirm: "开始升级",
-      execute: async () => { await runLocalUpgrade(app); },
-    });
-  }
-
-  async function runLocalUpgrade(app: AppEntry) {
-    if (installBatch?.running) {
-      setShowInstallModal(true);
-      const already = installBatch.tasks.find((t) => t.appId === app.appId);
-      if (!already) {
-        const curName = installBatch.tasks[0]?.displayName || "其他软件";
-        showToast("ok", `正在处理「${curName}」，已为你打开实时进度`);
-      }
-      return;
-    }
-    try {
-      const st = await api.upgradeLocalApp(app.appId);
-      setInstallBatch(st);
-      setShowInstallModal(true);
-    } catch (e: unknown) {
-      const msg = formatErr(e);
-      if (msg.includes("正在运行")) {
-        try {
-          const cur = await api.getInstallBatchState();
-          setInstallBatch(cur);
-          setShowInstallModal(true);
-        } catch {
-          // ignore
-        }
-      }
-      showToast("err", msg);
-    }
+    if (installBatch?.running) { setShowInstallModal(true); return; }
+    setInstallRequest({ machine: "", ids: [app.appId], title: "升级「" + app.displayName + "」", isCurrent: () => true });
   }
 
   function reviewInstall(items: DiffItem[]) {
     if (!selectedRemote || !items.length) return;
     if (installBatch?.running) { setShowInstallModal(true); return; }
-    const id = selectedRemote;
+    const machine = selectedRemote;
     const request = compareID.current;
-    setReview({
+    setInstallRequest({
+      machine, ids: items.map(i => i.appId),
       title: "从「" + (diff?.remoteMachineName || "对方电脑") + "」补装到本机",
-      details: "请核对软件、来源与版本。自动安装按目标版本执行，网页下载需手动选择版本。安装程序可能请求系统授权。",
-      confirm: "开始处理",
-      items,
-      execute: async (chosen) => {
-        if (request !== compareID.current || selectedID.current !== id) throw new Error("清单已更新，请重新选择");
-        const st = await api.startBatchInstall(id, chosen.map(x => x.appId));
-        setInstallBatch(st);
-        setShowInstallModal(true);
-      },
+      isCurrent: () => request === compareID.current && selectedID.current === machine,
+    });
+  }
+
+  function explainBlocked(item: DiffItem) {
+    const app = item.remoteApp;
+    const identity = [app?.publisher, app?.exeName, app?.version].filter(Boolean).join(" · ");
+    const help = selectedRemote === "demo-office-pc" ? "请先配对自己的电脑。"
+      : app?.installKind === "msix" ? "Windows 打包应用需要从商店或发布者重新获取，包名不能直接用于下载。"
+      : item.localApp ? "请查看本机的软件详情，核对版本和安装方式。"
+      : "对方发来的是软件清单，未包含安装文件。可在对方电脑打开「我的软件」，点击该软件补充下载地址，再刷新对比。";
+    setReview({
+      title: item.displayName + " · 如何处理",
+      details: [identity, item.installBlockedReason, help].filter(Boolean).join("\n\n"),
+      confirm: item.localApp ? "查看本机详情" : "知道了",
+      execute: async () => { if (item.localApp) setQuickLookAppId(item.localApp.appId); },
     });
   }
 
@@ -949,7 +934,11 @@ export default function App() {
     [machines, selectedRemote]
   );
 
-  const actionableDiffItems = useMemo(() => (diff?.items || []).filter(canInstall), [diff]);
+  const pendingCount = diff ? diff.missingCount + diff.outdatedCount : 0;
+  const kinds = useMemo(() => new Set(scan?.manifest.apps.map(a => a.installKind)), [scan]);
+  useEffect(() => {
+    if (scan && kindFilter !== "all" && kindFilter !== "upgradable" && !kinds.has(kindFilter)) setKindFilter("all");
+  }, [scan, kinds, kindFilter]);
   const filteredDiffItems = useMemo(() =>
     (diff?.items || []).filter(item => matchesFilter(item, syncFilter, omniText)), [diff, syncFilter, omniText]);
   const visibleActions = filteredDiffItems.filter(canInstall);
@@ -982,7 +971,7 @@ export default function App() {
           if ((e.target as HTMLElement).closest(".wails-no-drag")) return;
           void handleToggleMaximize();
         }}
-        className={`wails-drag flex h-[54px] shrink-0 items-center justify-between border-b pr-3 ${
+        className={`wails-drag relative z-30 flex h-[54px] shrink-0 items-center justify-between border-b pr-3 ${
           isMac ? "pl-20" : "pl-5"
         }`}
         style={{
@@ -1028,6 +1017,8 @@ export default function App() {
             <>
               <button
                 type="button"
+                aria-expanded={deviceMenuOpen}
+                aria-controls={deviceMenuOpen ? "saved-devices" : undefined}
                 onClick={() => setDeviceMenuOpen((o) => !o)}
                 className="apple-press inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold transition"
                 style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
@@ -1047,6 +1038,8 @@ export default function App() {
 
               {deviceMenuOpen && (
                 <div
+                  id="saved-devices"
+                  style={{background:"var(--bg-surface)"}}
                   className="apple-glass animate-quicklook absolute left-1/2 top-[calc(100%+8px)] z-50 w-64 -translate-x-1/2 overflow-hidden rounded-[16px] p-1.5 shadow-xl"
                 >
                   <div
@@ -1227,7 +1220,7 @@ export default function App() {
       {/* Subtle Floating Toast (Supports up to 2 lines cleanly — never clips mid-sentence) */}
       {toast && (
         <div
-          className="apple-glass animate-quicklook fixed right-6 top-16 z-50 flex max-w-md items-start gap-2 rounded-[16px] px-4 py-2.5 text-xs font-medium leading-snug"
+          className="apple-glass animate-quicklook fixed right-6 top-16 z-[90] flex max-w-md items-start gap-2 rounded-[16px] px-4 py-2.5 text-xs font-medium leading-snug"
           style={{
             color: toast.type === "ok" ? "var(--ink-primary)" : "var(--danger)",
           }}
@@ -1260,7 +1253,7 @@ export default function App() {
               >
                 {(
                   [
-                    ["sync", "跨机对比", actionableDiffItems.length > 0 ? actionableDiffItems.length : undefined],
+                    ["sync", "跨机对比", pendingCount || undefined],
                     ["apps", "我的软件", scan?.summary.actuallyUsed],
                     ["watcher", "动态记账", undefined],
                   ] as const
@@ -1343,12 +1336,14 @@ export default function App() {
                     [
                       ["all", "全部"],
                       ["installer", "安装版"],
-                      ["portable", "绿色免安装"],
-                      ["msix", "Store"],
+                      ["portable", "便携版"],
+                      ["msix", isMac ? "App Store" : "Windows 打包应用"],
+                      ["unknown", "待确认"],
                     ] as const
-                  ).map(([k, label]) => (
+                  ).filter(([k]) => k === "all" || kinds.has(k)).map(([k, label]) => (
                     <button
                       key={k}
+                      aria-pressed={kindFilter === k}
                       onClick={() => setKindFilter(k)}
                       className="apple-press rounded-full px-3 py-1 font-medium"
                       style={{
@@ -1371,7 +1366,7 @@ export default function App() {
                         background: kindFilter === "upgradable" ? "var(--warn)" : "var(--warn-soft)",
                         color: kindFilter === "upgradable" ? "#fff" : "var(--warn)",
                       }}
-                      title="已检测到 GitHub 新版，点击筛选可升级软件"
+                      title="发现新版，点击核对当前系统的安装包"
                     >
                       <span
                         className="h-1.5 w-1.5 rounded-full"
@@ -1379,7 +1374,7 @@ export default function App() {
                           background: kindFilter === "upgradable" ? "#fff" : "var(--warn)",
                         }}
                       />
-                      可升级 {updatesRes.updatesFound}
+                      有新版 {updatesRes.updatesFound}
                     </button>
                   )}
 
@@ -1403,7 +1398,7 @@ export default function App() {
                       className="h-1.5 w-1.5 rounded-full"
                       style={{ background: onlyUsed ? "var(--accent)" : "var(--ink-muted)" }}
                     />
-                    仅看常用 · {filteredApps.length}
+                    {onlyUsed ? "仅看常用" : "显示全部"} · {filteredApps.length}
                   </button>
                 </div>
 
@@ -1660,11 +1655,14 @@ export default function App() {
                   <span className="truncate font-semibold">
                     {installBatch.running
                       ? `正在安装/升级：${installBatch.tasks.find(working)?.displayName || installBatch.tasks[0].displayName}`
-                      : batchSummary(installBatch)}
+                      : installBatch.total === 1 && installBatch.tasks[0].status === "done"
+                      ? [installBatch.tasks[0].displayName, installBatch.tasks[0].expectedVersion, "已安装并验证"].filter(Boolean).join(" ")
+                      : (installBatch.total === 1 ? installBatch.tasks[0].displayName + " · " : "") + batchSummary(installBatch)}
                   </span>
                   <span className="hidden truncate text-[11px] sm:inline" style={{ color: "var(--ink-secondary)" }}>
-                    {installBatch.tasks.find(working)?.message ||
-                      installBatch.tasks[0]?.message}
+                    {!installBatch.running && installBatch.total === 1 && installBatch.tasks[0].status === "done"
+                      ? "查看详情可定位软件"
+                      : installBatch.tasks.find(working)?.message || installBatch.tasks[0]?.message}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -1767,6 +1765,9 @@ export default function App() {
           {/* ============== VIEW A: 我的软件（清爽列表 / 精工画廊） ============== */}
           {stage === "apps" && (
             <div className="space-y-4">
+              {scan?.summary.storeScanError && <p role="status" className="my-2 text-xs" style={{color:"var(--warn)"}} title={scan.summary.storeScanError}>Windows 打包应用扫描未完成，请刷新软件列表重试。</p>}
+              {kindFilter === "unknown" && <p className="my-2 text-xs">找到了程序，但缺少安装记录或便携版凭据。暂不提供目录清理和原地升级。</p>}
+              {kindFilter === "msix" && !isMac && <p className="my-2 text-xs">由 Windows 管理的应用包（MSIX / AppX），可能来自 Microsoft Store 或发布者网站。</p>}
               {/* LIST MODE (iOS Inset Grouped List) */}
               {appsLayout === "list" && (
                 <div className="apple-surface overflow-hidden rounded-[16px]">
@@ -1780,7 +1781,7 @@ export default function App() {
                       : app.source.shareCode ? "网盘来源 · 提取码仅详情可见"
                       : app.source.githubRepo
                       ? `GitHub · ${app.source.githubRepo}`
-                      : app.publisher || app.signerSubject || (app.installKind === "portable" ? "绿色免安装" : "已安装");
+                      : app.publisher || app.signerSubject || (app.installKind === "portable" ? "便携版" : app.installKind === "unknown" ? "安装方式待确认" : "已安装");
 
                     return (
                       <div
@@ -1835,7 +1836,7 @@ export default function App() {
                               className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold"
                               style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
                             >
-                              升级 {upd.latestVersion}
+                              核对新版 {upd.latestVersion}
                             </button>
                           ) : app.customLocked ? (
                             <span className="text-[11px] font-medium" style={{ color: "var(--warn)" }}>
@@ -1862,14 +1863,19 @@ export default function App() {
                       </div>
                     );
                   })}
-                  {filteredApps.length === 0 && (
-                    <div className="py-16 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
-                      {scanning ? "正在扫描本机软件..." : "没有匹配的软件"}
-                    </div>
-                  )}
                 </div>
               )}
 
+              {filteredApps.length === 0 && (
+                <div className="py-16 text-center text-xs" style={{color:"var(--ink-muted)"}}>
+                  {scanning ? "正在扫描本机软件…" : "当前筛选下没有软件"}
+                  {!scanning && (onlyUsed || omniText || kindFilter !== "all") &&
+                    <button className="ml-2 font-semibold" style={{color:"var(--accent)"}} onClick={() => {
+                      if (onlyUsed) setOnlyUsed(false);
+                      else {setKindFilter("all");setOmniText("");}
+                    }}>{onlyUsed ? "取消仅看常用" : "清除筛选"}</button>}
+                </div>
+              )}
               {/* GALLERY GRID MODE (Apple Store Tactile Tiles) */}
               {appsLayout === "grid" && (
                 <div className="grid grid-cols-4 gap-3.5">
@@ -1896,7 +1902,7 @@ export default function App() {
                           className="mt-0.5 w-full truncate font-mono text-[11px]"
                           style={{ color: "var(--ink-muted)" }}
                         >
-                          {app.locationUnavailable ? "原位置失效" : app.version || (app.installKind === "portable" ? "绿色版" : "已安装")}
+                          {app.locationUnavailable ? "原位置失效" : app.version || (app.installKind === "portable" ? "便携版" : app.installKind === "unknown" ? "待确认" : "已安装")}
                         </div>
                       </button>
                     );
@@ -1934,7 +1940,7 @@ export default function App() {
                         className="apple-press shrink-0 rounded-full px-4 py-2 text-xs font-bold"
                         style={{ background: "var(--bg-surface)", color: "var(--ink-primary)" }}
                       >
-                        核对所选范围（{visibleActions.length}）
+                        核对可处理项（{visibleActions.length}）
                       </button>
                     )}
                   </div>
@@ -2009,7 +2015,9 @@ export default function App() {
                               </button>
                             ) : (
                               <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
-                                {it.installBlockedReason && ["missing_on_local", "outdated_local"].includes(it.status) ? "不可自动安装" : statusNames[it.status]}
+                                {it.installBlockedReason && ["missing_on_local", "outdated_local"].includes(it.status)
+                                  ? <button className="apple-press rounded-full px-3 py-1.5 font-medium" style={{color:"var(--accent)",background:"var(--accent-soft)"}} onClick={() => explainBlocked(it)}>查看原因</button>
+                                  : statusNames[it.status]}
                               </span>
                             )}
                           </div>
@@ -2202,6 +2210,13 @@ export default function App() {
         />
       )}
 
+      {installRequest && <InstallReviewModal request={installRequest} isMac={isMac}
+        close={() => setInstallRequest(null)} started={state => {
+          setInstallRequest(null);
+          setInstallBatch(state);
+          setShowInstallModal(true);
+          if (!state.running) void refreshAfterInstall();
+        }}/>}
       {review && <ActionReview review={review} isMac={isMac} close={() => setReview(null)} />}
 
       {showSelfUpdateModal && (
@@ -2220,11 +2235,13 @@ export default function App() {
         <InstallProgressModal
           initialState={installBatch}
           onCancel={handleCancelInstall}
-          onClose={(refreshed) => {
+          onClose={() => setShowInstallModal(false)}
+          onView={task => {
             setShowInstallModal(false);
-            if (refreshed && !installBatch.running) {
-              setInstallBatch(null);
-            }
+            setStage("apps");
+            setOnlyUsed(false);
+            setKindFilter("all");
+            setOmniText(task.displayName);
           }}
         />
       )}

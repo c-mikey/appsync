@@ -298,10 +298,57 @@ func (s *AppService) canPullPortable(remote model.MachineManifest) bool {
 	return ok && info.Durable && info.BaseURL != "" && info.AuthToken != ""
 }
 
+// Match legacy snapshots by multiple signals. Never override a user-specified source.
+func applyVerifiedSource(app *model.AppEntry) {
+	if app.CustomLocked || sourceIsManual(app.Source) || hasSource(app.Source) || sourceIsUnconfirmedAI(app.Source) {
+		return
+	}
+	eq := strings.EqualFold
+	var repo string
+	switch {
+	case eq(app.DisplayName, "Capwise") && eq(app.ExeName, "Capwise.exe") && eq(app.Publisher, "capwise") && (eq(app.PEProductName, "Cap") || eq(app.PEProductName, "Capwise")):
+		repo = "joeseesun/capwise"
+	case eq(app.DisplayName, "SubCast") && eq(app.ExeName, "subcast.exe") && eq(app.Publisher, "qiaomu") && eq(app.PEProductName, "SubCast"):
+		repo = "joeseesun/subcast"
+	default:
+		return
+	}
+	app.Source = model.SourceInfo{Kind: "github_release", GitHubRepo: repo, HomepageURL: "https://github.com/" + repo, ResolvedBy: "known_source", Confidence: 1}
+	app.SourceStatus = model.SourceIdentified
+}
+
+// Older manifests may include several launchers from one physical installation.
+// Use directory evidence before ShareableManifest removes private paths.
+func compactSnapshot(remote model.MachineManifest) model.MachineManifest {
+	unique := make([]model.AppEntry, 0, len(remote.Apps))
+nextApp:
+	for _, app := range remote.Apps {
+		if app.LocationUnavailable || app.UserState == model.StateIgnored || scanner.IsFilteredNoiseEntry(app.DisplayName, app.ExeName) {
+			continue
+		}
+		for i, prior := range unique {
+			if !scanner.IsDuplicateSnapshotEntry(prior, app) {
+				continue
+			}
+			if prior.CustomLocked || app.CustomLocked || sourceIsManual(prior.Source) || sourceIsManual(app.Source) {
+				continue
+			}
+			if app.InstallKind == model.InstallKindInstaller && prior.InstallKind != model.InstallKindInstaller {
+				unique[i] = app
+			}
+			continue nextApp
+		}
+		unique = append(unique, app)
+	}
+	remote.Apps = unique
+	return remote
+}
+
 func (s *AppService) planComparisonLocked(remote model.MachineManifest, roots []string, installRoot string) model.DiffResult {
-	remote = syncer.ShareableManifest(remote)
+	remote = syncer.ShareableManifest(compactSnapshot(remote))
 	for i := range remote.Apps {
 		app := &remote.Apps[i]
+		applyVerifiedSource(app)
 		if !app.CustomLocked && !sourceIsManual(app.Source) && !hasSource(app.Source) && scanner.ApplyKnownOfficialSource(app.DisplayName, &app.Source) {
 			app.SourceStatus = model.SourceIdentified
 		}
@@ -323,8 +370,12 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest, roots []
 			item.InstallChannel = "lan_peer"
 		}
 		switch {
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindMSIX:
+			item.InstallBlockedReason = "仅识别到 Windows 包名，请在 Microsoft Store 或发布者网站查找"
 		case item.InstallChannel == "":
-			item.InstallBlockedReason = "当前平台没有可执行的来源，请先核对来源"
+			item.InstallBlockedReason = "缺少可用的下载来源，请在对方电脑补充后刷新"
+		case item.LocalApp != nil && (item.LocalApp.InstallKind == model.InstallKindUnknown || item.LocalApp.InstallKind == model.InstallKindMSIX) && item.InstallChannel != "website":
+			item.InstallBlockedReason = "无法确认原安装目录，请通过软件自身或系统更新"
 		case item.InstallChannel == "private_vault" && (remote.OS != runtime.GOOS || remote.Arch != runtime.GOARCH):
 			item.InstallBlockedReason = "私有备份仅支持相同系统与架构"
 		case item.InstallChannel == "website":

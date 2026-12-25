@@ -80,19 +80,33 @@ type CleanResult struct {
 }
 
 func BuildPlan(meta scanner.LocalAppMeta) UninstallPlan {
-	return UninstallPlan{
+	plan := UninstallPlan{
 		AppID:           meta.AppID,
 		DisplayName:     meta.DisplayName,
 		InstallKind:     meta.InstallKind,
-		HasUninstaller:  meta.RawInstallDir != "",
-		InstallDir:      meta.RawInstallDir,
-		MSIXFamily:      meta.MSIXFamily,
-		RecommendedFlow: "standard_then_scan",
+		RecommendedFlow: "unavailable",
 	}
+	if CanScanLeftovers(meta) {
+		plan.HasUninstaller = meta.RawInstallDir != ""
+		plan.InstallDir, plan.MSIXFamily = meta.RawInstallDir, meta.MSIXFamily
+		plan.RecommendedFlow = "standard_then_scan"
+	}
+	return plan
+}
+
+func CanScanLeftovers(meta scanner.LocalAppMeta) bool {
+	switch meta.InstallKind {
+	case model.InstallKindInstaller, model.InstallKindPortable, model.InstallKindMSIX, model.InstallKindPkgManager:
+		return true
+	}
+	return false
 }
 
 // RunStandardUninstall 在 macOS 上将 .app 主程序安全移入废纸篓（随时可从废纸篓放回）
 func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) StandardUninstallResult {
+	if !CanScanLeftovers(meta) {
+		return StandardUninstallResult{Message: "尚未确认软件的安装方式，无法执行卸载"}
+	}
 	appPath := strings.TrimSpace(meta.RawInstallDir)
 	if appPath == "" {
 		return StandardUninstallResult{Success: true, Skipped: true, Message: "未找到主程序路径，已直接进入残留扫描"}
@@ -111,6 +125,9 @@ func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) Standa
 
 // ScanLeftovers 深度检索 ~/Library 下的 Application Support、Caches、Preferences、Logs、Containers 等残留
 func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) LeftoverScanResult {
+	if !CanScanLeftovers(meta) {
+		return LeftoverScanResult{AppID: meta.AppID, DisplayName: meta.DisplayName, ScannedAt: model.NowRFC3339(), Items: []LeftoverItem{}}
+	}
 	start := time.Now()
 	home, _ := os.UserHomeDir()
 	lib := filepath.Join(home, "Library")

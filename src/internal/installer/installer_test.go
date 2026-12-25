@@ -8,11 +8,13 @@ import (
 	"context"
 	"debug/pe"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -180,7 +182,7 @@ func TestPortableZIPPreservesSipEntry(t *testing.T) {
 			mgr := NewManager(dir)
 			mgr.state.Tasks = []InstallTask{{}}
 			job := installJob{ctx: t.Context(), manager: mgr, targetDir: target, app: model.AppEntry{ExeName: "Sip.exe", DisplayName: "Sip"}}
-			result := job.installArchive("test", archive, false)
+			result := job.installArchive("github_release", archive)
 			if !result.needsVerification {
 				t.Fatalf("upgrade failed: %+v", result)
 			}
@@ -197,6 +199,7 @@ func TestPortableZIPPreservesSipEntry(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(target, "Sip", "Sip.exe")); !os.IsNotExist(err) {
 				t.Fatalf("unexpected nested entry: %v", err)
 			}
+			assertPortableMarker(t, target, "Sip.exe")
 		})
 	}
 }
@@ -214,12 +217,58 @@ func TestPortableZIPLeavesOldEntryOnConflict(t *testing.T) {
 	archive := makeZIP(t, dir, map[string][]byte{"Sip/Sip.exe": testExecutable("new"), "Sip/nsh/settings.json": []byte("default")})
 	mgr := NewManager(dir)
 	mgr.state.Tasks = []InstallTask{{}}
-	result := (installJob{ctx: t.Context(), manager: mgr, targetDir: target, app: model.AppEntry{ExeName: "Sip.exe", DisplayName: "Sip"}}).installArchive("test", archive, false)
+	result := (installJob{ctx: t.Context(), manager: mgr, targetDir: target, app: model.AppEntry{ExeName: "Sip.exe", DisplayName: "Sip"}}).installArchive("github_release", archive)
 	if result.status != StatusFailed {
 		t.Fatalf("expected conflict failure: %+v", result)
 	}
 	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, old) {
 		t.Fatalf("installed app changed after conflict: %v", err)
+	}
+}
+
+func TestGitHubZIPOnlyDeploysConfirmedPortableEntry(t *testing.T) {
+	for _, name := range []string{"SipSetup.exe", "installer.exe", "Sip.msi", "Sip.exe"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			mgr := NewManager(root)
+			mgr.state.Tasks = []InstallTask{{}}
+			job := installJob{ctx: t.Context(), manager: mgr, root: root, app: model.AppEntry{ExeName: "Sip.exe", DisplayName: "Sip"}}
+			result := job.installArchive("github_release", makeZIP(t, root, map[string][]byte{name: testExecutable("synthetic test file")}))
+			dest := PortableInstallDirectory(root, "Sip")
+			if name == "Sip.exe" {
+				if !result.needsVerification {
+					t.Fatalf("portable deployment failed: %+v", result)
+				}
+				assertPortableMarker(t, dest, name)
+				return
+			}
+			if _, err := os.Stat(dest); result.status != StatusFailed || !os.IsNotExist(err) {
+				t.Fatalf("expected ZIP with unknown entry to stop before deployment: %+v", result)
+			}
+		})
+	}
+}
+
+func assertPortableMarker(t *testing.T, dir, name string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, ".appsync-portable.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marker map[string]string
+	if err := json.Unmarshal(raw, &marker); err != nil || len(marker) != 1 || marker["entry"] != name {
+		t.Fatalf("unexpected portable marker: %s (%v)", raw, err)
+	}
+}
+
+func TestWinGetRequiresAConfirmedVersionAndRequestsInteractiveInstall(t *testing.T) {
+	if _, err := wingetInstallArgs("Publisher.Product", ""); err == nil {
+		t.Fatal("accepted WinGet installation without a version")
+	}
+	args, err := wingetInstallArgs("Publisher.Product", "2.0.1")
+	want := []string{"install", "--id", "Publisher.Product", "--exact", "--version", "2.0.1", "--interactive"}
+	if err != nil || !slices.Equal(args, want) {
+		t.Fatalf("unexpected WinGet arguments: %v (%v)", args, err)
 	}
 }
 

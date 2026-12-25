@@ -1,4 +1,4 @@
-export type InstallKind = "installer" | "portable" | "msix" | "pkg_manager";
+export type InstallKind = "installer" | "portable" | "msix" | "pkg_manager" | "unknown";
 export type PedigreeTier = "tier1_exact" | "tier2_clues" | "tier3_unknown";
 export type SourceStatus = "identified" | "needs_ai" | "unresolved";
 export type ProviderKind =
@@ -94,6 +94,7 @@ export interface ScanSummary {
   actuallyUsed: number;
   registryCount: number;
   portableCount: number;
+  storeScanError?: string;
   tier1ExactCount: number;
   tier2CluesCount: number;
   tier3Count: number;
@@ -254,7 +255,7 @@ export interface UninstallPlan {
   uninstallCmd?: string;
   installDir?: string;
   msixFamily?: string;
-  recommendedFlow: "standard_then_scan" | "msix_then_scan" | "portable_direct_scan";
+  recommendedFlow: "standard_then_scan" | "msix_only" | "portable_direct_scan" | "unavailable";
 }
 
 export interface StandardUninstallResult {
@@ -366,6 +367,29 @@ export type InstallTaskStatus =
   | "unverified"
   | "cancelled"
   | "failed";
+
+export interface InstallReviewItem {
+  appId: string;
+  displayName: string;
+  version: string;
+  localVersion: string;
+  channel: string;
+  source: string;
+  kind: string;
+  tag: string;
+  file: string;
+  digest: string;
+  target: string;
+  chooseRoot: boolean;
+  reason: string;
+}
+
+export interface InstallReview {
+  id: string;
+  root: string;
+  roots: string[];
+  items: InstallReviewItem[];
+}
 
 export interface InstallTask {
   appId: string;

@@ -330,6 +330,7 @@ export enum InstallKind {
      */
     $zero = "",
 
+    InstallKindUnknown = "unknown",
     InstallKindInstaller = "installer",
     InstallKindPortable = "portable",
     InstallKindMSIX = "msix",
@@ -442,6 +443,7 @@ export class ScanResult {
  * ScanSummary 本次本地扫描的汇总统计
  */
 export class ScanSummary {
+    "storeScanError"?: string;
     "scannedAt": string;
     "durationMs": number;
     "totalFound": number;

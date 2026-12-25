@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -22,7 +23,6 @@ type rawRegApp struct {
 	UninstallString      string
 	QuietUninstallString string
 	RegKeyPath           string
-	Scope                string
 }
 
 var noiseNameRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
@@ -47,23 +47,26 @@ var noiseNameRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
 }, "|"))
 
 var helperExeNames = map[string]bool{
-	"unins000.exe":         true,
-	"unins001.exe":         true,
-	"uninstall.exe":        true,
-	"uninst.exe":           true,
-	"update.exe":           true,
-	"updater.exe":          true,
-	"crashpad_handler.exe": true,
-	"squirrel.exe":         true,
-	"elevate.exe":          true,
-	"createdump.exe":       true,
-	"vc_redist.x64.exe":    true,
-	"vc_redist.x86.exe":    true,
-	"setup.exe":            true,
-	"dpinst.exe":           true,
-	"dpinst32.exe":         true,
-	"dpinst64.exe":         true,
-	"appsync.exe":          true,
+	"unins000.exe":          true,
+	"unins001.exe":          true,
+	"uninstall.exe":         true,
+	"uninst.exe":            true,
+	"update.exe":            true,
+	"updater.exe":           true,
+	"crashpad_handler.exe":  true,
+	"squirrel.exe":          true,
+	"elevate.exe":           true,
+	"createdump.exe":        true,
+	"vc_redist.x64.exe":     true,
+	"vc_redist.x86.exe":     true,
+	"setup.exe":             true,
+	"dpinst.exe":            true,
+	"dpinst32.exe":          true,
+	"dpinst64.exe":          true,
+	"appsync.exe":           true,
+	"doubaoimesettings.exe": true,
+	"doubaoimeassist.exe":   true,
+	"doubaolinkrouter.exe":  true,
 }
 
 var (
@@ -71,6 +74,7 @@ var (
 	helperExePatternRe = regexp.MustCompile(`(?i)(^unins\d*\.exe$|^uninst.*\.exe$|^uninstall.*\.exe$|uninst\.exe$|uninstall\.exe$|update\.exe$|updater\.exe$|autoupdate.*\.exe$|appex\.exe$|crashreport.*\.exe$|bugreport.*\.exe$|crashpad.*\.exe$|setup\.exe$|helper\.exe$|^dpinst.*\.exe$|^appsync.*\.exe$)`)
 	// 匹配开始菜单中软件自带的“卸载XXX / 修复XXX / Uninstall XXX”快捷方式名及系统驱动安装器
 	helperNamePatternRe = regexp.MustCompile(`(?i)^(卸载|移除|删除|修复|uninstall\s+|remove\s+|repair\s+|modify\s+)|(卸载程序|安装程序|自动更新|升级程序|仅用做移除|仅用于移除|crash\s*reporter|update\s*service|driver\s*package\s*installer|\bdpinst\b)`)
+	setupNamePatternRe  = regexp.MustCompile(`(?i)(^|[._\s-])(setup|installer|install)([._\s-]|$)|installshield.*launcher|nsis.*installer|inno setup`)
 )
 
 // isUninstallerOrHelper 判断是否为软件自带的卸载器、自动更新器或内部辅助进程（绝不误杀 Geek Uninstaller 等正规卸载工具）
@@ -97,24 +101,20 @@ func isUninstallerOrHelper(exePath, nameHint string) bool {
 			return true
 		}
 	}
-	if name != "" && helperNamePatternRe.MatchString(name) {
-		return true
-	}
-	return false
+	return helperNamePatternRe.MatchString(name) || printingDriverRE.MatchString(name) || isDoubaoComponent(CanonicalAppKey(name))
 }
 
 func scanUninstallRegistry() []rawRegApp {
 	roots := []struct {
-		key   registry.Key
-		path  string
-		scope string
+		key  registry.Key
+		path string
 	}{
-		{registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, "HKLM64"},
-		{registry.LOCAL_MACHINE, `SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`, "HKLM32"},
-		{registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, "HKCU"},
+		{registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`},
+		{registry.LOCAL_MACHINE, `SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`},
+		{registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`},
 	}
 
-	dedup := make(map[string]rawRegApp)
+	var apps []rawRegApp
 	for _, rt := range roots {
 		k, err := registry.OpenKey(rt.key, rt.path, registry.ENUMERATE_SUB_KEYS)
 		if err != nil {
@@ -125,6 +125,7 @@ func scanUninstallRegistry() []rawRegApp {
 		if err != nil {
 			continue
 		}
+		sort.Strings(subkeys)
 		for _, sub := range subkeys {
 			sk, err := registry.OpenKey(rt.key, rt.path+`\`+sub, registry.QUERY_VALUE)
 			if err != nil {
@@ -153,7 +154,10 @@ func scanUninstallRegistry() []rawRegApp {
 				continue
 			}
 
-			installLoc := strings.Trim(strings.TrimSpace(readRegStr(sk, "InstallLocation")), `"`)
+			installLoc := expandWindowsEnv(strings.Trim(strings.TrimSpace(readRegStr(sk, "InstallLocation")), `"`))
+			if !filepath.IsAbs(installLoc) {
+				installLoc = ""
+			}
 			displayIcon := strings.TrimSpace(readRegStr(sk, "DisplayIcon"))
 			urlInfo := firstNonEmpty(
 				readRegStr(sk, "URLInfoAbout"),
@@ -173,33 +177,27 @@ func scanUninstallRegistry() []rawRegApp {
 			fullRegKey := regHivePrefix + `\` + rt.path + `\` + sub
 
 			exePath := cleanExeFromIconOrCmd(displayIcon)
+			if !isAppExecutablePath(exePath) || (installLoc != "" && !pathInside(exePath, installLoc)) {
+				exePath = ""
+			}
 			if exePath == "" && installLoc != "" {
 				exePath = findMainExeInDir(installLoc, displayName)
 			}
 
-			key := normalizeKey(displayName)
-			if existing, ok := dedup[key]; !ok || (existing.ExePath == "" && exePath != "") {
-				dedup[key] = rawRegApp{
-					Name:                 displayName,
-					Version:              version,
-					Publisher:            publisher,
-					URLInfo:              strings.TrimSpace(urlInfo),
-					InstallLocation:      installLoc,
-					ExePath:              exePath,
-					UninstallString:      uninstStr,
-					QuietUninstallString: quietUninst,
-					RegKeyPath:           fullRegKey,
-					Scope:                rt.scope,
-				}
-			}
+			apps = append(apps, rawRegApp{
+				Name:                 displayName,
+				Version:              version,
+				Publisher:            publisher,
+				URLInfo:              strings.TrimSpace(urlInfo),
+				InstallLocation:      installLoc,
+				ExePath:              exePath,
+				UninstallString:      uninstStr,
+				QuietUninstallString: quietUninst,
+				RegKeyPath:           fullRegKey,
+			})
 		}
 	}
-
-	out := make([]rawRegApp, 0, len(dedup))
-	for _, v := range dedup {
-		out = append(out, v)
-	}
-	return out
+	return apps
 }
 
 func scanUserAssistAndMuiCache() (map[string]int, map[string]bool) {
@@ -217,8 +215,11 @@ func scanUserAssistAndMuiCache() (map[string]int, map[string]bool) {
 			for _, vn := range vals {
 				decoded := rot13(vn)
 				low := strings.ToLower(decoded)
-				if !strings.HasSuffix(low, ".exe") {
+				if family, _ := parseMSIXAppID(low); !strings.HasSuffix(low, ".exe") && family == "" {
 					continue
+				}
+				if filepath.IsAbs(decoded) {
+					low = windowsPathKey(decoded)
 				}
 				cnt := 1
 				if buf, _, err := ck.GetBinaryValue(vn); err == nil && len(buf) >= 8 {
@@ -240,13 +241,13 @@ func scanUserAssistAndMuiCache() (map[string]int, map[string]bool) {
 	if mk, err := registry.OpenKey(registry.CURRENT_USER, muiPath, registry.QUERY_VALUE); err == nil {
 		vals, _ := mk.ReadValueNames(-1)
 		mk.Close()
-		exeRe := regexp.MustCompile(`(?i)^(.+?\.exe)\b`)
+		exeRe := regexp.MustCompile(`(?i)^(.+?\.exe)(?:\.(?:FriendlyAppName|ApplicationCompany))?$`)
 		for _, vn := range vals {
 			m := exeRe.FindStringSubmatch(vn)
 			if len(m) >= 2 {
 				p := m[1]
 				if _, err := os.Stat(p); err == nil {
-					mui[strings.ToLower(p)] = true
+					mui[windowsPathKey(p)] = true
 				}
 			}
 		}
@@ -312,7 +313,10 @@ func expandWindowsEnv(s string) string {
 	})
 }
 
-func findMainExeInDir(dir string, hint string) string {
+func findMainExeInDir(dir, hint string) string {
+	if !filepath.IsAbs(dir) || isNonAppDirectory(dir) {
+		return ""
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return ""
@@ -320,51 +324,38 @@ func findMainExeInDir(dir string, hint string) string {
 	var exes []string
 	collect := func(base string, list []os.DirEntry) {
 		for _, e := range list {
-			if e.IsDir() {
-				continue
-			}
-			low := strings.ToLower(e.Name())
-			if strings.HasSuffix(low, ".exe") && !helperExeNames[low] {
-				exes = append(exes, filepath.Join(base, e.Name()))
+			path := filepath.Join(base, e.Name())
+			if e.Type().IsRegular() && isAppExecutablePath(path) {
+				exes = append(exes, path)
 			}
 		}
 	}
 	collect(dir, entries)
-	if len(exes) == 0 {
-		skipSub := map[string]bool{"resources": true, "locales": true, "logs": true, "cache": true, "data": true}
-		for _, e := range entries {
-			if !e.IsDir() || skipSub[strings.ToLower(e.Name())] {
-				continue
-			}
-			subDir := filepath.Join(dir, e.Name())
-			if subList, err := os.ReadDir(subDir); err == nil {
-				collect(subDir, subList)
-			}
-		}
-	}
-	if len(exes) == 0 {
-		return ""
-	}
-	hintKey := normalizeKey(hint)
-	if hintKey == "" {
-		hintKey = normalizeKey(filepath.Base(dir))
-	}
+	hintKey := CanonicalAppKey(hint)
 	for _, ex := range exes {
-		stem := normalizeKey(strings.TrimSuffix(filepath.Base(ex), filepath.Ext(ex)))
-		if stem != "" && hintKey != "" && (strings.Contains(hintKey, stem) || strings.Contains(stem, hintKey)) {
+		if hintKey != "" && CanonicalAppKey(executableStem(ex)) == hintKey {
 			return ex
 		}
 	}
-	// Fallback: pick largest exe
-	best := exes[0]
-	var bestSize int64 = -1
-	for _, ex := range exes {
-		if st, err := os.Stat(ex); err == nil && st.Size() > bestSize {
-			bestSize = st.Size()
-			best = ex
+	rootExes := len(exes)
+	for _, e := range entries {
+		if !e.IsDir() || !isApplicationBin(e.Name()) {
+			continue
+		}
+		sub := filepath.Join(dir, e.Name())
+		if items, err := os.ReadDir(sub); err == nil {
+			collect(sub, items)
 		}
 	}
-	return best
+	for _, ex := range exes[rootExes:] {
+		if hintKey != "" && CanonicalAppKey(executableStem(ex)) == hintKey {
+			return ex
+		}
+	}
+	if rootExes == 1 || len(exes) == 1 {
+		return exes[0]
+	}
+	return ""
 }
 
 func rot13(s string) string {

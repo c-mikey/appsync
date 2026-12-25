@@ -44,158 +44,31 @@ type candidateApp struct {
 	RegKeyPath           string
 	InstallKind          model.InstallKind
 	DiscoverySource      string
-}
-
-var systemDirPrefixes = []string{
-	`c:\windows\`,
-	`c:\program files\windowsapps\`,
-	`c:\program files\common files\microsoft shared\`,
+	FromDirectory        bool
+	MSIXFamily           string
+	UserAssistRuns       int
 }
 
 func isSystemPath(p string) bool {
-	low := strings.ToLower(p)
-	for _, pref := range systemDirPrefixes {
-		if strings.HasPrefix(low, pref) {
-			return true
-		}
-	}
-	return false
+	key := windowsPathKey(p)
+	systemRoot := firstNonEmpty(os.Getenv("SystemRoot"), `C:\Windows`)
+	return key == windowsPathKey(systemRoot) || pathInside(key, systemRoot) ||
+		strings.Contains(key+`\`, `\windowsapps\`) ||
+		strings.Contains(key+`\`, `\program files\common files\microsoft shared\`)
 }
 
-// ScanLocalMachine 执行纯本地离线扫描（不阻塞于 winget 联网，实测 < 1.5s）
-func ScanLocalMachine(ctx context.Context, machineID, machineName string, portableDirs []string) model.ScanResult {
-	res, _ := ScanLocalMachineWithMeta(ctx, machineID, machineName, portableDirs)
+// ScanLocalMachine 执行纯本地离线扫描。
+func ScanLocalMachine(ctx context.Context, machineID, machineName string, portableDirs []string, managedPortableRoots ...string) model.ScanResult {
+	res, _ := ScanLocalMachineWithMeta(ctx, machineID, machineName, portableDirs, managedPortableRoots...)
 	return res
 }
 
 // ScanLocalMachineWithMeta 返回脱敏清单与本机内存专用的卸载元数据（用于 Geek 级清理）
-func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string, portableDirs []string) (model.ScanResult, map[string]LocalAppMeta) {
+func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string, portableDirs []string, managedPortableRoots ...string) (model.ScanResult, map[string]LocalAppMeta) {
 	start := time.Now()
 
-	regApps := scanUninstallRegistry()
 	userAssistRuns, muiCache := scanUserAssistAndMuiCache()
-	shortcuts := scanShortcuts(ctx)
-
-	shortcutExeSet := make(map[string]bool, len(shortcuts))
-	shortcutByName := make(map[string]string, len(shortcuts))
-	for _, sc := range shortcuts {
-		lowTgt := strings.ToLower(sc.TargetPath)
-		shortcutExeSet[lowTgt] = true
-		if key := normalizeKey(sc.ShortcutName); key != "" && sc.TargetPath != "" {
-			if previous, exists := shortcutByName[key]; !exists || strings.EqualFold(previous, sc.TargetPath) {
-				shortcutByName[key] = sc.TargetPath
-			} else {
-				shortcutByName[key] = ""
-			}
-		}
-	}
-
-	portableByExe := make(map[string]candidateApp)
-	addPortable := func(exePath, nameHint, discoveredVia, installDir string) {
-		low := strings.ToLower(exePath)
-		if isSystemPath(low) || isUninstallerOrHelper(exePath, nameHint) {
-			return
-		}
-		if strings.Contains(low, `\temp\`) || strings.Contains(low, `\downloads\`) {
-			return
-		}
-		if installDir == "" {
-			installDir = filepath.Dir(exePath)
-		}
-		prev, exists := portableByExe[low]
-		if !exists || discoveredVia == "portable_dir" {
-			name := strings.TrimSpace(nameHint)
-			if name == "" {
-				name = strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
-			}
-			kind := model.InstallKindPortable
-			if strings.Contains(low, `\microsoft\windowsapps\`) {
-				kind = model.InstallKindMSIX
-			} else if LooksLikeInstalledApp(exePath) {
-				// 位于 Program Files / AppData\Local\Programs 或自带标准卸载器的软件属于官方安装版，绝不能错标为「绿色免安装」
-				kind = model.InstallKindInstaller
-			}
-			if prev.DiscoverySource == "shortcut" {
-				name = prev.Name
-			}
-			portableByExe[low] = candidateApp{
-				Name:            name,
-				InstallLocation: installDir,
-				ExePath:         exePath,
-				InstallKind:     kind,
-				DiscoverySource: discoveredVia,
-			}
-		}
-	}
-
-	for _, sc := range shortcuts {
-		if _, err := os.Stat(sc.TargetPath); err == nil {
-			addPortable(sc.TargetPath, sc.ShortcutName, "shortcut", "")
-		}
-	}
-	for exeLow := range muiCache {
-		if _, err := os.Stat(exeLow); err == nil {
-			addPortable(exeLow, strings.TrimSuffix(filepath.Base(exeLow), ".exe"), "muicache", "")
-		}
-	}
-	for _, pdir := range portableDirs {
-		entries, err := os.ReadDir(pdir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if !e.IsDir() {
-				if strings.EqualFold(filepath.Ext(e.Name()), ".exe") {
-					addPortable(filepath.Join(pdir, e.Name()), "", "portable_dir", pdir)
-				}
-				continue
-			}
-			sub := filepath.Join(pdir, e.Name())
-			if mainExe := findMainExeInDir(sub, e.Name()); mainExe != "" {
-				addPortable(mainExe, e.Name(), "portable_dir", sub)
-			}
-		}
-	}
-
-	candidates := make([]candidateApp, 0, len(regApps)+len(portableByExe))
-	for _, ra := range regApps {
-		exePath := ra.ExePath
-		installLoc := ra.InstallLocation
-		// 修复 WiX Burn 安装包（如 Tailscale / Python / Node.js）：注册表 DisplayIcon 指向 Package Cache 里的 setup.exe 且 InstallLocation 为空，
-		// 用开始菜单/桌面同名快捷方式纠正回真实主程序 exe 与真实安装目录！
-		if key := normalizeKey(ra.Name); key != "" {
-			if scExe, ok := shortcutByName[key]; ok && scExe != "" {
-				exeLowTmp := strings.ToLower(exePath)
-				if exePath == "" || strings.Contains(exeLowTmp, `\package cache\`) || strings.Contains(exeLowTmp, `\installer\`) {
-					exePath = scExe
-					if installLoc == "" {
-						installLoc = filepath.Dir(scExe)
-					}
-				}
-			}
-		}
-		candidates = append(candidates, candidateApp{
-			Name:                 ra.Name,
-			Version:              ra.Version,
-			Publisher:            ra.Publisher,
-			URLInfo:              ra.URLInfo,
-			InstallLocation:      installLoc,
-			ExePath:              exePath,
-			UninstallString:      ra.UninstallString,
-			QuietUninstallString: ra.QuietUninstallString,
-			RegKeyPath:           ra.RegKeyPath,
-			InstallKind:          model.InstallKindInstaller,
-			DiscoverySource:      "registry",
-		})
-	}
-	paths := make([]string, 0, len(portableByExe))
-	for path := range portableByExe {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	for _, path := range paths {
-		candidates = append(candidates, portableByExe[path])
-	}
+	candidates, shortcutExeSet, storeScanErr := discoverWindowsCandidates(ctx, portableDirs, managedPortableRoots, userAssistRuns, muiCache)
 
 	exeList := make([]string, 0, len(candidates))
 	for _, c := range candidates {
@@ -206,12 +79,11 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	peMap := batchOfflinePEAndCertInfo(ctx, exeList)
 
 	now := model.NowRFC3339()
-	// 跨源去重（避免同一软件启动器与版本子目录重复收录，如 飞书 与 feishu）
 	dedupApps := make(map[string]model.AppEntry)
 	localMetaMap := make(map[string]LocalAppMeta)
 
 	for _, c := range candidates {
-		exeLow := strings.ToLower(c.ExePath)
+		exeLow := windowsPathKey(c.ExePath)
 		pe := peMap[exeLow]
 
 		// 过滤 AppSync 自身（避免出现在被管理的第三方软件清单中）
@@ -222,7 +94,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if isUninstallerOrHelper(c.ExePath, c.Name) || isUninstallerOrHelper(c.ExePath, pe.ProductName) {
 			continue
 		}
-		if c.InstallKind == model.InstallKindPortable && isOSBuiltin(c.Name, pe.ProductName) {
+		if c.DiscoverySource != "registry" && c.DiscoverySource != "msix" && (isOSBuiltin(c.Name, pe.ProductName) || isComponentExecutable(c.ExePath, pe)) {
 			continue
 		}
 		if noiseNameRe.MatchString(pe.ProductName) || noiseNameRe.MatchString(c.Name) {
@@ -230,43 +102,33 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		}
 
 		// 使用痕迹判断
-		hasShortcut := exeLow != "" && shortcutExeSet[exeLow]
-		if !hasShortcut && c.InstallLocation != "" {
-			iloc := strings.ToLower(strings.TrimRight(c.InstallLocation, `\/`)) + `\`
+		hasShortcut := c.DiscoverySource == "msix" || shortcutExeSet[exeLow]
+		if !hasShortcut && c.DiscoverySource == "registry" && c.InstallLocation != "" {
 			for scExe := range shortcutExeSet {
-				if strings.HasPrefix(scExe, iloc) {
+				if pathInside(scExe, c.InstallLocation) {
 					hasShortcut = true
 					break
 				}
 			}
 		}
-		uaRuns := 0
+		uaRuns := c.UserAssistRuns
 		if exeLow != "" {
 			uaRuns = userAssistRuns[exeLow]
-			if uaRuns == 0 {
-				suffix := `\` + strings.ToLower(filepath.Base(exeLow))
-				for k, v := range userAssistRuns {
-					if strings.HasSuffix(k, suffix) && v > uaRuns {
-						uaRuns = v
-					}
-				}
-			}
 		}
 		inMui := exeLow != "" && muiCache[exeLow]
-		actuallyUsed := hasShortcut || uaRuns > 0 || inMui || c.DiscoverySource == "portable_dir"
+		actuallyUsed := hasShortcut || uaRuns > 0 || inMui || c.FromDirectory
 
 		// 身世信息提取
 		var electron *ElectronPedigree
 		var updaterMeta *AppUpdaterPedigree
 		goMod := ""
 		zoneURL := ""
-		msixFamily := ""
+		msixFamily := c.MSIXFamily
 		if c.ExePath != "" {
 			electron = DetectElectronPedigree(c.ExePath)
 			updaterMeta = DetectAppUpdaterPedigree(c.ExePath)
 			goMod = DetectGoBuildInfo(c.ExePath)
 			zoneURL = ReadZoneIdentifierURL(c.ExePath)
-			msixFamily = ExtractMSIXFamily(c.ExePath)
 		}
 
 		exactSignals := []string{}
@@ -374,12 +236,12 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		version := NormalizeVersion(firstNonEmpty(c.Version, pe.ProductVersion))
 		publisher := firstNonEmpty(c.Publisher, pe.CompanyName)
 		displayName := c.Name
-		if c.DiscoverySource == "muicache" && pe.ProductName != "" && !strings.Contains(strings.ToLower(pe.ProductName), "operating system") {
+		if (c.DiscoverySource == "muicache" || c.DiscoverySource == "portable_dir") && strings.TrimSpace(pe.ProductName) != "" {
 			displayName = pe.ProductName
 		}
 
 		// 若仍未识别出官方下载源，尝试命中内置常见官方软件权威目录（Node.js / WinRAR / Tailscale / VS Code / Sip 等）
-		if ApplyKnownOfficialSource(displayName, &source) {
+		if msixFamily == "" && ApplyKnownOfficialSource(displayName, &source) {
 			exactSignals = append(exactSignals, "builtin_catalog")
 		}
 
@@ -443,7 +305,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if dedupKey == "" {
 			if _, exists := dedupApps[appID]; exists {
 				hash := fnv.New64a()
-				_, _ = hash.Write([]byte(strings.ToLower(meta.RawExePath + "|" + meta.RawInstallDir + "|" + meta.RegKeyPath)))
+				_, _ = hash.Write([]byte(strings.ToLower(strings.Join([]string{meta.RawExePath, meta.RawInstallDir, meta.RegKeyPath, entry.Version}, "|"))))
 				appID = fmt.Sprintf("%s.variant-%x", appID, hash.Sum64())
 			}
 			entry.AppID, meta.AppID = appID, appID
@@ -465,6 +327,12 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if winnerMeta.RawInstallDir == "" {
 			winnerMeta.RawInstallDir = otherMeta.RawInstallDir
 		}
+		if winnerMeta.UninstallString == "" {
+			winnerMeta.UninstallString = otherMeta.UninstallString
+		}
+		if winnerMeta.QuietUninstallString == "" {
+			winnerMeta.QuietUninstallString = otherMeta.QuietUninstallString
+		}
 		dedupApps[dedupKey], localMetaMap[dedupKey] = mergeDuplicateEntry(winner, other), winnerMeta
 	}
 
@@ -473,14 +341,18 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		ScannedAt:  now,
 		DurationMs: time.Since(start).Milliseconds(),
 	}
+	if storeScanErr != nil {
+		summary.StoreScanError = storeScanErr.Error()
+	}
 	for _, e := range dedupApps {
 		allEntries = append(allEntries, e)
 		summary.TotalFound++
 		if e.ActuallyUsed {
 			summary.ActuallyUsed++
-			if e.InstallKind == model.InstallKindInstaller {
+			switch e.InstallKind {
+			case model.InstallKindInstaller:
 				summary.RegistryCount++
-			} else {
+			case model.InstallKindPortable:
 				summary.PortableCount++
 			}
 			switch e.PedigreeTier {
@@ -502,7 +374,11 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if allEntries[i].PedigreeTier != allEntries[j].PedigreeTier {
 			return allEntries[i].PedigreeTier < allEntries[j].PedigreeTier
 		}
-		return strings.ToLower(allEntries[i].DisplayName) < strings.ToLower(allEntries[j].DisplayName)
+		left, right := strings.ToLower(allEntries[i].DisplayName), strings.ToLower(allEntries[j].DisplayName)
+		if left == right {
+			return allEntries[i].AppID < allEntries[j].AppID
+		}
+		return left < right
 	})
 
 	return model.ScanResult{
@@ -549,25 +425,27 @@ func isOSBuiltin(name, peProduct string) bool {
 
 // LooksLikeInstalledApp 判断非注册表直接命中的可执行程序是否实际属于官方安装版（而非绿色免安装版）
 func LooksLikeInstalledApp(exePath string) bool {
-	low := strings.ToLower(filepath.Clean(exePath))
+	if !filepath.IsAbs(exePath) {
+		return false
+	}
+	low := windowsPathKey(exePath)
 	installerPathMarkers := []string{
 		`\program files\`,
 		`\program files (x86)\`,
 		`\appdata\local\programs\`,
-		`\programdata\`,
-		`\adobe\`,
-		`\autodesk\`,
-		`\microsoft office\`,
-		`\jetbrains\`,
 	}
 	for _, m := range installerPathMarkers {
 		if strings.Contains(low, m) {
 			return true
 		}
 	}
-	// 检查同目录或上一级目录是否存在标准卸载器（unins000.exe / uninstall.exe / maintenancetool.exe 等）
+	// 安装程序常把入口放在 bin 或 app-<version>，卸载器留在安装根目录。
 	dir := filepath.Dir(exePath)
-	for _, checkDir := range []string{dir, filepath.Dir(dir)} {
+	dirs := []string{dir}
+	if isApplicationBin(filepath.Base(dir)) {
+		dirs = append(dirs, filepath.Dir(dir))
+	}
+	for _, checkDir := range dirs {
 		entries, err := os.ReadDir(checkDir)
 		if err != nil {
 			continue
@@ -577,10 +455,7 @@ func LooksLikeInstalledApp(exePath string) bool {
 				continue
 			}
 			n := strings.ToLower(e.Name())
-			if strings.HasPrefix(n, "unins") && strings.HasSuffix(n, ".exe") {
-				return true
-			}
-			if n == "uninstall.exe" || n == "uninst.exe" || n == "maintenancetool.exe" {
+			if standardUninstaller.MatchString(n) || n == "maintenancetool.exe" {
 				return true
 			}
 		}
@@ -589,14 +464,14 @@ func LooksLikeInstalledApp(exePath string) bool {
 }
 
 func buildAppID(displayName, publisher string, src model.SourceInfo) string {
+	if src.MSIXFamily != "" {
+		return "msix." + strings.ToLower(src.MSIXFamily)
+	}
 	if src.WingetID != "" {
 		return strings.ToLower(src.WingetID)
 	}
 	if src.GitHubRepo != "" {
 		return "gh." + strings.ToLower(strings.ReplaceAll(src.GitHubRepo, "/", "."))
-	}
-	if src.MSIXFamily != "" {
-		return "msix." + strings.ToLower(src.MSIXFamily)
 	}
 	pub := normalizeKey(publisher)
 	if runes := []rune(pub); len(runes) > 16 {
@@ -632,33 +507,13 @@ func prefersCandidate(candidate, current model.AppEntry) bool {
 		}
 	}
 	if candidate.InstallKind != current.InstallKind {
-		return candidate.InstallKind == model.InstallKindInstaller
+		return candidate.InstallKind == model.InstallKindInstaller ||
+			(candidate.InstallKind == model.InstallKindPortable && current.InstallKind == model.InstallKindUnknown)
+	}
+	if (candidate.DiscoverySource == "shortcut") != (current.DiscoverySource == "shortcut") {
+		return candidate.DiscoverySource == "shortcut"
 	}
 	return candidate.PedigreeTier < current.PedigreeTier
-}
-
-func sameDiscoveredApp(a, b model.AppEntry, am, bm LocalAppMeta) bool {
-	same := func(x, y string) bool { return x != "" && y != "" && strings.EqualFold(x, y) }
-	conflicting := func(x, y string) bool { return x != "" && y != "" && !strings.EqualFold(x, y) }
-	if same(am.RawExePath, bm.RawExePath) {
-		return true
-	}
-	if conflicting(a.Source.GitHubRepo, b.Source.GitHubRepo) || conflicting(a.Source.WingetID, b.Source.WingetID) || conflicting(a.Source.MSIXFamily, b.Source.MSIXFamily) {
-		return false
-	}
-	sameName := same(CanonicalAppKey(a.DisplayName), CanonicalAppKey(b.DisplayName))
-	if !conflicting(a.Publisher, b.Publisher) && sameName {
-		if same(am.RawInstallDir, bm.RawInstallDir) && (a.ExeName == "" || b.ExeName == "" || same(a.ExeName, b.ExeName)) {
-			return true
-		}
-		if same(a.Version, b.Version) && (same(a.Source.GitHubRepo, b.Source.GitHubRepo) ||
-			same(a.Source.WingetID, b.Source.WingetID) || same(a.Source.MSIXFamily, b.Source.MSIXFamily)) {
-			return true
-		}
-	}
-	return a.DiscoverySource == "registry" && b.DiscoverySource == "registry" &&
-		sameName && same(a.Publisher, b.Publisher) && same(a.Version, b.Version) &&
-		am.RawExePath == "" && bm.RawExePath == ""
 }
 
 func mergeDuplicateEntry(winner, other model.AppEntry) model.AppEntry {
@@ -668,11 +523,11 @@ func mergeDuplicateEntry(winner, other model.AppEntry) model.AppEntry {
 	if other.Usage.UserAssistRuns > winner.Usage.UserAssistRuns {
 		winner.Usage.UserAssistRuns = other.Usage.UserAssistRuns
 	}
-	if winner.Version == "" {
-		winner.Version = other.Version
-	}
-	if winner.SignerSubject == "" {
-		winner.SignerSubject = other.SignerSubject
-	}
+	winner.Version = firstNonEmpty(winner.Version, other.Version)
+	winner.Publisher = firstNonEmpty(winner.Publisher, other.Publisher)
+	winner.ExeName = firstNonEmpty(winner.ExeName, other.ExeName)
+	winner.InstallPath = firstNonEmpty(winner.InstallPath, other.InstallPath)
+	winner.PEProductName = firstNonEmpty(winner.PEProductName, other.PEProductName)
+	winner.SignerSubject = firstNonEmpty(winner.SignerSubject, other.SignerSubject)
 	return winner
 }

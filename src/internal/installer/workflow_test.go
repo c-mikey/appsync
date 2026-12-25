@@ -178,7 +178,8 @@ func TestGitHubFailureDoesNotChangeConfirmedChannel(t *testing.T) {
 	}
 	select {
 	case state := <-finished:
-		if !state.Running || state.Completed != 1 || state.Failed != 1 || state.Tasks[0].Channel != "github_release" {
+		if !state.Running || state.Completed != 1 || state.Succeeded != 0 ||
+			state.Tasks[0].Status != StatusUnverified || state.Tasks[0].Channel != "github_release" {
 			t.Fatalf("confirmed channel changed or batch finished before refresh: %+v", state)
 		}
 	case <-time.After(3 * time.Second):

@@ -273,10 +273,6 @@ export class UninstallPlan {
     "uninstallCmd"?: string;
     "installDir"?: string;
     "msixFamily"?: string;
-
-    /**
-     * standard_then_scan | msix_then_scan | portable_direct_scan
-     */
     "recommendedFlow": string;
 
     /** Creates a new UninstallPlan instance. */

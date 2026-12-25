@@ -50,7 +50,7 @@ func (s *AppService) scanLocalApps(ctx context.Context) (*model.ScanResult, erro
 	if err != nil {
 		return nil, err
 	}
-	res, meta := scanner.ScanLocalMachineWithMeta(ctx, cfg.MachineID, cfg.MachineName, s.portableRoots(cfg.PortableDirs))
+	res, meta := scanner.ScanLocalMachineWithMeta(ctx, cfg.MachineID, cfg.MachineName, s.portableRoots(cfg.PortableDirs), s.defaultPortableRoot())
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -147,6 +147,9 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 		app.LocationUnavailable = !entryAvailable(local.RawExePath)
 		app.ActuallyUsed = !app.LocationUnavailable
 		local.Manual = true
+		if runtime.GOOS == "windows" {
+			app.InstallKind, local.InstallKind = model.InstallKindUnknown, model.InstallKindUnknown
+		}
 		if !app.LocationUnavailable && scanner.LooksLikeInstalledApp(local.RawExePath) {
 			app.InstallKind, local.InstallKind = model.InstallKindInstaller, model.InstallKindInstaller
 		}
@@ -167,6 +170,7 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 	}
 	for i := range apps {
 		app := &apps[i]
+		applyVerifiedSource(app)
 		path := localPathKey(meta[app.AppID].RawExePath)
 		if ov, ok := overrides[app.AppID]; ok {
 			applyOverride(app, ov)
@@ -179,7 +183,7 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 }
 
 func recomputeSummary(scan *model.ScanResult) {
-	summary := model.ScanSummary{ScannedAt: scan.Summary.ScannedAt, DurationMs: scan.Summary.DurationMs}
+	summary := model.ScanSummary{StoreScanError: scan.Summary.StoreScanError, ScannedAt: scan.Summary.ScannedAt, DurationMs: scan.Summary.DurationMs}
 	for _, app := range scan.Manifest.Apps {
 		if app.LocationUnavailable {
 			continue
@@ -191,7 +195,7 @@ func recomputeSummary(scan *model.ScanResult) {
 		summary.ActuallyUsed++
 		if app.InstallKind == model.InstallKindPortable {
 			summary.PortableCount++
-		} else {
+		} else if app.InstallKind == model.InstallKindInstaller {
 			summary.RegistryCount++
 		}
 		switch app.PedigreeTier {

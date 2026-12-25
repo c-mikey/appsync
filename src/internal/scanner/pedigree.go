@@ -261,21 +261,6 @@ func ReadZoneIdentifierURL(filePath string) string {
 	return ""
 }
 
-// ExtractMSIXFamily 识别 WindowsApps 执行别名背后的 MSIX 包家族名
-func ExtractMSIXFamily(exePath string) string {
-	low := strings.ToLower(exePath)
-	idx := strings.Index(low, `\microsoft\windowsapps\`)
-	if idx == -1 {
-		return ""
-	}
-	rest := exePath[idx+len(`\microsoft\windowsapps\`):]
-	parts := strings.Split(rest, `\`)
-	if len(parts) >= 2 && parts[0] != "" {
-		return parts[0]
-	}
-	return "msix_alias"
-}
-
 // SanitizePath 自动对本地路径进行隐私脱敏（剥离当前用户名）
 func SanitizePath(p string) string {
 	if p == "" {

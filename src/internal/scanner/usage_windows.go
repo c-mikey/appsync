@@ -50,7 +50,7 @@ foreach ($d in $dirs) {
     Get-ChildItem -Path $d -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
       try {
         $sc = $ws.CreateShortcut($_.FullName)
-        if ($sc.TargetPath -and $sc.TargetPath.ToLower().EndsWith('.exe') -and (Test-Path $sc.TargetPath)) {
+        if ($sc.TargetPath -and $sc.TargetPath.ToLowerInvariant().EndsWith('.exe') -and (Test-Path -LiteralPath $sc.TargetPath -PathType Leaf)) {
           $out += [PSCustomObject]@{ ShortcutName = $_.BaseName; TargetPath = $sc.TargetPath }
         }
       } catch {}
@@ -92,7 +92,7 @@ func batchOfflinePEAndCertInfo(ctx context.Context, exePaths []string) map[strin
 		if p == "" {
 			continue
 		}
-		low := strings.ToLower(p)
+		low := windowsPathKey(p)
 		if !seen[low] {
 			seen[low] = true
 			uniq = append(uniq, p)
@@ -119,7 +119,7 @@ foreach ($p in $paths) {
         $sigStatus = "SignedOffline"
       }
     } catch {}
-    $res[$p.ToLower()] = [PSCustomObject]@{
+    $res[$p] = [PSCustomObject]@{
       ProductName      = [string]$vi.ProductName
       CompanyName      = [string]$vi.CompanyName
       FileDescription  = [string]$vi.FileDescription
@@ -141,7 +141,11 @@ $res | ConvertTo-Json -Depth 3 -Compress
 	if err != nil {
 		return map[string]peMeta{}
 	}
-	res := make(map[string]peMeta)
-	_ = json.Unmarshal(bytes.TrimSpace(out), &res)
+	var byPath map[string]peMeta
+	_ = json.Unmarshal(bytes.TrimSpace(out), &byPath)
+	res := make(map[string]peMeta, len(byPath))
+	for path, pe := range byPath {
+		res[windowsPathKey(path)] = pe
+	}
 	return res
 }
