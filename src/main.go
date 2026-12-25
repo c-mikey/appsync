@@ -26,6 +26,12 @@ func main() {
 	selfupdate.CleanupOldBinary()
 
 	dataDir := resolveLocalDataDir()
+	releaseLock, ok := acquireSingleInstance(dataDir)
+	if !ok {
+		return
+	}
+	defer releaseLock()
+
 	store, err := config.NewStore(dataDir)
 	if err != nil {
 		log.Fatalf("初始化本地配置目录失败: %v", err)

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/netutil"
 )
 
 const DefaultVaultTag = "vault-binaries"
@@ -113,7 +114,7 @@ func UploadAssetToGitHubVault(ctx context.Context, repoURL, token, localFilePath
 		return nil, errors.New("文件超过 GitHub Releases 单文件 2GB 上限，建议使用局域网配对直传")
 	}
 
-	client := &http.Client{Timeout: 15 * time.Minute}
+	client := netutil.AttemptClients(15 * time.Minute)[0].Client
 	relID, existingAssets, err := ensureVaultRelease(ctx, client, owner, repo, token)
 	if err != nil {
 		return nil, err

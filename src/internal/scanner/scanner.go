@@ -75,6 +75,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	regExeSet := make(map[string]bool, len(regApps))
 	regDirSet := make([]string, 0, len(regApps))
 	regNameKeys := make(map[string]bool, len(regApps))
+	regCanonicalKeys := make(map[string]bool, len(regApps))
 	for _, ra := range regApps {
 		if ra.ExePath != "" {
 			regExeSet[strings.ToLower(ra.ExePath)] = true
@@ -86,9 +87,12 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			regDirSet = append(regDirSet, strings.ToLower(strings.TrimRight(ra.InstallLocation, `\/`)))
 		}
 		regNameKeys[normalizeKey(ra.Name)] = true
+		if ck := CanonicalAppKey(ra.Name); ck != "" {
+			regCanonicalKeys[ck] = true
+		}
 	}
 
-	belongsToReg := func(exeLow string) bool {
+	belongsToReg := func(exeLow, nameHint string) bool {
 		if regExeSet[exeLow] {
 			return true
 		}
@@ -96,6 +100,9 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			if d != "" && strings.HasPrefix(exeLow, d+`\`) {
 				return true
 			}
+		}
+		if ck := CanonicalAppKey(nameHint); ck != "" && regCanonicalKeys[ck] {
+			return true
 		}
 		return false
 	}
@@ -108,7 +115,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	portableByDir := make(map[string]candidateApp)
 	addPortable := func(exePath, nameHint, discoveredVia string) {
 		low := strings.ToLower(exePath)
-		if isSystemPath(low) || isUninstallerOrHelper(exePath, nameHint) || belongsToReg(low) {
+		if isSystemPath(low) || isUninstallerOrHelper(exePath, nameHint) || belongsToReg(low, nameHint) {
 			return
 		}
 		if strings.Contains(low, `\temp\`) || strings.Contains(low, `\downloads\`) {
@@ -123,6 +130,9 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			kind := model.InstallKindPortable
 			if strings.Contains(low, `\microsoft\windowsapps\`) {
 				kind = model.InstallKindMSIX
+			} else if discoveredVia != "portable_dir" && looksLikeInstalledApp(exePath) {
+				// 位于 Program Files / AppData\Local\Programs 或自带标准卸载器的软件属于官方安装版，绝不能错标为「绿色免安装」
+				kind = model.InstallKindInstaller
 			}
 			portableByDir[parent] = candidateApp{
 				Name:            name,
@@ -201,11 +211,14 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if isSelfApp(c.Name, c.ExePath, pe.ProductName) {
 			continue
 		}
-		// 过滤 Windows 自带附件（IE / WordPad / WMP）以及 PE 产品名暴露出的卸载/更新辅助程序、驱动安装器
-		if c.InstallKind == model.InstallKindPortable && (isOSBuiltin(c.Name, pe.ProductName) || isUninstallerOrHelper(c.ExePath, pe.ProductName)) {
+		// 无论注册表项还是便携项，一律过滤软件自带卸载器、更新助手与驱动安装器（解决「(仅用做移除) / uninst.exe」漏网）
+		if isUninstallerOrHelper(c.ExePath, c.Name) || isUninstallerOrHelper(c.ExePath, pe.ProductName) {
 			continue
 		}
-		if noiseNameRe.MatchString(pe.ProductName) {
+		if c.InstallKind == model.InstallKindPortable && isOSBuiltin(c.Name, pe.ProductName) {
+			continue
+		}
+		if noiseNameRe.MatchString(pe.ProductName) || noiseNameRe.MatchString(c.Name) {
 			continue
 		}
 
@@ -268,12 +281,14 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			source.ResolvedBy = "electron_meta"
 		} else if electron != nil && (electron.Homepage != "" || electron.URL != "") {
 			u := firstNonEmpty(electron.Homepage, electron.URL)
-			exactSignals = append(exactSignals, "electron_url")
-			if source.Kind == "unknown" {
-				source.Kind = "official_web"
-				source.HomepageURL = u
-				source.Confidence = 0.90
-				source.ResolvedBy = "electron_meta"
+			if !IsMachineUpdaterURL(u) {
+				exactSignals = append(exactSignals, "electron_url")
+				if source.Kind == "unknown" {
+					source.Kind = "official_web"
+					source.HomepageURL = u
+					source.Confidence = 0.90
+					source.ResolvedBy = "electron_meta"
+				}
 			}
 		}
 		if updaterMeta != nil {
@@ -310,19 +325,21 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			}
 		}
 		if strings.HasPrefix(c.URLInfo, "http://") || strings.HasPrefix(c.URLInfo, "https://") {
-			exactSignals = append(exactSignals, "registry_url")
-			if source.HomepageURL == "" {
-				source.HomepageURL = c.URLInfo
-			}
-			if gh := extractGitHubRepoFromURL(c.URLInfo); gh != "" && source.GitHubRepo == "" {
-				source.Kind = "github_release"
-				source.GitHubRepo = gh
-				source.Confidence = 0.95
-				source.ResolvedBy = "registry_url"
-			} else if source.Kind == "unknown" {
-				source.Kind = "official_web"
-				source.Confidence = 0.85
-				source.ResolvedBy = "registry_url"
+			if !IsMachineUpdaterURL(c.URLInfo) {
+				exactSignals = append(exactSignals, "registry_url")
+				if source.HomepageURL == "" {
+					source.HomepageURL = c.URLInfo
+				}
+				if gh := extractGitHubRepoFromURL(c.URLInfo); gh != "" && source.GitHubRepo == "" {
+					source.Kind = "github_release"
+					source.GitHubRepo = gh
+					source.Confidence = 0.95
+					source.ResolvedBy = "registry_url"
+				} else if source.Kind == "unknown" {
+					source.Kind = "official_web"
+					source.Confidence = 0.85
+					source.ResolvedBy = "registry_url"
+				}
 			}
 		}
 		if zoneURL != "" {
@@ -347,6 +364,18 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			clueSignals = append(clueSignals, "registry_publisher")
 		}
 
+		version := NormalizeVersion(firstNonEmpty(c.Version, pe.ProductVersion))
+		publisher := firstNonEmpty(c.Publisher, pe.CompanyName)
+		displayName := c.Name
+		if c.DiscoverySource == "muicache" && pe.ProductName != "" && !strings.Contains(strings.ToLower(pe.ProductName), "operating system") {
+			displayName = pe.ProductName
+		}
+
+		// 若仍未识别出官方下载源，尝试命中内置常见官方软件权威目录（Node.js / WinRAR / Tailscale / VS Code / Sip 等）
+		if ApplyKnownOfficialSource(displayName, &source) {
+			exactSignals = append(exactSignals, "builtin_catalog")
+		}
+
 		tier := model.Tier3Unknown
 		srcStatus := model.SourceUnresolved
 		if len(exactSignals) > 0 {
@@ -355,13 +384,6 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		} else if len(clueSignals) > 0 {
 			tier = model.Tier2Clues
 			srcStatus = model.SourceNeedsAI
-		}
-
-		version := firstNonEmpty(c.Version, pe.ProductVersion)
-		publisher := firstNonEmpty(c.Publisher, pe.CompanyName)
-		displayName := c.Name
-		if c.DiscoverySource == "muicache" && pe.ProductName != "" && !strings.Contains(strings.ToLower(pe.ProductName), "operating system") {
-			displayName = pe.ProductName
 		}
 
 		appID := buildAppID(displayName, publisher, source)
@@ -399,10 +421,19 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			entry.ExeName = ""
 		}
 
-		// 去重键：优先按 appID，若便携版撞了已登记软件的规范化名则合并到登记软件
-		dedupKey := appID
-		if c.InstallKind == model.InstallKindPortable && regNameKeys[normalizeKey(displayName)] {
+		// 去重键：优先按 appID，若便携版/快捷方式项撞了已登记软件的规范化名（已剥离版本号与位数）则跳过/合并
+		canonKey := CanonicalAppKey(displayName)
+		if c.DiscoverySource != "registry" && (regNameKeys[normalizeKey(displayName)] || (canonKey != "" && regCanonicalKeys[canonKey])) {
 			continue
+		}
+		dedupKey := appID
+		if canonKey != "" {
+			for existingKey, existingApp := range dedupApps {
+				if CanonicalAppKey(existingApp.DisplayName) == canonKey {
+					dedupKey = existingKey
+					break
+				}
+			}
 		}
 		if prev, exists := dedupApps[dedupKey]; exists {
 			dedupApps[dedupKey] = mergeDuplicateEntry(prev, entry)
@@ -513,6 +544,47 @@ func isOSBuiltin(name, peProduct string) bool {
 	return false
 }
 
+// looksLikeInstalledApp 判断非注册表直接命中的可执行程序是否实际属于官方安装版（而非绿色免安装版）
+func looksLikeInstalledApp(exePath string) bool {
+	low := strings.ToLower(filepath.Clean(exePath))
+	installerPathMarkers := []string{
+		`\program files\`,
+		`\program files (x86)\`,
+		`\appdata\local\programs\`,
+		`\programdata\`,
+		`\adobe\`,
+		`\autodesk\`,
+		`\microsoft office\`,
+		`\jetbrains\`,
+	}
+	for _, m := range installerPathMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	// 检查同目录或上一级目录是否存在标准卸载器（unins000.exe / uninstall.exe / maintenancetool.exe 等）
+	dir := filepath.Dir(exePath)
+	for _, checkDir := range []string{dir, filepath.Dir(dir)} {
+		entries, err := os.ReadDir(checkDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			n := strings.ToLower(e.Name())
+			if strings.HasPrefix(n, "unins") && strings.HasSuffix(n, ".exe") {
+				return true
+			}
+			if n == "uninstall.exe" || n == "uninst.exe" || n == "maintenancetool.exe" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func buildAppID(displayName, publisher string, src model.SourceInfo) string {
 	if src.WingetID != "" {
 		return strings.ToLower(src.WingetID)
@@ -527,7 +599,10 @@ func buildAppID(displayName, publisher string, src model.SourceInfo) string {
 	if runes := []rune(pub); len(runes) > 16 {
 		pub = string(runes[:16])
 	}
-	name := normalizeKey(displayName)
+	name := CanonicalAppKey(displayName)
+	if name == "" {
+		name = normalizeKey(displayName)
+	}
 	if name == "" {
 		name = "unknown"
 	}

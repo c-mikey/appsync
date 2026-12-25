@@ -235,8 +235,8 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[
 		}
 	}
 
-	// 4. Sparkle 自动更新源（SUFeedURL）
-	if sparkleURL != "" && (strings.HasPrefix(sparkleURL, "http://") || strings.HasPrefix(sparkleURL, "https://")) {
+	// 4. Sparkle 自动更新源（SUFeedURL）——仅记录非机器 feed 的真实主页
+	if sparkleURL != "" && (strings.HasPrefix(sparkleURL, "http://") || strings.HasPrefix(sparkleURL, "https://")) && !IsMachineUpdaterURL(sparkleURL) {
 		exactSignals = append(exactSignals, "sparkle_feed")
 		if src.Kind == "unknown" {
 			src.Kind = "official_web"
@@ -265,6 +265,10 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[
 			src.Confidence = 0.95
 			src.ResolvedBy = "mas_receipt"
 		}
+	}
+
+	if ApplyKnownOfficialSource(displayName, &src) {
+		exactSignals = append(exactSignals, "builtin_catalog")
 	}
 
 	publisher := inferPublisherFromBundleID(bundleID, copyright)

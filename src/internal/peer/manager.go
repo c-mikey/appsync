@@ -386,3 +386,62 @@ func (m *Manager) GetPairedPeer(machineID string) (PairedPeerInfo, bool) {
 	info, ok := m.pairedPeers[machineID]
 	return info, ok
 }
+
+// AllPairedPeers 导出全部已配对设备的直连信息（供持久化到磁盘）
+func (m *Manager) AllPairedPeers() map[string]PairedPeerInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string]PairedPeerInfo, len(m.pairedPeers))
+	for k, v := range m.pairedPeers {
+		out[k] = v
+	}
+	return out
+}
+
+// LoadPairedPeers 启动时恢复之前持久化的已配对设备直连信息
+func (m *Manager) LoadPairedPeers(peers map[string]PairedPeerInfo) {
+	if len(peers) == 0 {
+		return
+	}
+	m.mu.Lock()
+	for k, v := range peers {
+		if k != "" {
+			m.pairedPeers[k] = v
+		}
+	}
+	m.mu.Unlock()
+}
+
+// RefreshLANPeer 若已配对设备保留了局域网直连地址与凭证，尝试实时双向拉取对方最新软件清单与图标
+func (m *Manager) RefreshLANPeer(ctx context.Context, machineID string) (*PeerBundle, error) {
+	info, ok := m.GetPairedPeer(machineID)
+	if !ok || info.BaseURL == "" || info.AuthToken == "" {
+		return nil, errors.New("该设备当前无可用局域网直连通道")
+	}
+	client := &http.Client{
+		Timeout:   4 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	localBundle, _ := m.buildLocalBundle()
+	localPayload, _ := MarshalPeerBundle(localBundle.Manifest, localBundle.Icons)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, info.BaseURL+"/api/exchange", bytes.NewReader(localPayload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-AppSync-Token", info.AuthToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
+	if err != nil {
+		return nil, err
+	}
+	return UnmarshalPeerBundle(bodyBytes)
+}

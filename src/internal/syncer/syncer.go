@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/scanner"
 )
 
 // MachineSummary 同步仓库中每台设备的摘要信息
@@ -98,16 +99,67 @@ func LoadMachineByID(repoDir string, machineID string) (*model.MachineManifest, 
 	return LoadManifest(p)
 }
 
-// CompareManifests 确定性计算两台设备的软件差异（零 AI 消耗）
+// CompareManifests 确定性计算两台设备的软件差异（零 AI 消耗，按 appId / GitHub / Winget / 规范化去版本号基础名 / 唯一 exe 名多层精准匹配）
 func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 	localByID := make(map[string]model.AppEntry, len(local.Apps))
 	localByName := make(map[string]model.AppEntry, len(local.Apps))
+	localByCanon := make(map[string]model.AppEntry, len(local.Apps))
+	localByRepo := make(map[string]model.AppEntry, len(local.Apps))
+	localByWinget := make(map[string]model.AppEntry, len(local.Apps))
+	localByExe := make(map[string]model.AppEntry, len(local.Apps))
+
 	for _, a := range local.Apps {
 		if a.UserState == model.StateIgnored {
 			continue
 		}
 		localByID[a.AppID] = a
-		localByName[normalizeKey(a.DisplayName)] = a
+		if nk := normalizeKey(a.DisplayName); nk != "" {
+			localByName[nk] = a
+		}
+		if ck := scanner.CanonicalAppKey(a.DisplayName); ck != "" {
+			localByCanon[ck] = a
+		}
+		if a.Source.GitHubRepo != "" {
+			localByRepo[strings.ToLower(strings.TrimSpace(a.Source.GitHubRepo))] = a
+		}
+		if a.Source.WingetID != "" {
+			localByWinget[strings.ToLower(strings.TrimSpace(a.Source.WingetID))] = a
+		}
+		if ek := uniqueExeKey(a.ExeName); ek != "" {
+			localByExe[ek] = a
+		}
+	}
+
+	matchLocal := func(rApp model.AppEntry) (model.AppEntry, bool) {
+		if l, ok := localByID[rApp.AppID]; ok {
+			return l, true
+		}
+		if rApp.Source.GitHubRepo != "" {
+			if l, ok := localByRepo[strings.ToLower(strings.TrimSpace(rApp.Source.GitHubRepo))]; ok {
+				return l, true
+			}
+		}
+		if rApp.Source.WingetID != "" {
+			if l, ok := localByWinget[strings.ToLower(strings.TrimSpace(rApp.Source.WingetID))]; ok {
+				return l, true
+			}
+		}
+		if nk := normalizeKey(rApp.DisplayName); nk != "" {
+			if l, ok := localByName[nk]; ok {
+				return l, true
+			}
+		}
+		if ck := scanner.CanonicalAppKey(rApp.DisplayName); ck != "" {
+			if l, ok := localByCanon[ck]; ok {
+				return l, true
+			}
+		}
+		if ek := uniqueExeKey(rApp.ExeName); ek != "" {
+			if l, ok := localByExe[ek]; ok {
+				return l, true
+			}
+		}
+		return model.AppEntry{}, false
 	}
 
 	remoteMatchedLocal := make(map[string]bool)
@@ -126,10 +178,7 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 		if rApp.UserState == model.StateIgnored {
 			continue
 		}
-		lApp, ok := localByID[rApp.AppID]
-		if !ok {
-			lApp, ok = localByName[normalizeKey(rApp.DisplayName)]
-		}
+		lApp, ok := matchLocal(rApp)
 		if !ok {
 			rCopy := rApp
 			items = append(items, model.DiffItem{
@@ -144,6 +193,9 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 		}
 
 		remoteMatchedLocal[lApp.AppID] = true
+		if ck := scanner.CanonicalAppKey(lApp.DisplayName); ck != "" {
+			remoteMatchedLocal["canon:"+ck] = true
+		}
 		rCopy, lCopy := rApp, lApp
 		if compareVersion(rApp.Version, lApp.Version) > 0 {
 			items = append(items, model.DiffItem{
@@ -172,7 +224,8 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 
 	for i := range local.Apps {
 		lApp := local.Apps[i]
-		if lApp.UserState == model.StateIgnored || remoteMatchedLocal[lApp.AppID] {
+		ck := scanner.CanonicalAppKey(lApp.DisplayName)
+		if lApp.UserState == model.StateIgnored || remoteMatchedLocal[lApp.AppID] || (ck != "" && remoteMatchedLocal["canon:"+ck]) {
 			continue
 		}
 		lCopy := lApp
@@ -214,15 +267,34 @@ func normalizeKey(s string) string {
 	return b.String()
 }
 
-// compareVersion 轻量语义化版本号比较：a > b 返回 1，a < b 返回 -1，相等返回 0
+var genericExeNames = map[string]bool{
+	"app.exe":      true,
+	"main.exe":     true,
+	"client.exe":   true,
+	"launcher.exe": true,
+	"start.exe":    true,
+	"run.exe":      true,
+	"index.exe":    true,
+	"electron.exe": true,
+}
+
+func uniqueExeKey(exeName string) string {
+	low := strings.ToLower(strings.TrimSpace(exeName))
+	if low == "" || genericExeNames[low] {
+		return ""
+	}
+	return low
+}
+
+// compareVersion 轻量语义化版本号比较（兼容逗号分隔格式如 "1, 4, 25, 306"）：a > b 返回 1，a < b 返回 -1，相等返回 0
 func compareVersion(a, b string) int {
-	a = strings.TrimPrefix(strings.TrimSpace(a), "v")
-	b = strings.TrimPrefix(strings.TrimSpace(b), "v")
+	a = strings.TrimPrefix(strings.TrimPrefix(scanner.NormalizeVersion(a), "v"), "V")
+	b = strings.TrimPrefix(strings.TrimPrefix(scanner.NormalizeVersion(b), "v"), "V")
 	if a == "" || b == "" || a == b {
 		return 0
 	}
-	pa := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '-' || r == '_' })
-	pb := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '-' || r == '_' })
+	pa := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '-' || r == '_' || r == ',' || r == ' ' })
+	pb := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '-' || r == '_' || r == ',' || r == ' ' })
 	n := len(pa)
 	if len(pb) > n {
 		n = len(pb)

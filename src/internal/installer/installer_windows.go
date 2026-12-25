@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +21,9 @@ import (
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/netutil"
 	"github.com/appsync-project/appsync/internal/peer"
+	"github.com/appsync-project/appsync/internal/scanner"
 )
 
 // TaskStatus 单个安装任务实时状态
@@ -70,12 +71,35 @@ type Manager struct {
 	mu           sync.RWMutex
 	state        InstallBatchState
 	downloadRoot string
+	targetDirs   map[string]string // appId -> 原地升级目标目录（避免绿色版升级解压到错误目录）
 	cancel       context.CancelFunc
 	runID        uint64
 }
 
 func NewManager(downloadRoot string) *Manager {
-	return &Manager{downloadRoot: downloadRoot}
+	return &Manager{downloadRoot: downloadRoot, targetDirs: make(map[string]string)}
+}
+
+// SetTargetDir 为指定软件登记原地升级安装目录（仅本机内存，用于绿色版覆盖升级）
+func (m *Manager) SetTargetDir(appID, rawDir string) {
+	if appID == "" || strings.TrimSpace(rawDir) == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.targetDirs == nil {
+		m.targetDirs = make(map[string]string)
+	}
+	m.targetDirs[appID] = rawDir
+	m.mu.Unlock()
+}
+
+func (m *Manager) getTargetDir(appID string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.targetDirs == nil {
+		return ""
+	}
+	return m.targetDirs[appID]
 }
 
 func (m *Manager) GetState() InstallBatchState {
@@ -252,26 +276,26 @@ func (m *Manager) executeOne(
 		}
 	}
 
-	// 通道 2：官方 Winget 源（若锁定自定义来源则跳过官版）
-	if !app.CustomLocked && src.WingetID != "" {
-		if err := m.installViaWinget(ctx, idx, src.WingetID); err == nil {
+	// 通道 2：官方 GitHub Releases（若已识别 GitHub 仓库，优先于可能残缺的 Winget 直接拉取官方正式版并校验 SHA-256）
+	if !app.CustomLocked && src.GitHubRepo != "" {
+		if err := m.installFromGitHubRelease(ctx, idx, app, portableDestRoot, githubToken); err == nil {
 			m.markFinished(idx, true)
 			return
 		} else if ctx.Err() != nil {
 			return
-		} else if src.GitHubRepo == "" && src.HomepageURL == "" && src.DownloadPageURL == "" && app.BackupAsset == nil {
+		} else if src.WingetID == "" && src.HomepageURL == "" && src.DownloadPageURL == "" && app.BackupAsset == nil {
 			m.updateTask(idx, func(t *InstallTask) {
 				t.Status = StatusFailed
-				t.Message = "Winget 安装失败：" + err.Error()
+				t.Message = "GitHub Releases 安装失败：" + err.Error()
 			})
 			m.markFinished(idx, false)
 			return
 		}
 	}
 
-	// 通道 3：官方 GitHub Releases（若锁定自定义来源则跳过官版）
-	if !app.CustomLocked && src.GitHubRepo != "" {
-		if err := m.installFromGitHubRelease(ctx, idx, app, portableDestRoot); err == nil {
+	// 通道 3：官方 Winget 源（若锁定自定义来源则跳过官版）
+	if !app.CustomLocked && src.WingetID != "" {
+		if err := m.installViaWinget(ctx, idx, src.WingetID); err == nil {
 			m.markFinished(idx, true)
 			return
 		} else if ctx.Err() != nil {
@@ -279,7 +303,7 @@ func (m *Manager) executeOne(
 		} else if src.HomepageURL == "" && src.DownloadPageURL == "" && app.BackupAsset == nil {
 			m.updateTask(idx, func(t *InstallTask) {
 				t.Status = StatusFailed
-				t.Message = "GitHub Releases 安装失败：" + err.Error()
+				t.Message = "Winget 安装失败：" + err.Error()
 			})
 			m.markFinished(idx, false)
 			return
@@ -300,13 +324,16 @@ func (m *Manager) executeOne(
 		return
 	}
 
-	// 通道 4：官网或已记清的网盘/下载页兜底（打开浏览器供用户确认）
-	url := src.DownloadPageURL
-	if url == "" {
-		url = src.HomepageURL
+	// 通道 4：官网或已记清的网盘/下载页兜底（自动跳过机器 manifest 接口，打开浏览器供用户确认）
+	openURL := strings.TrimSpace(src.DownloadPageURL)
+	if openURL == "" || scanner.IsMachineUpdaterURL(openURL) {
+		openURL = strings.TrimSpace(src.HomepageURL)
 	}
-	if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
-		note := "已在浏览器打开记录的来源页面：" + url
+	if scanner.IsMachineUpdaterURL(openURL) {
+		openURL = ""
+	}
+	if strings.HasPrefix(openURL, "http://") || strings.HasPrefix(openURL, "https://") {
+		note := "已在浏览器打开官方/来源下载页：" + openURL
 		if src.ShareCode != "" {
 			note += "（提取码：" + src.ShareCode + "）"
 		}
@@ -316,7 +343,7 @@ func (m *Manager) executeOne(
 			t.Progress = 100
 			t.Message = note
 		})
-		_ = openURLInBrowser(url)
+		_ = openURLInBrowser(openURL)
 		m.markFinished(idx, true)
 		return
 	}
@@ -442,7 +469,7 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-func (m *Manager) installFromGitHubRelease(ctx context.Context, idx int, app model.AppEntry, portableDestRoot string) error {
+func (m *Manager) installFromGitHubRelease(ctx context.Context, idx int, app model.AppEntry, portableDestRoot, githubToken string) error {
 	repo := strings.TrimSpace(app.Source.GitHubRepo)
 	m.updateTask(idx, func(t *InstallTask) {
 		t.Channel = "github_release"
@@ -451,31 +478,11 @@ func (m *Manager) installFromGitHubRelease(ctx context.Context, idx int, app mod
 		t.Message = fmt.Sprintf("正在查询 GitHub %s 最新正式版...", repo)
 	})
 
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
-	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "AppSync-Windows/1.0")
-
-	client := &http.Client{Timeout: 25 * time.Second}
-	resp, err := client.Do(req)
+	rel, err := netutil.ResolveGitHubLatestRelease(ctx, repo, githubToken)
 	if err != nil {
 		return fmt.Errorf("访问 GitHub Releases 失败（请检查网络/代理）: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
-	}
-
-	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return err
-	}
-	bestName, bestURL := PickBestWindowsAsset(rel)
+	bestName, bestURL := PickBestWindowsAsset(ghReleaseFromNetutil(rel))
 	if bestURL == "" {
 		return errors.New("最新 Release 中未找到适配 Windows x64 的安装包或压缩包")
 	}
@@ -507,11 +514,40 @@ func (m *Manager) installFromGitHubRelease(ctx context.Context, idx int, app mod
 
 	ext := strings.ToLower(filepath.Ext(localFile))
 	if ext == ".zip" {
-		destDir := filepath.Join(portableDestRoot, safeFileName(app.DisplayName))
+		// 先检查压缩包内是否其实装了一个标准安装程序（如 Setup.exe / *.msi），若是则解压到临时目录后直接拉起安装向导
+		if embeddedInstaller := detectInstallerInsideZip(localFile); embeddedInstaller != "" {
+			stageDir := filepath.Join(dlDir, "unpacked-installer")
+			_ = os.RemoveAll(stageDir)
+			if err := extractZipSafely(localFile, stageDir); err != nil {
+				return err
+			}
+			instPath := filepath.Join(stageDir, filepath.FromSlash(embeddedInstaller))
+			m.updateTask(idx, func(t *InstallTask) {
+				t.Status = StatusInstalling
+				t.Progress = 90
+				t.Message = fmt.Sprintf("检测到压缩包内置安装程序 %s，正在拉起安装...", filepath.Base(instPath))
+			})
+			if err := launchInstallerAndWait(ctx, instPath); err != nil {
+				return err
+			}
+			m.updateTask(idx, func(t *InstallTask) {
+				t.Status = StatusDone
+				t.Progress = 100
+				t.TargetPath = instPath
+				t.Message = fmt.Sprintf("安装完成（%s %s）", app.DisplayName, rel.TagName)
+			})
+			return nil
+		}
+
+		// 若为本机已有绿色软件原地升级，优先覆盖原安装目录；否则解压到便携根目录
+		destDir := m.getTargetDir(app.AppID)
+		if destDir == "" {
+			destDir = filepath.Join(portableDestRoot, safeFileName(app.DisplayName))
+		}
 		m.updateTask(idx, func(t *InstallTask) {
 			t.Status = StatusInstalling
 			t.Progress = 90
-			t.Message = "正在解压绿色版到 " + destDir
+			t.Message = "正在解压安装到 " + destDir
 		})
 		if err := extractZipSafely(localFile, destDir); err != nil {
 			return err
@@ -520,7 +556,7 @@ func (m *Manager) installFromGitHubRelease(ctx context.Context, idx int, app mod
 			t.Status = StatusDone
 			t.Progress = 100
 			t.TargetPath = destDir
-			t.Message = fmt.Sprintf("已解压安装 %s (%s) 至 %s", app.DisplayName, rel.TagName, destDir)
+			t.Message = fmt.Sprintf("已安装 %s (%s) 至 %s", app.DisplayName, rel.TagName, destDir)
 		})
 		return nil
 	}
@@ -541,6 +577,52 @@ func (m *Manager) installFromGitHubRelease(ctx context.Context, idx int, app mod
 		t.Message = fmt.Sprintf("安装完成（%s %s）", app.DisplayName, rel.TagName)
 	})
 	return nil
+}
+
+func ghReleaseFromNetutil(r *netutil.GitHubRelease) ghRelease {
+	out := ghRelease{TagName: r.TagName}
+	for _, a := range r.Assets {
+		out.Assets = append(out.Assets, struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+			Size               int64  `json:"size"`
+		}{
+			Name:               a.Name,
+			BrowserDownloadURL: a.BrowserDownloadURL,
+			Size:               a.Size,
+		})
+	}
+	return out
+}
+
+// detectInstallerInsideZip 若 ZIP 内仅包含 1 个标准安装程序（如 Setup.exe / Installer.exe / .msi）则返回其相对路径
+func detectInstallerInsideZip(zipPath string) string {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return ""
+	}
+	defer r.Close()
+	var installerCand string
+	exeCount := 0
+	for _, f := range r.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		low := strings.ToLower(filepath.Base(f.Name))
+		if strings.HasSuffix(low, ".msi") {
+			return f.Name
+		}
+		if strings.HasSuffix(low, ".exe") {
+			exeCount++
+			if strings.Contains(low, "setup") || strings.Contains(low, "installer") || strings.Contains(low, "install") {
+				installerCand = f.Name
+			}
+		}
+	}
+	if exeCount == 1 && installerCand != "" {
+		return installerCand
+	}
+	return ""
 }
 
 func (m *Manager) installFromLANPeer(
@@ -646,17 +728,19 @@ func (m *Manager) downloadFileWithProgress(
 ) error {
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", "AppSync-Windows/1.0")
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
 
-	client := &http.Client{Timeout: 10 * time.Minute}
-	resp, err := client.Do(req)
+	// 自动在系统代理与直连双通道之间容错下载
+	resp, err := netutil.DoWithFallback(cctx, 10*time.Minute, func(rctx context.Context) (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(rctx, http.MethodGet, url, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("User-Agent", "AppSync-Windows/1.0")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}

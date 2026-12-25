@@ -25,10 +25,13 @@ import (
 	"github.com/appsync-project/appsync/internal/watcher"
 )
 
-// AppOverride 保存在本地 .localdata/app-overrides.json 的个性化标记（自定义锁定、私有兜底包、手动修正来源）
+// AppOverride 保存在本地 data/app-overrides.json 的个性化标记（AI/手动修正来源、自定义锁定、私有兜底包）
 type AppOverride struct {
 	CustomLocked bool               `json:"customLocked,omitempty"`
 	BackupAsset  *model.BackupAsset `json:"backupAsset,omitempty"`
+	Source       *model.SourceInfo  `json:"source,omitempty"`
+	SourceStatus model.SourceStatus `json:"sourceStatus,omitempty"`
+	PedigreeTier model.PedigreeTier `json:"pedigreeTier,omitempty"`
 }
 
 // BatchIdentifyState 批量 AI 查源的实时进度
@@ -68,6 +71,7 @@ type AppService struct {
 	selfUpdMgr    *selfupdate.Manager
 	quitFn        func()
 	batchAIState  BatchIdentifyState
+	batchAICancel context.CancelFunc
 	pendingEnroll string
 }
 
@@ -119,7 +123,9 @@ func NewAppService(store *config.Store) *AppService {
 		if len(bundle.Icons) > 0 {
 			svc.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
 		}
+		svc.savePairedPeersToDisk()
 	})
+	svc.loadPairedPeersFromDisk()
 	return svc
 }
 
@@ -150,7 +156,7 @@ func (s *AppService) ScanLocalApps() (*model.ScanResult, error) {
 	res, metaMap := scanner.ScanLocalMachineWithMeta(context.Background(), cfg.MachineID, cfg.MachineName, cfg.PortableDirs)
 	overrides := s.loadOverrides()
 
-	// 1. 合并后台监听捕获的来源（含网盘分享链接+提取码）及用户个性化锁定/私有兜底包
+	// 1. 合并后台监听捕获的来源（含网盘分享链接+提取码）及持久化的 AI/手动来源、自定义锁定、私有兜底包
 	for i := range res.Manifest.Apps {
 		app := &res.Manifest.Apps[i]
 		if app.Source.DownloadPageURL == "" && app.Source.HomepageURL == "" && app.Source.GitHubRepo == "" {
@@ -169,11 +175,48 @@ func (s *AppService) ScanLocalApps() (*model.ScanResult, error) {
 				app.ExactSignals = append(app.ExactSignals, "watcher_event")
 			}
 		}
-		if ov, ok := overrides[app.AppID]; ok {
+		ov, ok := overrides[app.AppID]
+		if !ok {
+			if ck := scanner.CanonicalAppKey(app.DisplayName); ck != "" {
+				ov, ok = overrides["canon:"+ck]
+			}
+		}
+		if ok {
 			app.CustomLocked = ov.CustomLocked
 			if ov.BackupAsset != nil {
 				app.BackupAsset = ov.BackupAsset
 			}
+			if ov.Source != nil && (ov.Source.WingetID != "" || ov.Source.GitHubRepo != "" || ov.Source.HomepageURL != "" || ov.Source.DownloadPageURL != "") {
+				app.Source = *ov.Source
+				if ov.SourceStatus != "" {
+					app.SourceStatus = ov.SourceStatus
+				} else {
+					app.SourceStatus = model.SourceIdentified
+				}
+				if ov.PedigreeTier != "" {
+					app.PedigreeTier = ov.PedigreeTier
+				} else {
+					app.PedigreeTier = model.Tier1Exact
+				}
+			}
+		}
+	}
+
+	// 重新汇总分层统计（纳入持久化 AI/手动来源与后台监听来源）
+	res.Summary.Tier1ExactCount = 0
+	res.Summary.Tier2CluesCount = 0
+	res.Summary.Tier3Count = 0
+	for _, a := range res.Manifest.Apps {
+		if !a.ActuallyUsed {
+			continue
+		}
+		switch a.PedigreeTier {
+		case model.Tier1Exact:
+			res.Summary.Tier1ExactCount++
+		case model.Tier2Clues:
+			res.Summary.Tier2CluesCount++
+		default:
+			res.Summary.Tier3Count++
 		}
 	}
 
@@ -209,7 +252,56 @@ func (s *AppService) ScanLocalApps() (*model.ScanResult, error) {
 	s.lastScan = &res
 	s.localMeta = metaMap
 	s.mu.Unlock()
+
+	// 同步刷新磁盘上的本机清单快照，保证重启、局域网共享与对比始终读到最新数据
+	s.saveCurrentLocalManifestSnapshot(&res)
 	return &res, nil
+}
+
+func (s *AppService) saveCurrentLocalManifestSnapshot(res *model.ScanResult) {
+	if res == nil || res.Manifest.MachineID == "" {
+		return
+	}
+	filtered := res.Manifest
+	used := make([]model.AppEntry, 0, len(res.Manifest.Apps))
+	for _, a := range res.Manifest.Apps {
+		if a.ActuallyUsed && a.UserState != model.StateIgnored {
+			used = append(used, a)
+		}
+	}
+	filtered.Apps = used
+	_, _ = syncer.SaveLocalManifest(s.store.SyncRepoDir(), filtered)
+}
+
+func (s *AppService) pairedPeersPath() string {
+	return filepath.Join(s.store.DataDir(), "paired-peers.json")
+}
+
+func (s *AppService) savePairedPeersToDisk() {
+	if s.peerMgr == nil {
+		return
+	}
+	peers := s.peerMgr.AllPairedPeers()
+	if len(peers) == 0 {
+		return
+	}
+	if raw, err := json.MarshalIndent(peers, "", "  "); err == nil {
+		_ = os.WriteFile(s.pairedPeersPath(), raw, 0o600)
+	}
+}
+
+func (s *AppService) loadPairedPeersFromDisk() {
+	if s.peerMgr == nil {
+		return
+	}
+	raw, err := os.ReadFile(s.pairedPeersPath())
+	if err != nil {
+		return
+	}
+	var peers map[string]peer.PairedPeerInfo
+	if json.Unmarshal(raw, &peers) == nil && len(peers) > 0 {
+		s.peerMgr.LoadPairedPeers(peers)
+	}
 }
 
 func (s *AppService) peerIconsDir() string {
@@ -470,8 +562,10 @@ func (s *AppService) IdentifyAppWithAI(appID string) (*ai.IdentifyResult, error)
 		return nil, err
 	}
 
-	// 将 AI 建议写回内存扫描缓存（主程序已做安全评级，不自动执行安装）
+	// 将 AI 建议写回内存扫描缓存并永久持久化到 app-overrides.json（刷新列表或重启绝不丢失！）
 	if targetIdx >= 0 && res.SafetyLevel != ai.SafetyRed {
+		var savedApp model.AppEntry
+		var scanSnap *model.ScanResult
 		s.mu.Lock()
 		app := &s.lastScan.Manifest.Apps[targetIdx]
 		app.Source.WingetID = res.WingetID
@@ -481,17 +575,131 @@ func (s *AppService) IdentifyAppWithAI(appID string) (*ai.IdentifyResult, error)
 		app.Source.Confidence = res.Confidence
 		app.Source.ResolvedBy = "ai:" + res.ProviderUsed
 		app.Source.Notes = res.Reason
-		if res.WingetID != "" {
-			app.Source.Kind = "winget"
-		} else if res.GitHubRepo != "" {
+		if res.GitHubRepo != "" {
 			app.Source.Kind = "github_release"
+		} else if res.WingetID != "" {
+			app.Source.Kind = "winget"
 		} else if res.HomepageURL != "" || res.DownloadPageURL != "" {
 			app.Source.Kind = "official_web"
 		}
 		app.SourceStatus = model.SourceIdentified
+		app.PedigreeTier = model.Tier1Exact
+		savedApp = *app
+		s.recomputeSummaryLocked()
+		scanSnap = s.lastScan
 		s.mu.Unlock()
+
+		s.persistAppSourceOverride(savedApp)
+		s.saveCurrentLocalManifestSnapshot(scanSnap)
 	}
 	return res, nil
+}
+
+// UpdateAppSource 允许用户手动修正或补充任意软件的来源（GitHub 仓库 / Winget / 官方或破解版下载页 / 网盘提取码）并永久落盘
+func (s *AppService) UpdateAppSource(appID, githubRepo, wingetID, homepageURL, downloadPageURL, shareCode string) (*model.ScanResult, error) {
+	s.mu.Lock()
+	if s.lastScan == nil {
+		s.mu.Unlock()
+		return nil, errors.New("请先扫描本机软件")
+	}
+	idx := -1
+	for i := range s.lastScan.Manifest.Apps {
+		if s.lastScan.Manifest.Apps[i].AppID == appID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("未找到软件: %s", appID)
+	}
+
+	app := &s.lastScan.Manifest.Apps[idx]
+	gh := strings.Trim(strings.TrimSpace(githubRepo), "/")
+	gh = strings.TrimPrefix(strings.TrimPrefix(gh, "https://github.com/"), "http://github.com/")
+	wg := strings.TrimSpace(wingetID)
+	hp := strings.TrimSpace(homepageURL)
+	dl := strings.TrimSpace(downloadPageURL)
+	sc := strings.TrimSpace(shareCode)
+
+	app.Source.GitHubRepo = gh
+	app.Source.WingetID = wg
+	app.Source.HomepageURL = hp
+	app.Source.DownloadPageURL = dl
+	app.Source.ShareCode = sc
+	app.Source.ResolvedBy = "manual_user"
+	app.Source.Confidence = 1.0
+	switch {
+	case gh != "":
+		app.Source.Kind = "github_release"
+	case wg != "":
+		app.Source.Kind = "winget"
+	case sc != "" && (dl != "" || hp != ""):
+		app.Source.Kind = "cloud_share"
+	case dl != "" || hp != "":
+		app.Source.Kind = "official_web"
+	default:
+		app.Source.Kind = "unknown"
+	}
+	if app.Source.Kind != "unknown" {
+		app.SourceStatus = model.SourceIdentified
+		app.PedigreeTier = model.Tier1Exact
+	} else {
+		app.SourceStatus = model.SourceUnresolved
+	}
+	savedApp := *app
+	s.recomputeSummaryLocked()
+	scanSnap := s.lastScan
+	s.mu.Unlock()
+
+	s.persistAppSourceOverride(savedApp)
+	s.saveCurrentLocalManifestSnapshot(scanSnap)
+	return scanSnap, nil
+}
+
+func (s *AppService) persistAppSourceOverride(app model.AppEntry) {
+	ov := s.loadOverrides()
+	srcCopy := app.Source
+	entry := ov[app.AppID]
+	entry.Source = &srcCopy
+	entry.SourceStatus = app.SourceStatus
+	entry.PedigreeTier = app.PedigreeTier
+	ov[app.AppID] = entry
+	if ck := scanner.CanonicalAppKey(app.DisplayName); ck != "" {
+		cEntry := ov["canon:"+ck]
+		cEntry.Source = &srcCopy
+		cEntry.SourceStatus = app.SourceStatus
+		cEntry.PedigreeTier = app.PedigreeTier
+		cEntry.CustomLocked = entry.CustomLocked
+		if entry.BackupAsset != nil {
+			cEntry.BackupAsset = entry.BackupAsset
+		}
+		ov["canon:"+ck] = cEntry
+	}
+	_ = s.saveOverrides(ov)
+}
+
+func (s *AppService) recomputeSummaryLocked() {
+	if s.lastScan == nil {
+		return
+	}
+	var t1, t2, t3 int
+	for _, a := range s.lastScan.Manifest.Apps {
+		if !a.ActuallyUsed {
+			continue
+		}
+		switch a.PedigreeTier {
+		case model.Tier1Exact:
+			t1++
+		case model.Tier2Clues:
+			t2++
+		default:
+			t3++
+		}
+	}
+	s.lastScan.Summary.Tier1ExactCount = t1
+	s.lastScan.Summary.Tier2CluesCount = t2
+	s.lastScan.Summary.Tier3Count = t3
 }
 
 // SyncNow 将本机清单写入分设备 JSON，并与配置的 GitHub 私有仓库同步
@@ -535,15 +743,31 @@ func (s *AppService) CreateDemoMachine() ([]syncer.MachineSummary, error) {
 	return s.ListSyncedMachines()
 }
 
-// CompareWithMachine 对比本机与指定远程设备的软件清单差异
+// CompareWithMachine 对比本机与指定远程设备的软件清单差异（若为已配对局域网设备且在线，自动拉取最新实时清单）
 func (s *AppService) CompareWithMachine(remoteMachineID string) (*model.DiffResult, error) {
 	scan, err := s.GetLastScan()
 	if err != nil {
 		return nil, err
 	}
+	// 尝试通过持久化的局域网通道静默拉取对方最新清单与真实图标（离线或非局域网时 4s 内无感回退本地缓存）
+	if bundle, rErr := s.peerMgr.RefreshLANPeer(context.Background(), remoteMachineID); rErr == nil && bundle != nil && bundle.Manifest.MachineID != "" {
+		_, _ = syncer.SaveLocalManifest(s.store.SyncRepoDir(), bundle.Manifest)
+		if len(bundle.Icons) > 0 {
+			s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
+		}
+	}
+
 	remote, err := syncer.LoadMachineByID(s.store.SyncRepoDir(), remoteMachineID)
 	if err != nil {
 		return nil, fmt.Errorf("读取目标设备清单失败: %w", err)
+	}
+	// 为旧版快照中尚未包含内置权威源的远端条目自动补齐官方目录（如 Sip / Node.js / WinRAR / Tailscale）
+	for i := range remote.Apps {
+		if !remote.Apps[i].CustomLocked {
+			if scanner.ApplyKnownOfficialSource(remote.Apps[i].DisplayName, &remote.Apps[i].Source) {
+				remote.Apps[i].SourceStatus = model.SourceIdentified
+			}
+		}
 	}
 	// 只对比本机「真用过」的软件
 	localFiltered := scan.Manifest
@@ -659,6 +883,7 @@ func (s *AppService) ConnectByLANPeer(ips []string, port int, pin string) (*Peer
 	if len(bundle.Icons) > 0 {
 		s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
 	}
+	s.savePairedPeersToDisk()
 	return &PeerConnectResult{
 		Success:     true,
 		Message:     fmt.Sprintf("已与「%s」完成局域网双向配对（同步 %d 款软件、%d 个真实图标）", bundle.Manifest.MachineName, len(bundle.Manifest.Apps), len(bundle.Icons)),
@@ -682,6 +907,7 @@ func (s *AppService) ConnectByPairCode(code string, customRelayURL string) (*Pee
 	if len(bundle.Icons) > 0 {
 		s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
 	}
+	s.savePairedPeersToDisk()
 	modeTip := "双方已端到端加密双向同步"
 	if info.Mode == "lan_direct" {
 		modeTip = "双方已局域网双向直连（绿色版支持点对点直传）"
@@ -705,6 +931,24 @@ func (s *AppService) GetBatchIdentifyState() BatchIdentifyState {
 	defer s.mu.RUnlock()
 	cp := s.batchAIState
 	cp.Logs = append([]string(nil), s.batchAIState.Logs...)
+	return cp
+}
+
+func (s *AppService) CancelBatchIdentify() BatchIdentifyState {
+	s.mu.Lock()
+	cancel := s.batchAICancel
+	s.batchAICancel = nil
+	if s.batchAIState.Running {
+		s.batchAIState.Running = false
+		s.batchAIState.CurrentApp = ""
+		s.batchAIState.Logs = append(s.batchAIState.Logs, "已由用户手动停止批量识别。")
+	}
+	cp := s.batchAIState
+	cp.Logs = append([]string(nil), s.batchAIState.Logs...)
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	return cp
 }
 
@@ -747,6 +991,8 @@ func (s *AppService) StartBatchIdentify(maxCount int) (BatchIdentifyState, error
 		pending = pending[:maxCount]
 	}
 
+	bctx, bcancel := context.WithCancel(context.Background())
+	s.batchAICancel = bcancel
 	s.batchAIState = BatchIdentifyState{
 		Running: true,
 		Total:   len(pending),
@@ -756,12 +1002,19 @@ func (s *AppService) StartBatchIdentify(maxCount int) (BatchIdentifyState, error
 	s.mu.Unlock()
 
 	go func() {
+		defer bcancel()
 		for _, item := range pending {
+			if bctx.Err() != nil {
+				break
+			}
 			s.mu.Lock()
 			s.batchAIState.CurrentApp = item.name
 			s.mu.Unlock()
 
 			res, err := s.IdentifyAppWithAI(item.appID)
+			if bctx.Err() != nil {
+				break
+			}
 			s.mu.Lock()
 			s.batchAIState.Completed++
 			if err != nil {
@@ -787,7 +1040,8 @@ func (s *AppService) StartBatchIdentify(maxCount int) (BatchIdentifyState, error
 		s.mu.Lock()
 		s.batchAIState.Running = false
 		s.batchAIState.CurrentApp = ""
-		s.batchAIState.Logs = append(s.batchAIState.Logs, "批量 AI 查源已全部结束。")
+		s.batchAICancel = nil
+		s.batchAIState.Logs = append(s.batchAIState.Logs, "批量 AI 查源已结束（结果已永久保存）。")
 		s.mu.Unlock()
 	}()
 
@@ -838,15 +1092,25 @@ func (s *AppService) StartBatchInstall(remoteMachineID string, appIDs []string) 
 	}
 	ghToken := s.store.DecryptGitHubToken(cfg)
 
-	// 体验增强：如果某个待获取的远程软件没有下载源、没有私有兜底包且当前不是局域网直连，
-	// 但本机已配置可用 AI 引擎，自动现场用 AI 识别一次官网/GitHub/Winget 后直接安装，无需回源电脑重扫！
+	// 体验增强：
+	// 1) 先用内置权威官方目录补齐旧版远端清单缺失的来源（如 Sip / Node.js / WinRAR / Tailscale）；
+	// 2) 若仍无可用下载源且本机已配可用 AI，不再因历史局域网记录而误跳过，直接现场查源并回写磁盘缓存！
+	remoteUpdated := false
+	for i := range selected {
+		a := &selected[i]
+		if !a.CustomLocked {
+			if scanner.ApplyKnownOfficialSource(a.DisplayName, &a.Source) {
+				a.SourceStatus = model.SourceIdentified
+				remoteUpdated = true
+			}
+		}
+	}
 	if cfg != nil && len(selected) <= 5 {
-		hasDirectLAN := peerPtr != nil && peerPtr.BaseURL != ""
 		var provider ai.Provider
 		for i := range selected {
 			a := &selected[i]
 			noSource := a.Source.WingetID == "" && a.Source.GitHubRepo == "" && a.Source.HomepageURL == "" && a.Source.DownloadPageURL == ""
-			if !noSource || a.BackupAsset != nil || (hasDirectLAN && a.InstallKind == model.InstallKindPortable) {
+			if !noSource || a.BackupAsset != nil {
 				continue
 			}
 			if provider == nil {
@@ -873,15 +1137,30 @@ func (s *AppService) StartBatchInstall(remoteMachineID string, appIDs []string) 
 				a.Source.Confidence = res.Confidence
 				a.Source.ResolvedBy = "ai_ondemand"
 				switch {
-				case res.WingetID != "":
-					a.Source.Kind = "winget"
 				case res.GitHubRepo != "":
 					a.Source.Kind = "github_release"
+				case res.WingetID != "":
+					a.Source.Kind = "winget"
 				case res.HomepageURL != "" || res.DownloadPageURL != "":
 					a.Source.Kind = "official_web"
 				}
+				a.SourceStatus = model.SourceIdentified
+				remoteUpdated = true
 			}
 		}
+	}
+	if remoteUpdated {
+		byID := make(map[string]model.AppEntry, len(selected))
+		for _, a := range selected {
+			byID[a.AppID] = a
+		}
+		for i := range remote.Apps {
+			if upd, ok := byID[remote.Apps[i].AppID]; ok {
+				remote.Apps[i].Source = upd.Source
+				remote.Apps[i].SourceStatus = upd.SourceStatus
+			}
+		}
+		_, _ = syncer.SaveLocalManifest(s.store.SyncRepoDir(), *remote)
 	}
 
 	return s.installMgr.StartBatch(selected, portableRoot, peerPtr, ghToken, func() {
@@ -1121,6 +1400,10 @@ func (s *AppService) UpgradeLocalApp(appID string) (installer.InstallBatchState,
 	portableRoot := filepath.Join(s.store.DataDir(), "portable-apps")
 	if cfg != nil && len(cfg.PortableDirs) > 0 {
 		portableRoot = cfg.PortableDirs[0]
+	}
+	// 若本机已装的绿色免安装软件有精确原目录，原地覆盖升级而非另建副本
+	if meta, mErr := s.getMeta(target.AppID); mErr == nil && meta.RawInstallDir != "" && target.InstallKind == model.InstallKindPortable {
+		s.installMgr.SetTargetDir(target.AppID, meta.RawInstallDir)
 	}
 	ghToken := s.store.DecryptGitHubToken(cfg)
 	return s.installMgr.StartBatch([]model.AppEntry{*target}, portableRoot, nil, ghToken, func() {

@@ -137,6 +137,7 @@ export default function App() {
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
   const [omniText, setOmniText] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | "installer" | "portable" | "msix" | "upgradable">("all");
+  const [syncFilter, setSyncFilter] = useState<"actionable" | "missing" | "outdated" | "synced" | "local_only" | "all">("actionable");
   const [onlyUsed, setOnlyUsed] = useState(true);
 
   // Local Scan & Real Icons
@@ -506,9 +507,46 @@ export default function App() {
     try {
       const st = await api.startBatchIdentify(0);
       setBatchAI(st);
-      showToast("ok", `正在后台识别 ${st.total} 款软件来源...`);
+      showToast("ok", `正在后台识别 ${st.total} 款软件来源（识别结果将永久保存）...`);
     } catch (e: unknown) {
       showToast("err", String(e));
+    }
+  }
+
+  async function handleCancelBatchIdentify() {
+    try {
+      const st = await api.cancelBatchIdentify();
+      setBatchAI(st);
+      showToast("ok", "已手动停止批量 AI 识别（已识别的来源已保存）");
+    } catch (e: unknown) {
+      showToast("err", String(e));
+    }
+  }
+
+  async function handleSaveManualSource(
+    app: AppEntry,
+    fields: {
+      githubRepo: string;
+      wingetId: string;
+      homepageUrl: string;
+      downloadPageUrl: string;
+      shareCode: string;
+    }
+  ) {
+    try {
+      const updated = await api.updateAppSource(
+        app.appId,
+        fields.githubRepo,
+        fields.wingetId,
+        fields.homepageUrl,
+        fields.downloadPageUrl,
+        fields.shareCode
+      );
+      setScan(updated);
+      showToast("ok", `已永久保存「${app.displayName}」的来源档案`);
+    } catch (e: unknown) {
+      showToast("err", String(e));
+      throw e;
     }
   }
 
@@ -838,6 +876,26 @@ export default function App() {
     );
   }, [diff]);
 
+  const filteredDiffItems = useMemo(() => {
+    if (!diff) return [];
+    switch (syncFilter) {
+      case "actionable":
+        return diff.items.filter(
+          (i) => i.status === "missing_on_local" || i.status === "outdated_local"
+        );
+      case "missing":
+        return diff.items.filter((i) => i.status === "missing_on_local");
+      case "outdated":
+        return diff.items.filter((i) => i.status === "outdated_local");
+      case "synced":
+        return diff.items.filter((i) => i.status === "synced");
+      case "local_only":
+        return diff.items.filter((i) => i.status === "local_only");
+      default:
+        return diff.items;
+    }
+  }, [diff, syncFilter]);
+
   const quickLookApp = useMemo(
     () => scan?.manifest.apps.find((a) => a.appId === quickLookAppId) || null,
     [scan, quickLookAppId]
@@ -1143,7 +1201,7 @@ export default function App() {
               >
                 {(
                   [
-                    ["sync", "双机同步", actionableDiffItems.length > 0 ? actionableDiffItems.length : undefined],
+                    ["sync", "跨机对比", actionableDiffItems.length > 0 ? actionableDiffItems.length : undefined],
                     ["apps", "我的软件", scan?.summary.actuallyUsed],
                     ["watcher", "动态记账", undefined],
                   ] as const
@@ -1359,30 +1417,46 @@ export default function App() {
               </div>
             )}
 
-            {/* Row 2 (Frozen): Dedicated Sync Action Bar for "双机同步" */}
+            {/* Row 2 (Frozen): Clickable Diff Filter Pills for "跨机对比" */}
             {stage === "sync" && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
-                <div className="flex items-center gap-2" style={{ color: "var(--ink-secondary)" }}>
+                <div className="flex flex-wrap items-center gap-1.5">
                   {diff ? (
-                    <>
-                      <span>
-                        对比 <strong style={{ color: "var(--ink-primary)" }}>{diff.remoteMachineName}</strong>
-                      </span>
-                      <span className="opacity-40">·</span>
-                      <span>
-                        本机缺失 <strong style={{ color: "var(--accent)" }}>{diff.missingCount}</strong>
-                      </span>
-                      <span className="opacity-40">·</span>
-                      <span>
-                        本机较旧 <strong style={{ color: "var(--warn)" }}>{diff.outdatedCount}</strong>
-                      </span>
-                      <span className="opacity-40">·</span>
-                      <span>
-                        已对齐 <strong style={{ color: "var(--ok)" }}>{diff.syncedCount}</strong>
-                      </span>
-                    </>
+                    (
+                      [
+                        ["actionable", "待补装", diff.missingCount + diff.outdatedCount, "var(--accent)"],
+                        ["missing", "本机缺失", diff.missingCount, "var(--accent)"],
+                        ["outdated", "本机较旧", diff.outdatedCount, "var(--warn)"],
+                        ["synced", "已对齐", diff.syncedCount, "var(--ok)"],
+                        ["local_only", "本机独有", diff.localOnlyCount, "var(--ink-secondary)"],
+                      ] as const
+                    ).map(([key, label, count, dotColor]) => {
+                      const active = syncFilter === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setSyncFilter(key)}
+                          className="apple-press inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium"
+                          style={{
+                            background: active ? "var(--ink-primary)" : "transparent",
+                            color: active ? "var(--bg-surface)" : "var(--ink-secondary)",
+                          }}
+                        >
+                          <span>{label}</span>
+                          <span
+                            className="font-mono text-[11px] font-semibold"
+                            style={{ color: active ? "var(--bg-surface)" : dotColor }}
+                          >
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })
                   ) : (
-                    <span>连接另一台电脑后，可在此对比并一键补齐缺失软件</span>
+                    <span style={{ color: "var(--ink-secondary)" }}>
+                      连接另一台电脑后，可在此对比并补装本机缺少的软件
+                    </span>
                   )}
                 </div>
 
@@ -1421,14 +1495,17 @@ export default function App() {
                   {selectedRemote && (
                     <button
                       type="button"
-                      onClick={() => void handleCompare(selectedRemote)}
+                      onClick={async () => {
+                        await handleCompare(selectedRemote);
+                        showToast("ok", "已刷新双机软件对比");
+                      }}
                       className="apple-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-hairline)",
                         color: "var(--ink-secondary)",
                       }}
-                      title="重新对比当前两台电脑的软件清单"
+                      title="若对方同在局域网将自动拉取最新实时清单，再重新比对"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
                       刷新对比
@@ -1594,13 +1671,21 @@ export default function App() {
           {/* Batch AI live progress strip */}
           {batchAI && batchAI.total > 0 && stage === "apps" && (
             <div className="apple-surface mb-4 rounded-[14px] px-4 py-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-medium">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium">
                   {batchAI.running
                     ? `正在后台识别：${batchAI.currentApp || "..."}（${batchAI.completed}/${batchAI.total}）`
-                    : `批量识别完成：成功 ${batchAI.succeeded} 款`}
+                    : `批量识别已结束：成功 ${batchAI.succeeded} 款（已永久保存）`}
                 </span>
-                {!batchAI.running && (
+                {batchAI.running ? (
+                  <button
+                    onClick={() => void handleCancelBatchIdentify()}
+                    className="apple-press shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                    style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+                  >
+                    停止识别
+                  </button>
+                ) : (
                   <button
                     onClick={() => setBatchAI(null)}
                     style={{ color: "var(--ink-muted)" }}
@@ -1802,21 +1887,59 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Actionable Diff List with Inline Apple Circular Progress Rings */}
+                  {/* Actionable Diff List with Honest Source Labels & Clickable Category Filtering */}
                   <div className="apple-surface overflow-hidden rounded-[16px]">
-                    {diff.items.map((it, idx) => {
+                    {filteredDiffItems.map((it, idx) => {
                       const src = it.remoteApp?.source || it.localApp?.source;
                       const activeTask = installBatch?.tasks.find((t) => t.appId === it.appId);
                       const isActionable =
                         it.status === "missing_on_local" || it.status === "outdated_local";
 
+                      const hasDirectInstall = Boolean(
+                        src?.githubRepo || src?.wingetId || it.remoteApp?.backupAsset
+                      );
+                      const hasWebLink = Boolean(
+                        (src?.downloadPageUrl || src?.homepageUrl) &&
+                          !/auto-updater|\/manifest/i.test(
+                            src?.downloadPageUrl || src?.homepageUrl || ""
+                          )
+                      );
+                      const actionLabel =
+                        it.status === "outdated_local"
+                          ? hasDirectInstall
+                            ? "一键升级"
+                            : hasWebLink
+                            ? "去官网升级"
+                            : "查源升级"
+                          : hasDirectInstall
+                          ? "一键安装"
+                          : hasWebLink
+                          ? "打开下载页"
+                          : "查源安装";
+
+                      const truthfulSubtitle = activeTask
+                        ? activeTask.message
+                        : it.status === "synced"
+                        ? "两台电脑已对齐"
+                        : it.status === "local_only"
+                        ? "仅本机已安装"
+                        : src?.githubRepo
+                        ? `GitHub 直装 · ${src.githubRepo}`
+                        : src?.wingetId
+                        ? `Winget 官方源 · ${src.wingetId}`
+                        : it.remoteApp?.backupAsset
+                        ? "私有兜底包 · 一键还原"
+                        : hasWebLink
+                        ? `官网/来源页 · ${src?.downloadPageUrl || src?.homepageUrl}`
+                        : "暂未识别下载源（点击后将先尝试 AI 现场查源）";
+
                       return (
                         <div
-                          key={it.appId}
+                          key={`${it.status}-${it.appId}`}
                           className="flex items-center justify-between gap-4 px-4 py-3.5"
                           style={{
                             borderBottom:
-                              idx === diff.items.length - 1
+                              idx === filteredDiffItems.length - 1
                                 ? "none"
                                 : "1px solid var(--border-hairline)",
                           }}
@@ -1831,23 +1954,29 @@ export default function App() {
                               }
                             />
                             <div className="min-w-0">
-                              <div className="truncate text-[13.5px] font-semibold">
-                                {it.displayName}
+                              <div className="flex items-center gap-2">
+                                <span className="truncate text-[13.5px] font-semibold">
+                                  {it.displayName}
+                                </span>
+                                {it.status === "missing_on_local" && (
+                                  <span
+                                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                                  >
+                                    本机缺失
+                                  </span>
+                                )}
+                                {it.status === "outdated_local" && (
+                                  <span
+                                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                                    style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+                                  >
+                                    可升级
+                                  </span>
+                                )}
                               </div>
                               <div className="mt-0.5 truncate text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-                                {activeTask
-                                  ? activeTask.message
-                                  : src?.wingetId
-                                  ? `官方源 · ${src.wingetId}`
-                                  : src?.githubRepo
-                                  ? `GitHub · ${src.githubRepo}`
-                                  : it.remoteApp?.backupAsset
-                                  ? "私有云兜底包就绪"
-                                  : it.status === "synced"
-                                  ? "两台电脑版本一致"
-                                  : it.status === "local_only"
-                                  ? "仅本机已安装"
-                                  : "支持局域网直传或来源页安装"}
+                                {truthfulSubtitle}
                               </div>
                             </div>
                           </div>
@@ -1859,7 +1988,7 @@ export default function App() {
                                 : it.remoteVersion || it.localVersion || ""}
                             </span>
 
-                            {activeTask && activeTask.status !== "done" && activeTask.status !== "failed" && activeTask.status !== "opened_browser" ? (
+                            {activeTask && activeTask.status !== "done" && activeTask.status !== "failed" && activeTask.status !== "opened_browser" && activeTask.status !== "cancelled" ? (
                               <CircularProgress progress={activeTask.progress} />
                             ) : activeTask?.status === "done" ? (
                               <span className="inline-flex items-center gap-1 text-xs font-semibold" style={{ color: "var(--ok)" }}>
@@ -1868,10 +1997,21 @@ export default function App() {
                             ) : isActionable ? (
                               <button
                                 onClick={() => handleInstallSingleDiffItem(it)}
-                                className="apple-press rounded-full px-4 py-1.5 text-xs font-bold"
-                                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                                className="apple-press rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                                style={{
+                                  background: hasDirectInstall
+                                    ? "var(--accent)"
+                                    : hasWebLink
+                                    ? "var(--accent-soft)"
+                                    : "var(--bg-surface-alt)",
+                                  color: hasDirectInstall
+                                    ? "#fff"
+                                    : hasWebLink
+                                    ? "var(--accent)"
+                                    : "var(--ink-secondary)",
+                                }}
                               >
-                                {it.status === "outdated_local" ? "更新" : "获取"}
+                                {actionLabel}
                               </button>
                             ) : (
                               <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
@@ -1882,6 +2022,11 @@ export default function App() {
                         </div>
                       );
                     })}
+                    {filteredDiffItems.length === 0 && (
+                      <div className="py-14 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
+                        当前分类下没有软件项
+                      </div>
+                    )}
                   </div>
                 </>
               ) : (
@@ -1942,6 +2087,7 @@ export default function App() {
           backingUp={backingUpId === quickLookApp.appId}
           onClose={() => setQuickLookAppId(null)}
           onIdentify={handleIdentify}
+          onSaveSource={handleSaveManualSource}
           onToggleLock={handleToggleCustomLock}
           onBackup={handleBackupToVault}
           onUpgrade={(a) => {

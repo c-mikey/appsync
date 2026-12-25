@@ -50,8 +50,26 @@ export const api = {
     AppService.TestAIConnection((kind || "") as never) as unknown as Promise<ConnectionTestResult>,
   identifyAppWithAI: (appId: string) =>
     AppService.IdentifyAppWithAI(appId) as unknown as Promise<IdentifyResult>,
+  updateAppSource: (
+    appId: string,
+    githubRepo: string,
+    wingetId: string,
+    homepageUrl: string,
+    downloadPageUrl: string,
+    shareCode: string
+  ) =>
+    AppService.UpdateAppSource(
+      appId,
+      githubRepo,
+      wingetId,
+      homepageUrl,
+      downloadPageUrl,
+      shareCode
+    ) as unknown as Promise<ScanResult>,
   startBatchIdentify: (maxCount = 0) =>
     AppService.StartBatchIdentify(maxCount) as unknown as Promise<BatchIdentifyState>,
+  cancelBatchIdentify: () =>
+    AppService.CancelBatchIdentify() as unknown as Promise<BatchIdentifyState>,
   getBatchIdentifyState: () =>
     AppService.GetBatchIdentifyState() as unknown as Promise<BatchIdentifyState>,
   syncNow: () => AppService.SyncNow() as unknown as Promise<GitSyncStatus>,

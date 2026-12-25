@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/netutil"
 	"github.com/appsync-project/appsync/internal/peer"
 )
 
@@ -72,6 +72,9 @@ type Manager struct {
 func NewManager(downloadRoot string) *Manager {
 	return &Manager{downloadRoot: downloadRoot}
 }
+
+// SetTargetDir 在 macOS 端保持与 Windows 端接口一致（macOS .app 统一装入 /Applications）
+func (m *Manager) SetTargetDir(_, _ string) {}
 
 func (m *Manager) GetState() InstallBatchState {
 	m.mu.RLock()
@@ -288,39 +291,24 @@ func (m *Manager) installViaGitHubRelease(ctx context.Context, runID uint64, idx
 		t.Message = fmt.Sprintf("正在查询 GitHub (%s) macOS 发布包...", app.Source.GitHubRepo)
 	})
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", strings.Trim(app.Source.GitHubRepo, "/"))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	ghRel, err := netutil.ResolveGitHubLatestRelease(ctx, app.Source.GitHubRepo, ghToken)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "AppSync-macOS")
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if ghToken != "" {
-		req.Header.Set("Authorization", "Bearer "+ghToken)
+	var assets []struct {
+		Name               string `json:"name"`
+		Size               int64  `json:"size"`
+		BrowserDownloadURL string `json:"browser_download_url"`
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	var rel struct {
-		TagName string `json:"tag_name"`
-		Assets  []struct {
+	for _, a := range ghRel.Assets {
+		assets = append(assets, struct {
 			Name               string `json:"name"`
 			Size               int64  `json:"size"`
 			BrowserDownloadURL string `json:"browser_download_url"`
-		} `json:"assets"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return err
+		}{Name: a.Name, Size: a.Size, BrowserDownloadURL: a.BrowserDownloadURL})
 	}
 
-	bestName, bestURL := pickBestMacAsset(rel.Assets)
+	bestName, bestURL := pickBestMacAsset(assets)
 	if bestURL == "" {
 		return errors.New("no macOS asset found")
 	}
@@ -545,15 +533,17 @@ func (m *Manager) installViaLANPeer(ctx context.Context, runID uint64, idx int, 
 }
 
 func downloadWithHash(ctx context.Context, rawURL, destPath, ghToken string, onPct func(int)) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", "AppSync-macOS")
-	if ghToken != "" && strings.Contains(rawURL, "github.com") {
-		req.Header.Set("Authorization", "Bearer "+ghToken)
-	}
-	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	resp, err := netutil.DoWithFallback(ctx, 10*time.Minute, func(rctx context.Context) (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(rctx, http.MethodGet, rawURL, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("User-Agent", "AppSync-macOS")
+		if ghToken != "" && strings.Contains(rawURL, "github.com") {
+			req.Header.Set("Authorization", "Bearer "+ghToken)
+		}
+		return req, nil
+	})
 	if err != nil {
 		return "", err
 	}

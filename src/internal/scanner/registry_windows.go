@@ -70,7 +70,7 @@ var (
 	// 匹配软件自带的卸载程序、更新守护进程、崩溃上报器与内置 Web 容器辅助进程（如 TIMUninst.exe、WeChatUpdate.exe、WeChatAppEx.exe）
 	helperExePatternRe = regexp.MustCompile(`(?i)(^unins\d*\.exe$|^uninst.*\.exe$|^uninstall.*\.exe$|uninst\.exe$|uninstall\.exe$|update\.exe$|updater\.exe$|autoupdate.*\.exe$|appex\.exe$|crashreport.*\.exe$|bugreport.*\.exe$|crashpad.*\.exe$|setup\.exe$|helper\.exe$|^dpinst.*\.exe$|^appsync.*\.exe$)`)
 	// 匹配开始菜单中软件自带的“卸载XXX / 修复XXX / Uninstall XXX”快捷方式名及系统驱动安装器
-	helperNamePatternRe = regexp.MustCompile(`(?i)^(卸载|移除|删除|修复|uninstall\s+|remove\s+|repair\s+|modify\s+)|(卸载程序|安装程序|自动更新|升级程序|crash\s*reporter|update\s*service|driver\s*package\s*installer|\bdpinst\b)`)
+	helperNamePatternRe = regexp.MustCompile(`(?i)^(卸载|移除|删除|修复|uninstall\s+|remove\s+|repair\s+|modify\s+)|(卸载程序|安装程序|自动更新|升级程序|仅用做移除|仅用于移除|crash\s*reporter|update\s*service|driver\s*package\s*installer|\bdpinst\b)`)
 )
 
 // isUninstallerOrHelper 判断是否为软件自带的卸载器、自动更新器或内部辅助进程（绝不误杀 Geek Uninstaller 等正规卸载工具）

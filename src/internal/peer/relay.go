@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/netutil"
 )
 
 const DefaultPublicRelayURL = "https://ntfy.sh"
@@ -69,19 +70,19 @@ func publishBundleToTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 
 	cctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodPost, endpoint, bytes.NewBufferString(ciphertext))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Title", "appsync-e2ee")
-	req.Header.Set("Cache", "yes")
-	// ntfy.sh 对超过 4KB 的消息体会自动转为附件保存，显式声明安全文件名确保兼容性
-	if len(ciphertext) > 3800 {
-		req.Header.Set("Filename", "appsync-bundle.txt")
-	}
-
-	client := &http.Client{Timeout: 35 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := netutil.DoWithFallback(cctx, 35*time.Second, func(rctx context.Context) (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(rctx, http.MethodPost, endpoint, bytes.NewBufferString(ciphertext))
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Title", "appsync-e2ee")
+		req.Header.Set("Cache", "yes")
+		// ntfy.sh 对超过 4KB 的消息体会自动转为附件保存，显式声明安全文件名确保兼容性
+		if len(ciphertext) > 3800 {
+			req.Header.Set("Filename", "appsync-bundle.txt")
+		}
+		return req, nil
+	})
 	if err != nil {
 		return fmt.Errorf("连接零服务器公共中继 (%s) 失败: %w", relayBaseURL, err)
 	}
@@ -111,13 +112,9 @@ func fetchBundleFromTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := netutil.DoWithFallback(cctx, 30*time.Second, func(rctx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(rctx, http.MethodGet, endpoint, nil)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("连接公共中继失败: %w", err)
 	}
@@ -166,11 +163,9 @@ func fetchBundleFromTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 		if err != nil || !strings.EqualFold(attParsed.Host, baseParsed.Host) {
 			return nil, errors.New("中继附件地址与当前中继域名不一致，已出于安全拦截")
 		}
-		attReq, err := http.NewRequestWithContext(cctx, http.MethodGet, latestAttachmentURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		attResp, err := client.Do(attReq)
+		attResp, err := netutil.DoWithFallback(cctx, 30*time.Second, func(rctx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(rctx, http.MethodGet, latestAttachmentURL, nil)
+		})
 		if err != nil {
 			return nil, fmt.Errorf("下载加密清单附件失败: %w", err)
 		}

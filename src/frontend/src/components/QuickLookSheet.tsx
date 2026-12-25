@@ -1,9 +1,10 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Archive,
   ArrowUpCircle,
   Check,
   Copy,
+  Edit3,
   Loader2,
   Lock,
   Sparkles,
@@ -22,6 +23,16 @@ interface Props {
   backingUp: boolean;
   onClose: () => void;
   onIdentify: (app: AppEntry) => void;
+  onSaveSource: (
+    app: AppEntry,
+    fields: {
+      githubRepo: string;
+      wingetId: string;
+      homepageUrl: string;
+      downloadPageUrl: string;
+      shareCode: string;
+    }
+  ) => Promise<void>;
   onToggleLock: (app: AppEntry) => void;
   onBackup: (app: AppEntry) => void;
   onUpgrade: (app: AppEntry) => void;
@@ -37,12 +48,45 @@ export function QuickLookSheet({
   backingUp,
   onClose,
   onIdentify,
+  onSaveSource,
   onToggleLock,
   onBackup,
   onUpgrade,
   onUninstall,
   onCopy,
 }: Props) {
+  const [editingSource, setEditingSource] = useState(false);
+  const [savingSource, setSavingSource] = useState(false);
+  const [ghInput, setGhInput] = useState(app.source.githubRepo || "");
+  const [wingetInput, setWingetInput] = useState(app.source.wingetId || "");
+  const [urlInput, setUrlInput] = useState(
+    app.source.downloadPageUrl || app.source.homepageUrl || ""
+  );
+  const [shareCodeInput, setShareCodeInput] = useState(app.source.shareCode || "");
+
+  useEffect(() => {
+    setGhInput(app.source.githubRepo || "");
+    setWingetInput(app.source.wingetId || "");
+    setUrlInput(app.source.downloadPageUrl || app.source.homepageUrl || "");
+    setShareCodeInput(app.source.shareCode || "");
+  }, [app.appId, app.source.githubRepo, app.source.wingetId, app.source.downloadPageUrl, app.source.homepageUrl, app.source.shareCode]);
+
+  async function handleSaveManualSource(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingSource(true);
+    try {
+      await onSaveSource(app, {
+        githubRepo: ghInput.trim(),
+        wingetId: wingetInput.trim(),
+        homepageUrl: urlInput.trim(),
+        downloadPageUrl: urlInput.trim(),
+        shareCode: shareCodeInput.trim(),
+      });
+      setEditingSource(false);
+    } finally {
+      setSavingSource(false);
+    }
+  }
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -125,30 +169,104 @@ export function QuickLookSheet({
           style={{ background: "var(--bg-surface-alt)" }}
         >
           <div>
-            <div className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-              来源档案 {app.customLocked ? "（已锁定自定义，不自动覆盖）" : ""}
-            </div>
-            <div className="mt-0.5 flex items-center justify-between gap-2">
-              <span className="truncate font-mono text-[11.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                {primarySource}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                来源档案 {app.customLocked ? "（已锁定自定义，不自动覆盖）" : ""}
               </span>
-              {(app.source.downloadPageUrl || app.source.homepageUrl || app.source.githubRepo) && (
-                <button
-                  onClick={() =>
-                    onCopy(
-                      "来源地址",
-                      app.source.downloadPageUrl ||
-                        app.source.homepageUrl ||
-                        `https://github.com/${app.source.githubRepo}`
-                    )
-                  }
-                  className="apple-press inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                  style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
-                >
-                  <Copy className="h-3 w-3" /> 复制
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setEditingSource((v) => !v)}
+                className="apple-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
+              >
+                <Edit3 className="h-3 w-3" />
+                {editingSource ? "取消编辑" : "手动修正来源"}
+              </button>
             </div>
+
+            {editingSource ? (
+              <form onSubmit={handleSaveManualSource} className="mt-2 space-y-2">
+                <input
+                  value={ghInput}
+                  onChange={(e) => setGhInput(e.target.value)}
+                  placeholder="GitHub 仓库（如 joeseesun/sip，支持一键直装）"
+                  className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  style={{
+                    background: "var(--bg-surface)",
+                    borderColor: "var(--border-hairline)",
+                    color: "var(--ink-primary)",
+                  }}
+                />
+                <input
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="官网 / 下载页 / 网盘链接（如 https://...）"
+                  className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                  style={{
+                    background: "var(--bg-surface)",
+                    borderColor: "var(--border-hairline)",
+                    color: "var(--ink-primary)",
+                  }}
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    value={wingetInput}
+                    onChange={(e) => setWingetInput(e.target.value)}
+                    placeholder="Winget ID（可选）"
+                    className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  />
+                  <input
+                    value={shareCodeInput}
+                    onChange={(e) => setShareCodeInput(e.target.value)}
+                    placeholder="网盘提取码（可选）"
+                    className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingSource}
+                    className="apple-press inline-flex items-center gap-1 rounded-full px-3.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
+                    style={{ background: "var(--accent)" }}
+                  >
+                    {savingSource ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                    永久保存来源
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="mt-0.5 flex items-center justify-between gap-2">
+                <span className="truncate font-mono text-[11.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
+                  {primarySource}
+                </span>
+                {(app.source.downloadPageUrl || app.source.homepageUrl || app.source.githubRepo) && (
+                  <button
+                    onClick={() =>
+                      onCopy(
+                        "来源地址",
+                        app.source.downloadPageUrl ||
+                          app.source.homepageUrl ||
+                          `https://github.com/${app.source.githubRepo}`
+                      )
+                    }
+                    className="apple-press inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                    style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
+                  >
+                    <Copy className="h-3 w-3" /> 复制
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {app.source.shareCode && (
@@ -218,27 +336,15 @@ export function QuickLookSheet({
 
         {/* Clean Action Buttons */}
         <div className="mt-4 grid grid-cols-2 gap-2">
-          {app.sourceStatus !== "identified" ? (
-            <button
-              onClick={() => onIdentify(app)}
-              disabled={identifying}
-              className="apple-press inline-flex items-center justify-center gap-1.5 rounded-[12px] px-3 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
-              style={{ background: "var(--accent)" }}
-            >
-              {identifying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-              {identifying ? "后台识别中..." : "让 AI 识别来源"}
-            </button>
-          ) : (
-            <button
-              onClick={() => onBackup(app)}
-              disabled={backingUp}
-              className="apple-press inline-flex items-center justify-center gap-1.5 rounded-[12px] px-3 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
-              style={{ background: "var(--ink-primary)", color: "var(--bg-surface)" }}
-            >
-              {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-              {backingUp ? "打包上传中..." : app.backupAsset ? "更新私有兜底包" : "备份私有兜底包"}
-            </button>
-          )}
+          <button
+            onClick={() => onIdentify(app)}
+            disabled={identifying}
+            className="apple-press inline-flex items-center justify-center gap-1.5 rounded-[12px] px-3 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
+            style={{ background: "var(--accent)" }}
+          >
+            {identifying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            {identifying ? "后台识别中..." : app.sourceStatus === "identified" ? "重新 AI 识别" : "让 AI 识别来源"}
+          </button>
 
           <button
             onClick={() => onToggleLock(app)}
@@ -254,17 +360,15 @@ export function QuickLookSheet({
         </div>
 
         <div className="mt-2 flex items-center gap-2">
-          {app.sourceStatus !== "identified" && (
-            <button
-              onClick={() => onBackup(app)}
-              disabled={backingUp}
-              className="apple-press inline-flex flex-1 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-medium"
-              style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
-            >
-              {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-              备份私有兜底包
-            </button>
-          )}
+          <button
+            onClick={() => onBackup(app)}
+            disabled={backingUp}
+            className="apple-press inline-flex flex-1 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-medium"
+            style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
+          >
+            {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
+            {app.backupAsset ? "更新私有兜底包" : "备份私有兜底包"}
+          </button>
           <button
             onClick={() => {
               onClose();
