@@ -37,6 +37,12 @@ func main() {
 	}
 	defer releaseLock()
 	selfupdate.CleanupOldBinary()
+	var windowsOptions application.WindowsOptions
+	if runtime.GOOS == "windows" {
+		if exe, err := os.Executable(); err == nil {
+			windowsOptions.WebviewUserDataPath = updateWebviewPath(exe, dataDir, selfupdate.CurrentVersion)
+		}
+	}
 
 	store, err := config.NewStore(dataDir)
 	if err != nil {
@@ -67,6 +73,7 @@ func main() {
 	}
 	app := application.New(application.Options{
 		Name:        "AppSync",
+		Windows:     windowsOptions,
 		Description: "跨设备软件清单管理工具",
 		Services: []application.Service{
 			application.NewService(appSvc),
@@ -111,6 +118,12 @@ func main() {
 
 	service.RegisterQuitHandler(appSvc, func() {
 		realQuit.Store(true)
+		if runtime.GOOS == "windows" {
+			// Use the same orderly teardown as tray exit. The updater already
+			// provides a timeout if the native event loop stops responding.
+			app.Quit()
+			return
+		}
 		mainWindow.Hide()
 		tray.Destroy()
 		go func() {
@@ -155,6 +168,16 @@ func main() {
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// A locked .old after CleanupOldBinary indicates that the outgoing process
+// may still own its WebView2 profile. Reusing that profile can leave the new
+// window blank. Keep the actual AppSync store and pairing data in place.
+func updateWebviewPath(exe, dataDir, version string) string {
+	if _, err := os.Lstat(exe + ".old"); os.IsNotExist(err) {
+		return ""
+	}
+	return filepath.Join(dataDir, "update-webview", version)
 }
 
 // resolveLocalDataDir 开发模式保存在项目根目录 .localdata；
