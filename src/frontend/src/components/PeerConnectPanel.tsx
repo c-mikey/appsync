@@ -19,16 +19,17 @@ import type { DiscoveredPeer, PeerConnectResult, ShareStatus } from "../types";
 interface Props {
   onPairedSuccess: (res: PeerConnectResult) => void;
   onNotify: (type: "ok" | "err", text: string) => void;
+  initialCode?: string;
   onClose: () => void;
 }
 
-export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) {
+export function PeerConnectPanel({ initialCode, onPairedSuccess, onNotify, onClose }: Props) {
   const [share, setShare] = useState<ShareStatus | null>(null);
   const [busyLAN, setBusyLAN] = useState(false);
   const [busyPublic, setBusyPublic] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [lanPeers, setLanPeers] = useState<DiscoveredPeer[]>([]);
-  const [inputCode, setInputCode] = useState("");
+  const [inputCode, setInputCode] = useState(initialCode || "");
   const [connecting, setConnecting] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
   const [pinTarget, setPinTarget] = useState<DiscoveredPeer | null>(null);
@@ -46,9 +47,10 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
     return () => clearInterval(timer);
   }, [share?.waitingForPeer, share?.hosting]);
 
-  function copyText(label: string, text: string) {
+  async function copyText(label: string, text: string) {
     if (!text) return;
-    void navigator.clipboard.writeText(text);
+    try { await navigator.clipboard.writeText(text); }
+    catch { onNotify("err", "剪贴板不可用，请手动复制"); return; }
     setCopiedKey(label);
     setTimeout(() => setCopiedKey((c) => (c === label ? "" : c)), 2000);
     onNotify("ok", `已复制${label}`);
@@ -59,7 +61,7 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
     try {
       const st = share?.hosting ? await api.stopLANShare() : await api.startLANShare();
       setShare(st);
-      onNotify("ok", st.hosting ? `已开启局域网共享（PIN：${st.lanPin}）` : "已关闭局域网共享");
+      onNotify("ok", st.hosting ? "已开启局域网共享" : "已关闭局域网共享");
     } catch (e: unknown) {
       onNotify("err", String(e));
     } finally {
@@ -72,7 +74,7 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
     try {
       const st = await api.createPublicPairCode("");
       setShare(st);
-      onNotify("ok", `公网加密配对码已生成：${st.publicPairCode}`);
+      onNotify("ok", "已生成公网加密快照配对码");
     } catch (e: unknown) {
       onNotify("err", String(e));
     } finally {
@@ -143,7 +145,7 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
               配对另一台电脑
             </h2>
             <p className="text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-              免服务器 · 免建 Git 仓库 · 公网端到端加密或局域网极速直传绿色版
+              双方会交换设备名、常用软件、版本、来源及图标。请只与可信设备配对。
             </p>
           </div>
           <button
@@ -156,7 +158,10 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
         </div>
 
         <div className="flex-1 space-y-4 overflow-auto p-6">
-          {/* 顶部：直接输入对方配对码 */}
+          <p className="text-xs leading-relaxed" style={{color: "var(--ink-secondary)"}}>
+            使用或生成公网码会通过 ntfy.sh 交换加密快照。中继负责缓存，配对后不会持续同步。
+            局域网使用 HTTP，请只在可信网络中连接，开启共享后已授权的设备可再次读取清单并请求符合条件的便携程序文件。
+          </p>
           <form onSubmit={handleConnectByCode} className="flex gap-2">
             <input
               value={inputCode}
@@ -176,7 +181,7 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
               style={{ background: "var(--accent)" }}
             >
               {connecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-              立即连接
+              确认交换
             </button>
           </form>
 
@@ -189,9 +194,11 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
                   公网加密配对码（跨网可用）
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  家里 ↔ 公司跨网互通，AES-256-GCM 端到端加密。
+                  本机会等待回传 20 分钟。请保持 AppSync 运行。
                 </p>
-                {share?.publicPairCode && (
+                {share?.publicState === "expired" && <p className="mt-2 text-xs">等待回传已超时，请重新生成。</p>}
+                {share?.publicState === "paired" && <p className="mt-2 text-xs">已收到对方快照</p>}
+                {share?.publicPairCode && share.publicState === "waiting" && (
                   <div className="mt-3 space-y-2">
                     <div className="flex items-center justify-between rounded-[11px] px-3 py-2.5" style={{ background: "var(--bg-surface-alt)" }}>
                       <span className="font-mono text-base font-bold tracking-wider" style={{ color: "var(--ink-primary)" }}>
@@ -212,11 +219,7 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
                         style={{ background: share.waitingForPeer ? "var(--accent)" : "var(--ok)" }}
                       />
                       <span>
-                        {share.waitingForPeer
-                          ? "等待对方输入配对码，连接后双方自动同步"
-                          : share.lastIncomingPeer
-                          ? `已与「${share.lastIncomingPeer.machineName}」完成双向连接`
-                          : "双向通道就绪"}
+                        等待对方回传快照 {share.publicExpiresAt && " · 截至 " + new Date(share.publicExpiresAt).toLocaleTimeString()}
                       </span>
                     </div>
                   </div>
@@ -245,7 +248,7 @@ export function PeerConnectPanel({ onPairedSuccess, onNotify, onClose }: Props) 
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  同 Wi-Fi 下绿色免安装软件可千兆点对点直传。
+                  两端均开启共享后配对，才可双向刷新。重启后需手动重新开启。
                 </p>
                 {share?.hosting && (
                   <div className="mt-3 flex items-center justify-between rounded-[11px] px-3 py-2.5" style={{ background: "var(--bg-surface-alt)" }}>

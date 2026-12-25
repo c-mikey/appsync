@@ -192,6 +192,7 @@ export class HealthStatus {
  * IdentifyResult AI 引擎返回的结构化来源建议
  */
 export class IdentifyResult {
+    "adopted": boolean;
     "wingetId"?: string;
     "githubRepo"?: string;
     "homepageUrl"?: string;
@@ -203,6 +204,9 @@ export class IdentifyResult {
 
     /** Creates a new IdentifyResult instance. */
     constructor($$source: Partial<IdentifyResult> = {}) {
+        if (!("adopted" in $$source)) {
+            this["adopted"] = false;
+        }
         if (!("confidence" in $$source)) {
             this["confidence"] = 0;
         }

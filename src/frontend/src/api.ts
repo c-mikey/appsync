@@ -66,19 +66,22 @@ export const api = {
       downloadPageUrl,
       shareCode
     ) as unknown as Promise<ScanResult>,
+  startBatchIdentifyForApps: (ids: string[]) =>
+    AppService.StartBatchIdentifyForApps(ids) as unknown as Promise<BatchIdentifyState>,
   startBatchIdentify: (maxCount = 0) =>
     AppService.StartBatchIdentify(maxCount) as unknown as Promise<BatchIdentifyState>,
   cancelBatchIdentify: () =>
     AppService.CancelBatchIdentify() as unknown as Promise<BatchIdentifyState>,
   getBatchIdentifyState: () =>
     AppService.GetBatchIdentifyState() as unknown as Promise<BatchIdentifyState>,
-  syncNow: () => AppService.SyncNow() as unknown as Promise<GitSyncStatus>,
+  syncNow: (confirmedRemoteURL: string) => AppService.SyncNow(confirmedRemoteURL) as unknown as Promise<GitSyncStatus>,
   listSyncedMachines: () =>
     AppService.ListSyncedMachines() as unknown as Promise<MachineSummary[]>,
   createDemoMachine: () =>
     AppService.CreateDemoMachine() as unknown as Promise<MachineSummary[]>,
   compareWithMachine: (remoteMachineId: string) =>
     AppService.CompareWithMachine(remoteMachineId) as unknown as Promise<DiffResult>,
+  refreshComparison: (machineId: string) => AppService.RefreshComparison(machineId) as unknown as Promise<DiffResult>,
   getUninstallPlan: (appId: string) =>
     AppService.GetUninstallPlan(appId) as unknown as Promise<UninstallPlan>,
   runStandardUninstall: (appId: string) =>
@@ -127,8 +130,11 @@ export const api = {
     AppService.CheckAllUpdates() as unknown as Promise<CheckAllUpdatesResult>,
   upgradeLocalApp: (appId: string) =>
     AppService.UpgradeLocalApp(appId) as unknown as Promise<InstallBatchState>,
-  backupAppToPrivateVault: (appId: string) =>
-    AppService.BackupAppToPrivateVault(appId) as unknown as Promise<BackupAsset>,
+  getBackupScope: (appId: string) => AppService.GetBackupScope(appId) as unknown as Promise<{
+    folder: string; repository: string; version: string;
+  }>,
+  backupAppToPrivateVault: (appId: string, folder: string, repository: string, version: string) =>
+    AppService.BackupAppToPrivateVault(appId, folder, repository, version) as unknown as Promise<BackupAsset>,
   isAutoStartEnabled: () =>
     AppService.IsAutoStartEnabled() as unknown as Promise<boolean>,
   toggleAutoStart: (enable: boolean) =>

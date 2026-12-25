@@ -3,8 +3,16 @@
 package installer
 
 import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"debug/pe"
+	"encoding/binary"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,8 +21,9 @@ import (
 )
 
 func TestCancelRunningBatch(t *testing.T) {
-	// 启动一个慢响应本地测试服务器模拟慢速下载
+	arrived := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(arrived)
 		select {
 		case <-r.Context().Done():
 		case <-time.After(10 * time.Second):
@@ -25,28 +34,110 @@ func TestCancelRunningBatch(t *testing.T) {
 	mgr := NewManager(t.TempDir())
 	apps := []model.AppEntry{
 		{
-			AppID:       "slow-app",
-			DisplayName: "Slow Portable App",
-			InstallKind: model.InstallKindPortable,
+			AppID:                  "slow-app",
+			DisplayName:            "Slow Portable App",
+			InstallKind:            model.InstallKindPortable,
+			PortableShareAvailable: true,
+			Version:                "1.0",
 		},
 	}
-	_, err := mgr.StartBatch(apps, t.TempDir(), &peer.PairedPeerInfo{
+	_, err := mgr.StartBatchWithOptions(apps, t.TempDir(), &peer.PairedPeerInfo{
 		MachineName: "Peer",
 		BaseURL:     srv.URL,
 		AuthToken:   "tok",
-	}, "", nil)
+		Durable:     true,
+	}, "", BatchOptions{ExpectedVersions: map[string]string{"slow-app": "1.0"}})
 	if err != nil {
 		t.Fatalf("StartBatch failed: %v", err)
 	}
 
-	time.Sleep(120 * time.Millisecond)
-	cancelled := mgr.Cancel()
-	if cancelled.Running {
-		t.Fatalf("expected Running=false immediately after Cancel()")
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not start")
 	}
+	mgr.Cancel()
+	cancelled := waitForBatch(t, mgr)
 	if len(cancelled.Tasks) != 1 || cancelled.Tasks[0].Status != StatusCancelled {
 		t.Fatalf("expected task status=cancelled, got %+v", cancelled.Tasks)
 	}
+	_, err = mgr.StartBatchWithOptions(apps, t.TempDir(), nil, "", BatchOptions{
+		Authorize: func(context.Context, model.AppEntry) error { return errors.New("changed") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := waitForBatch(t, mgr)
+	if next.Succeeded != 0 || next.Failed != 0 || next.Completed != 1 || next.Tasks[0].Status != StatusUnverified {
+		t.Fatalf("unexpected second batch: %+v", next)
+	}
+}
+
+func TestWindowsPeerUpgradePreservesEntryAndUsesConfirmedChannel(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Portable")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const id = "app+sip"
+	const version = "0.5.4.0"
+	newExe := testExecutable("new")
+	wantEntry := filepath.Join(target, "Sip.exe")
+	writeFixture(t, wantEntry, testExecutable("old"))
+	archive := makeZIP(t, dir, map[string][]byte{"Sip.exe": newExe})
+	data, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/portable-zip" || r.URL.Query().Get("appId") != id || r.URL.Query().Get("version") != version ||
+			r.Header.Get("X-AppSync-Token") != "fake-token" {
+			t.Error("receiver did not request the confirmed version and channel")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("X-AppSync-App-Version", version)
+		_, _ = w.Write(data)
+	}))
+	defer server.Close()
+	mgr := NewManager(filepath.Join(dir, "downloads"))
+	app := model.AppEntry{AppID: id, DisplayName: "Sip", ExeName: "Sip.exe", Version: version,
+		InstallKind: model.InstallKindPortable, PortableShareAvailable: true}
+	_, err = mgr.StartBatchWithOptions([]model.AppEntry{app}, "", &peer.PairedPeerInfo{BaseURL: server.URL, AuthToken: "fake-token", Durable: true}, "", BatchOptions{
+		Channels: map[string]string{id: "lan_peer"}, TargetDirs: map[string]string{id: target},
+		ExpectedVersions: map[string]string{id: version},
+		Verify: func(_ context.Context, _ model.AppEntry, task InstallTask) error {
+			if task.Channel != "lan_peer" || task.ExpectedVersion != version || task.TargetPath != wantEntry {
+				return errors.New("deployed task departed from confirmed plan")
+			}
+			actual, err := os.ReadFile(wantEntry)
+			if err != nil || !bytes.Equal(actual, newExe) {
+				return errors.New("deployed executable did not replace the original entry")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := waitForBatch(t, mgr)
+	if result.Succeeded != 1 || result.Tasks[0].Status != StatusDone {
+		t.Fatalf("direct transfer not verified: %+v", result)
+	}
+}
+
+func waitForBatch(t *testing.T, mgr *Manager) InstallBatchState {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		state := mgr.GetState()
+		if !state.Running {
+			return state
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("batch did not finish")
+	return InstallBatchState{}
 }
 
 func TestPickBestWindowsAsset(t *testing.T) {
@@ -68,5 +159,106 @@ func TestPickBestWindowsAsset(t *testing.T) {
 	name, url := PickBestWindowsAsset(rel)
 	if name != "Obsidian-1.8.4-win-x64-setup.exe" || url != "https://example.com/win64.exe" {
 		t.Fatalf("expected win64 setup exe, got %s (%s)", name, url)
+	}
+}
+
+func TestPortableZIPPreservesSipEntry(t *testing.T) {
+	for _, archiveRoot := range []string{"Sip/", ""} {
+		t.Run(archiveRoot+"payload", func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "Sip")
+			if err := os.Mkdir(target, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			oldExe, newExe := testExecutable("old"), testExecutable("new")
+			writeFixture(t, filepath.Join(target, "Sip.exe"), oldExe)
+			writeFixture(t, filepath.Join(target, "settings.json"), []byte("user settings"))
+			archive := makeZIP(t, dir, map[string][]byte{
+				archiveRoot + "Sip.exe":       newExe,
+				archiveRoot + "settings.json": []byte("default settings"),
+			})
+			mgr := NewManager(dir)
+			mgr.state.Tasks = []InstallTask{{}}
+			job := installJob{ctx: t.Context(), manager: mgr, targetDir: target, app: model.AppEntry{ExeName: "Sip.exe", DisplayName: "Sip"}}
+			result := job.installArchive("test", archive, false)
+			if !result.needsVerification {
+				t.Fatalf("upgrade failed: %+v", result)
+			}
+			wantEntry := filepath.Join(target, "Sip.exe")
+			if mgr.state.Tasks[0].TargetPath != wantEntry {
+				t.Fatalf("wrong entry: %q", mgr.state.Tasks[0].TargetPath)
+			}
+			if got, err := os.ReadFile(wantEntry); err != nil || !bytes.Equal(got, newExe) {
+				t.Fatalf("original entry not updated: %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(target, "settings.json")); err != nil || string(got) != "user settings" {
+				t.Fatalf("settings not preserved: %q, %v", got, err)
+			}
+			if _, err := os.Stat(filepath.Join(target, "Sip", "Sip.exe")); !os.IsNotExist(err) {
+				t.Fatalf("unexpected nested entry: %v", err)
+			}
+		})
+	}
+}
+
+func TestPortableZIPLeavesOldEntryOnConflict(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Sip")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := testExecutable("old")
+	entry := filepath.Join(target, "Sip.exe")
+	writeFixture(t, entry, old)
+	writeFixture(t, filepath.Join(target, "nsh"), []byte("user file"))
+	archive := makeZIP(t, dir, map[string][]byte{"Sip/Sip.exe": testExecutable("new"), "Sip/nsh/settings.json": []byte("default")})
+	mgr := NewManager(dir)
+	mgr.state.Tasks = []InstallTask{{}}
+	result := (installJob{ctx: t.Context(), manager: mgr, targetDir: target, app: model.AppEntry{ExeName: "Sip.exe", DisplayName: "Sip"}}).installArchive("test", archive, false)
+	if result.status != StatusFailed {
+		t.Fatalf("expected conflict failure: %+v", result)
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("installed app changed after conflict: %v", err)
+	}
+}
+
+func testExecutable(marker string) []byte {
+	raw := make([]byte, 512)
+	copy(raw, "MZ")
+	binary.LittleEndian.PutUint32(raw[0x3c:], 64)
+	copy(raw[64:], "PE\x00\x00")
+	binary.LittleEndian.PutUint16(raw[68:], pe.IMAGE_FILE_MACHINE_I386)
+	copy(raw[256:], marker)
+	return raw
+}
+
+func makeZIP(t *testing.T, dir string, files map[string][]byte) string {
+	t.Helper()
+	path := filepath.Join(dir, "package.zip")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := zip.NewWriter(file)
+	for name, contents := range files {
+		entry, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write(contents); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(w.Close(), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeFixture(t *testing.T, path string, contents []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, contents, 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

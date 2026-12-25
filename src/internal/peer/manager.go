@@ -3,18 +3,23 @@ package peer
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
+	"github.com/appsync-project/appsync/internal/syncer"
 )
 
 // Manager 统一管理「局域网/Tailscale 直连双向配对」与「公网零服务器加密双向配对码」
@@ -24,6 +29,8 @@ type Manager struct {
 	publicPairCode   string
 	publicRelayURL   string
 	publicReadyAt    string
+	publicExpiresAt  string
+	publicState      string
 	waitingForPeer   bool
 	relayWatchCancel context.CancelFunc
 	incomingSeq      int64
@@ -31,7 +38,7 @@ type Manager struct {
 	pairedPeers      map[string]PairedPeerInfo // machineId -> 已配对直连信息
 	getManifest      func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
 	getIcons         func() map[string]string
-	onIncomingPeer   func(bundle PeerBundle, info PairedPeerInfo)
+	onIncomingPeer   func(bundle PeerBundle, info PairedPeerInfo) error
 }
 
 func NewManager(getManifest func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)) *Manager {
@@ -40,17 +47,80 @@ func NewManager(getManifest func() (model.MachineManifest, map[string]scanner.Lo
 		publicRelayURL: DefaultPublicRelayURL,
 		pairedPeers:    make(map[string]PairedPeerInfo),
 		getManifest:    getManifest,
+		publicState:    "idle",
 	}
-	mgr.lanHost.SetOnExchange(func(bundle PeerBundle, remoteAddr string) {
+	mgr.lanHost.authorize = mgr.authorizePairedToken
+	mgr.lanHost.SetOnExchange(func(bundle PeerBundle, remoteAddr string) (string, error) {
 		info := PairedPeerInfo{
-			MachineID:   bundle.Manifest.MachineID,
-			MachineName: bundle.Manifest.MachineName,
-			Mode:        "lan_direct",
-			PairedAt:    model.NowRFC3339(),
+			MachineID:    bundle.Manifest.MachineID,
+			MachineName:  bundle.Manifest.MachineName,
+			Mode:         "lan_direct",
+			PairedAt:     model.NowRFC3339(),
+			InboundToken: rand.Text(),
 		}
-		mgr.recordIncomingPeer(bundle, info)
+		if old, ok := mgr.GetPairedPeer(info.MachineID); ok {
+			preferExistingDirect(&info, old)
+		}
+		if bundle.LAN != nil && bundle.LAN.Token != "" {
+			if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+				if baseURL, ok := peerBaseURL(host, bundle.LAN.Port); ok {
+					info.BaseURL, info.AuthToken, info.Durable = baseURL, bundle.LAN.Token, true
+				}
+			}
+		}
+		bundle.LAN = nil
+		if err := mgr.recordIncomingPeer(bundle, info); err != nil {
+			return "", err
+		}
+		return info.InboundToken, nil
 	})
 	return mgr
+}
+
+// SetFreshManifestProvider supplies an actual rescan for a paired device's explicit refresh.
+func (m *Manager) SetFreshManifestProvider(fn func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)) {
+	m.lanHost.mu.Lock()
+	m.lanHost.getFresh = fn
+	m.lanHost.mu.Unlock()
+}
+
+func (m *Manager) SetPortableRootsProvider(fn func() []string) {
+	m.lanHost.mu.Lock()
+	m.lanHost.getRoots = fn
+	m.lanHost.mu.Unlock()
+}
+
+func (m *Manager) authorizePairedToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, info := range m.pairedPeers {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(info.InboundToken)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func peerBaseURL(host string, port int) (string, bool) {
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil || !validLANIP(ip) || port < 1 || port > 65535 {
+		return "", false
+	}
+	return "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(port)), true
+}
+
+func preferExistingDirect(info *PairedPeerInfo, existing PairedPeerInfo) {
+	if existing.InboundToken != "" {
+		info.InboundToken = existing.InboundToken
+	}
+	if existing.Durable || info.BaseURL == "" {
+		info.BaseURL = existing.BaseURL
+		info.AuthToken = existing.AuthToken
+		info.Durable = existing.Durable
+	}
 }
 
 // SetIconProvider 注入本机紧凑图标提供器，配对时随软件清单一起加密传输给对方电脑
@@ -62,7 +132,7 @@ func (m *Manager) SetIconProvider(fn func() map[string]string) {
 }
 
 // SetOnIncomingPeer 注册对方连入完成双向握手时的回调（用于持久化对方清单与图标）
-func (m *Manager) SetOnIncomingPeer(fn func(bundle PeerBundle, info PairedPeerInfo)) {
+func (m *Manager) SetOnIncomingPeer(fn func(bundle PeerBundle, info PairedPeerInfo) error) {
 	m.mu.Lock()
 	m.onIncomingPeer = fn
 	m.mu.Unlock()
@@ -73,12 +143,13 @@ func (m *Manager) buildLocalBundle() (PeerBundle, error) {
 	if err != nil {
 		return PeerBundle{}, err
 	}
+	manifest = syncer.ShareableManifest(manifest)
 	m.mu.RLock()
 	iconFn := m.getIcons
 	m.mu.RUnlock()
 	var icons map[string]string
 	if iconFn != nil {
-		icons = iconFn()
+		icons = manifestIcons(manifest, iconFn())
 	}
 	return PeerBundle{
 		Manifest: manifest,
@@ -86,12 +157,40 @@ func (m *Manager) buildLocalBundle() (PeerBundle, error) {
 	}, nil
 }
 
-func (m *Manager) recordIncomingPeer(bundle PeerBundle, info PairedPeerInfo) {
+func manifestIcons(manifest model.MachineManifest, available map[string]string) map[string]string {
+	icons := make(map[string]string)
+	for _, app := range manifest.Apps {
+		if icon := available[app.AppID]; icon != "" {
+			icons[app.AppID] = icon
+		}
+	}
+	return icons
+}
+
+func (m *Manager) recordIncomingPeer(bundle PeerBundle, info PairedPeerInfo) error {
 	if bundle.Manifest.MachineID == "" {
-		return
+		return errors.New("对方设备标识无效")
 	}
 	m.mu.Lock()
+	previous, hadPrevious := m.pairedPeers[bundle.Manifest.MachineID]
 	m.pairedPeers[bundle.Manifest.MachineID] = info
+	cb := m.onIncomingPeer
+	m.mu.Unlock()
+	if cb != nil {
+		if err := cb(bundle, info); err != nil {
+			m.mu.Lock()
+			if m.pairedPeers[bundle.Manifest.MachineID] == info {
+				if hadPrevious {
+					m.pairedPeers[bundle.Manifest.MachineID] = previous
+				} else {
+					delete(m.pairedPeers, bundle.Manifest.MachineID)
+				}
+			}
+			m.mu.Unlock()
+			return err
+		}
+	}
+	m.mu.Lock()
 	m.incomingSeq++
 	ev := IncomingPeerEvent{
 		Seq:         m.incomingSeq,
@@ -103,12 +202,8 @@ func (m *Manager) recordIncomingPeer(bundle PeerBundle, info PairedPeerInfo) {
 		PairedAt:    info.PairedAt,
 	}
 	m.lastIncoming = &ev
-	cb := m.onIncomingPeer
 	m.mu.Unlock()
-
-	if cb != nil {
-		cb(bundle, info)
-	}
+	return nil
 }
 
 func (m *Manager) GetStatus() ShareStatus {
@@ -119,6 +214,8 @@ func (m *Manager) GetStatus() ShareStatus {
 	pubCode := m.publicPairCode
 	pubRelay := m.publicRelayURL
 	pubAt := m.publicReadyAt
+	pubExpires := m.publicExpiresAt
+	pubState := m.publicState
 	waiting := m.waitingForPeer
 	var lastInc *IncomingPeerEvent
 	if m.lastIncoming != nil {
@@ -152,7 +249,9 @@ func (m *Manager) GetStatus() ShareStatus {
 		PublicPairCode:   pubCode,
 		PublicRelayURL:   pubRelay,
 		PublicReadyAt:    pubAt,
-		WaitingForPeer:   waiting || hosting,
+		PublicState:      pubState,
+		PublicExpiresAt:  pubExpires,
+		WaitingForPeer:   waiting,
 		LastIncomingPeer: lastInc,
 	}
 }
@@ -186,7 +285,8 @@ func (m *Manager) CreatePublicPairCode(ctx context.Context, customRelayURL strin
 		return m.GetStatus(), err
 	}
 
-	watchCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	const pairingWait = 20 * time.Minute
+	watchCtx, cancel := context.WithTimeout(context.Background(), pairingWait)
 	m.mu.Lock()
 	if m.relayWatchCancel != nil {
 		m.relayWatchCancel()
@@ -195,6 +295,8 @@ func (m *Manager) CreatePublicPairCode(ctx context.Context, customRelayURL strin
 	m.publicPairCode = code
 	m.publicRelayURL = relayURL
 	m.publicReadyAt = model.NowRFC3339()
+	m.publicExpiresAt = time.Now().Add(pairingWait).UTC().Format(time.RFC3339)
+	m.publicState = "waiting"
 	m.waitingForPeer = true
 	m.mu.Unlock()
 
@@ -208,6 +310,9 @@ func (m *Manager) watchPublicRelayReply(ctx context.Context, relayURL, pairCode,
 		m.mu.Lock()
 		if m.publicPairCode == pairCode {
 			m.waitingForPeer = false
+			if m.publicState == "waiting" {
+				m.publicState = "expired"
+			}
 		}
 		m.mu.Unlock()
 	}()
@@ -229,8 +334,17 @@ func (m *Manager) watchPublicRelayReply(ctx context.Context, relayURL, pairCode,
 					Mode:        "public_relay",
 					PairedAt:    model.NowRFC3339(),
 				}
-				m.recordIncomingPeer(*replyBundle, info)
-				return
+				if old, ok := m.GetPairedPeer(info.MachineID); ok {
+					preferExistingDirect(&info, old)
+				}
+				if err := m.recordIncomingPeer(*replyBundle, info); err == nil {
+					m.mu.Lock()
+					if m.publicPairCode == pairCode {
+						m.publicState = "paired"
+					}
+					m.mu.Unlock()
+					return
+				}
 			}
 			timer.Reset(2500 * time.Millisecond)
 		}
@@ -239,21 +353,33 @@ func (m *Manager) watchPublicRelayReply(ctx context.Context, relayURL, pairCode,
 
 // ConnectByLANTarget 通过局域网 IP + 端口 + 6位 PIN 与对方一步双向交换「软件清单 + 真实图标」
 func (m *Manager) ConnectByLANTarget(ctx context.Context, ips []string, port int, pin string) (*PeerBundle, *PairedPeerInfo, error) {
+	return m.connectByLANTarget(ctx, ips, port, pin, "")
+}
+
+func (m *Manager) connectByLANTarget(ctx context.Context, ips []string, port int, pin, expectedID string) (*PeerBundle, *PairedPeerInfo, error) {
 	if len(ips) == 0 || port <= 0 {
 		return nil, nil, errors.New("缺少对方电脑的局域网地址或端口")
 	}
 	token := DeriveAuthToken(pin)
-	client := &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true},
+	client := directPeerClient()
+	localBundle, err := m.buildLocalBundle()
+	if err != nil {
+		return nil, nil, err
 	}
-
-	localBundle, _ := m.buildLocalBundle()
-	localPayload, _ := MarshalPeerBundle(localBundle.Manifest, localBundle.Icons)
+	if hosting, callbackPort, _ := m.lanHost.Info(); hosting {
+		localBundle.LAN = &LANPairing{Port: callbackPort, Token: rand.Text()}
+	}
+	localPayload, err := json.Marshal(localBundle)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	var lastErr error
 	for _, ip := range ips {
-		baseURL := fmt.Sprintf("http://%s:%d", strings.TrimSpace(ip), port)
+		baseURL, ok := peerBaseURL(ip, port)
+		if !ok {
+			continue
+		}
 
 		// 优先调用一步双向交换 /api/exchange（双方立刻互换清单与真实图标）
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/exchange", bytes.NewReader(localPayload))
@@ -305,6 +431,12 @@ func (m *Manager) ConnectByLANTarget(ctx context.Context, ips []string, port int
 			lastErr = err
 			continue
 		}
+		if peerBundle.Manifest.MachineID == localBundle.Manifest.MachineID {
+			return nil, nil, errors.New("不能使用本机的配对码连接自己")
+		}
+		if expectedID != "" && peerBundle.Manifest.MachineID != expectedID {
+			return nil, nil, errors.New("当前地址上的设备与配对码不符，请重新获取配对码")
+		}
 
 		info := PairedPeerInfo{
 			MachineID:   peerBundle.Manifest.MachineID,
@@ -314,6 +446,16 @@ func (m *Manager) ConnectByLANTarget(ctx context.Context, ips []string, port int
 			Mode:        "lan_direct",
 			PairedAt:    model.NowRFC3339(),
 		}
+		if old, ok := m.GetPairedPeer(info.MachineID); ok {
+			preferExistingDirect(&info, old)
+		}
+		if peerBundle.LAN != nil && peerBundle.LAN.Token != "" {
+			info.BaseURL, info.AuthToken, info.Durable = baseURL, peerBundle.LAN.Token, true
+			if localBundle.LAN != nil {
+				info.InboundToken = localBundle.LAN.Token
+			}
+		}
+		peerBundle.LAN = nil
 		m.mu.Lock()
 		m.pairedPeers[peerBundle.Manifest.MachineID] = info
 		m.mu.Unlock()
@@ -322,7 +464,7 @@ func (m *Manager) ConnectByLANTarget(ctx context.Context, ips []string, port int
 	if lastErr != nil {
 		return nil, nil, fmt.Errorf("无法连接到对方电脑（请确认双方在同一 Wi-Fi / Tailscale 网络且对方已开启共享）：%v", lastErr)
 	}
-	return nil, nil, errors.New("连接失败")
+	return nil, nil, errors.New("没有可连接的局域网或 Tailscale 地址")
 }
 
 // ConnectByAnyCode 智能识别用户输入的配对码，完成双向配对（拉取对方清单与图标 + 自动回传本机清单与图标）：
@@ -343,7 +485,7 @@ func (m *Manager) ConnectByAnyCode(ctx context.Context, code string, customRelay
 		if err := json.Unmarshal(raw, &payload); err != nil {
 			return nil, nil, errors.New("解析局域网分享码失败")
 		}
-		return m.ConnectByLANTarget(ctx, payload.IPs, payload.Port, payload.Pin)
+		return m.connectByLANTarget(ctx, payload.IPs, payload.Port, payload.Pin, payload.MachineID)
 	}
 
 	// 公网配对码（端到端加密中继）
@@ -356,22 +498,25 @@ func (m *Manager) ConnectByAnyCode(ctx context.Context, code string, customRelay
 		return nil, nil, err
 	}
 
-	// 关键：拉取成功后，立刻用同一配对码端到端加密回传本机清单与真实图标到回传频道，
-	// 使生成配对码的另一台电脑在 2 秒内同步显示「已连接」并看到本机所有软件与图标！
-	if localBundle, bErr := m.buildLocalBundle(); bErr == nil &&
-		localBundle.Manifest.MachineID != "" &&
-		localBundle.Manifest.MachineID != peerBundle.Manifest.MachineID {
-		if pubErr := PublishReplyBundleToPublicRelay(ctx, relayURL, code, localBundle); pubErr != nil {
-			// 瞬时抖动重试一次
-			_ = PublishReplyBundleToPublicRelay(ctx, relayURL, code, localBundle)
-		}
+	// Send the local snapshot back before reporting success to the joining device.
+	localBundle, err := m.buildLocalBundle()
+	if err != nil {
+		return nil, nil, err
 	}
-
+	if localBundle.Manifest.MachineID == peerBundle.Manifest.MachineID {
+		return nil, nil, errors.New("不能使用本机的配对码连接自己")
+	}
+	if err := PublishReplyBundleToPublicRelay(ctx, relayURL, code, localBundle); err != nil {
+		return nil, nil, fmt.Errorf("已读取对方快照，但回传本机快照失败，请重试：%w", err)
+	}
 	info := PairedPeerInfo{
 		MachineID:   peerBundle.Manifest.MachineID,
 		MachineName: peerBundle.Manifest.MachineName,
 		Mode:        "public_relay",
 		PairedAt:    model.NowRFC3339(),
+	}
+	if old, ok := m.GetPairedPeer(info.MachineID); ok {
+		preferExistingDirect(&info, old)
 	}
 	m.mu.Lock()
 	m.pairedPeers[peerBundle.Manifest.MachineID] = info
@@ -412,36 +557,57 @@ func (m *Manager) LoadPairedPeers(peers map[string]PairedPeerInfo) {
 	m.mu.Unlock()
 }
 
-// RefreshLANPeer 若已配对设备保留了局域网直连地址与凭证，尝试实时双向拉取对方最新软件清单与图标
+var ErrSnapshotOnly = errors.New("该设备通过公网配对码交换的是快照，请重新生成配对码获取新清单")
+
+func directPeerClient() *http.Client {
+	return &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// RefreshLANPeer pulls a fresh scan without changing pairing state on either device.
 func (m *Manager) RefreshLANPeer(ctx context.Context, machineID string) (*PeerBundle, error) {
 	info, ok := m.GetPairedPeer(machineID)
-	if !ok || info.BaseURL == "" || info.AuthToken == "" {
-		return nil, errors.New("该设备当前无可用局域网直连通道")
+	if !ok {
+		return nil, errors.New("没有该设备的当前配对记录")
 	}
-	client := &http.Client{
-		Timeout:   4 * time.Second,
-		Transport: &http.Transport{DisableKeepAlives: true},
+	if info.Mode == "public_relay" && !info.Durable {
+		return nil, ErrSnapshotOnly
 	}
-	localBundle, _ := m.buildLocalBundle()
-	localPayload, _ := MarshalPeerBundle(localBundle.Manifest, localBundle.Icons)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, info.BaseURL+"/api/exchange", bytes.NewReader(localPayload))
+	if !info.Durable || info.BaseURL == "" || info.AuthToken == "" {
+		return nil, errors.New("该设备没有可用的局域网刷新通道；请在对方电脑开启共享并重新配对")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.BaseURL+"/api/refresh", nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-AppSync-Token", info.AuthToken)
-	resp, err := client.Do(req)
+	resp, err := directPeerClient().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("无法连接对方；请确认对方已开启共享，且双方在同一局域网或 Tailscale 网络")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusNotFound:
+		return nil, errors.New("对方设备的局域网访问授权已失效，请重新配对")
+	case http.StatusOK:
+	default:
+		return nil, fmt.Errorf("对方未能完成实时扫描（HTTP %d）", resp.StatusCode)
 	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
 	if err != nil {
 		return nil, err
 	}
-	return UnmarshalPeerBundle(bodyBytes)
+	bundle, err := UnmarshalPeerBundle(body)
+	if err != nil {
+		return nil, err
+	}
+	if bundle.Manifest.MachineID != machineID || !bundle.Fresh {
+		return nil, errors.New("没有收到该设备的实时扫描清单")
+	}
+	return bundle, nil
 }

@@ -24,14 +24,19 @@ var assets embed.FS
 var trayIconPNG []byte
 
 func main() {
-	selfupdate.CleanupOldBinary()
-
 	dataDir := resolveLocalDataDir()
+	enroll := enrollmentRequest(os.Args)
 	releaseLock, ok := acquireSingleInstance(dataDir)
 	if !ok {
+		if enroll != "" {
+			if err := forwardEnrollment(dataDir, enroll); err != nil {
+				log.Printf("转交收录失败: %v", err)
+			}
+		}
 		return
 	}
 	defer releaseLock()
+	selfupdate.CleanupOldBinary()
 
 	store, err := config.NewStore(dataDir)
 	if err != nil {
@@ -44,16 +49,25 @@ func main() {
 		if os.Args[i] == "--minimized" {
 			startMinimized = true
 		}
-		if os.Args[i] == "--enroll" && i+1 < len(os.Args) {
-			appSvc.SetPendingEnrollPath(os.Args[i+1])
-			startMinimized = false
-			i++
-		}
 	}
-
+	if enroll != "" {
+		appSvc.SetPendingEnrollPath(enroll)
+		startMinimized = false
+	}
+	if runtime.GOOS == "windows" {
+		go func() {
+			ticker := time.NewTicker(1200 * time.Millisecond)
+			defer ticker.Stop()
+			for range ticker.C {
+				if p := takeEnrollment(dataDir); p != "" {
+					appSvc.SetPendingEnrollPath(p)
+				}
+			}
+		}()
+	}
 	app := application.New(application.Options{
 		Name:        "AppSync",
-		Description: "AI 引擎驱动的跨设备 Windows 软件清单同步工具",
+		Description: "跨设备软件清单管理工具",
 		Services: []application.Service{
 			application.NewService(appSvc),
 		},

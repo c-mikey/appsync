@@ -3,15 +3,26 @@ package peer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
 )
+
+func loopbackManager(get func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)) *Manager {
+	m := NewManager(get)
+	m.lanHost.listenAddr = "127.0.0.1:0"
+	m.lanHost.discovery = false
+	return m
+}
 
 func TestFetchManifestFromPublicRelayAttachment(t *testing.T) {
 	code := "3513-lunar-ivory"
@@ -90,7 +101,7 @@ func TestLANHostAndConnectLoopback(t *testing.T) {
 		},
 	}
 
-	mgr := NewManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+	mgr := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
 		return mockManifest, map[string]scanner.LocalAppMeta{}, nil
 	})
 	st, err := mgr.StartLANShare()
@@ -108,8 +119,11 @@ func TestLANHostAndConnectLoopback(t *testing.T) {
 		t.Fatalf("expected unauthorized error with wrong PIN")
 	}
 
+	joining := NewManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return model.MachineManifest{MachineID: "peer-pc-02"}, nil, nil
+	})
 	// 验证正确 PIN 成功双向交换清单与真实图标
-	got, info, err := mgr.ConnectByLANTarget(context.Background(), []string{"127.0.0.1"}, st.Port, st.LANPin)
+	got, info, err := joining.ConnectByLANTarget(context.Background(), []string{"127.0.0.1"}, st.Port, st.LANPin)
 	if err != nil {
 		t.Fatalf("ConnectByLANTarget failed: %v", err)
 	}
@@ -133,18 +147,19 @@ func TestBidirectionalLANExchangeWithIcons(t *testing.T) {
 	}
 
 	var receivedOnA *PeerBundle
-	mgrA := NewManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+	mgrA := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
 		return manifestA, map[string]scanner.LocalAppMeta{}, nil
 	})
 	mgrA.SetIconProvider(func() map[string]string {
 		return map[string]string{"app-a": "data:image/png;base64,AAA"}
 	})
-	mgrA.SetOnIncomingPeer(func(bundle PeerBundle, info PairedPeerInfo) {
+	mgrA.SetOnIncomingPeer(func(bundle PeerBundle, info PairedPeerInfo) error {
 		cp := bundle
 		receivedOnA = &cp
+		return nil
 	})
 
-	mgrB := NewManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+	mgrB := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
 		return manifestB, map[string]scanner.LocalAppMeta{}, nil
 	})
 	mgrB.SetIconProvider(func() map[string]string {
@@ -176,6 +191,7 @@ func TestBidirectionalLANExchangeWithIcons(t *testing.T) {
 func TestBidirectionalPublicRelayWithIcons(t *testing.T) {
 	// 内存模拟 ntfy.sh 多频道中继服务器
 	topics := make(map[string]string)
+	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
 		if r.Method == http.MethodPost {
@@ -190,13 +206,18 @@ func TestBidirectionalPublicRelayWithIcons(t *testing.T) {
 					break
 				}
 			}
+			mu.Lock()
 			topics[path] = body.String()
+			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		if strings.HasSuffix(path, "/json") {
 			topic := strings.TrimSuffix(path, "/json")
-			if msg, ok := topics[topic]; ok {
+			mu.Lock()
+			msg, ok := topics[topic]
+			mu.Unlock()
+			if ok {
 				b, _ := json.Marshal(map[string]any{
 					"id":      "msg1",
 					"event":   "message",
@@ -231,8 +252,9 @@ func TestBidirectionalPublicRelayWithIcons(t *testing.T) {
 	mgrA.SetIconProvider(func() map[string]string {
 		return map[string]string{"arco": "data:image/png;base64,ARCO"}
 	})
-	mgrA.SetOnIncomingPeer(func(bundle PeerBundle, info PairedPeerInfo) {
+	mgrA.SetOnIncomingPeer(func(bundle PeerBundle, info PairedPeerInfo) error {
 		doneCh <- bundle
+		return nil
 	})
 
 	mgrB := NewManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
@@ -264,5 +286,121 @@ func TestBidirectionalPublicRelayWithIcons(t *testing.T) {
 	gotOnA := <-doneCh
 	if gotOnA.Manifest.MachineID != "desktop-pc" || gotOnA.Icons["photoshop"] != "data:image/png;base64,PS25" {
 		t.Fatalf("A missing B's reply bundle+icons: %+v", gotOnA)
+	}
+}
+
+func TestLANFreshRefreshAfterExplicitRestartOnBothDevices(t *testing.T) {
+	ctx := context.Background()
+	newDevice := func(id string) *Manager {
+		m := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+			return model.MachineManifest{MachineID: id, Apps: []model.AppEntry{{AppID: "app", Version: "cached"}}}, nil, nil
+		})
+		m.SetFreshManifestProvider(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+			return model.MachineManifest{MachineID: id, Apps: []model.AppEntry{{AppID: "app", Version: "fresh"}}}, nil, nil
+		})
+		t.Cleanup(func() { m.StopLANShare() })
+		return m
+	}
+	restart := func(id string, first *Manager, port int) *Manager {
+		records := first.AllPairedPeers()
+		first.StopLANShare()
+		m := newDevice(id)
+		m.LoadPairedPeers(records)
+		m.lanHost.listenAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		if m.GetStatus().Hosting {
+			t.Fatal("restoring peers opened the listener")
+		}
+		return m
+	}
+	a, b := newDevice("device-a"), newDevice("device-b")
+	statusA, err := a.StartLANShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusB, err := b.StartLANShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, _, err := b.ConnectByLANTarget(ctx, []string{"127.0.0.1"}, statusA.Port, statusA.LANPin)
+	if err != nil || snapshot.Fresh || snapshot.Manifest.Apps[0].Version != "cached" {
+		t.Fatalf("expected initial snapshot: %+v, %v", snapshot, err)
+	}
+	newA := restart("device-a", a, statusA.Port)
+	if _, err := b.RefreshLANPeer(ctx, "device-a"); err == nil {
+		t.Fatal("stopped host reported a live refresh")
+	}
+	newB := restart("device-b", b, statusB.Port)
+	for _, m := range []*Manager{newA, newB} {
+		if _, err := m.StartLANShare(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, route := range []struct {
+		from *Manager
+		to   string
+	}{{newA, "device-b"}, {newB, "device-a"}} {
+		bundle, err := route.from.RefreshLANPeer(ctx, route.to)
+		if err != nil || !bundle.Fresh || bundle.Manifest.Apps[0].Version != "fresh" {
+			t.Fatalf("expected fresh manifest from %s: %+v, %v", route.to, bundle, err)
+		}
+		if route.from.GetStatus().LastIncomingPeer != nil {
+			t.Fatal("refresh unexpectedly created an incoming pairing event")
+		}
+	}
+}
+
+func TestIncomingFailureDoesNotAuthorizePairedDevice(t *testing.T) {
+	host := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return model.MachineManifest{MachineID: "host"}, nil, nil
+	})
+	host.SetOnIncomingPeer(func(PeerBundle, PairedPeerInfo) error {
+		return errors.New("synthetic disk write failure")
+	})
+	status, err := host.StartLANShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.StopLANShare()
+	guest := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return model.MachineManifest{MachineID: "guest"}, nil, nil
+	})
+	if _, _, err := guest.ConnectByLANTarget(context.Background(), []string{"127.0.0.1"}, status.Port, status.LANPin); err == nil {
+		t.Fatal("the failed pairing reported success")
+	}
+	if _, ok := host.GetPairedPeer("guest"); ok || host.GetStatus().LastIncomingPeer != nil {
+		t.Fatal("failed pairing was authorized or announced")
+	}
+}
+
+func TestPublicSnapshotReturnsFailureWhenReplyFails(t *testing.T) {
+	code := "3513-lunar-ivory"
+	payload, err := MarshalPeerBundle(model.MachineManifest{MachineID: "remote"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := EncryptPayload(code, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": "1", "event": "message", "message": message})
+	}))
+	defer srv.Close()
+	m := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return model.MachineManifest{MachineID: "local"}, nil, nil
+	})
+	if _, _, err := m.ConnectByAnyCode(context.Background(), code, srv.URL); err == nil {
+		t.Fatal("reply failure reported success")
+	}
+	if _, ok := m.GetPairedPeer("remote"); ok {
+		t.Fatal("reply failure persisted a completed public pairing")
+	}
+	m.LoadPairedPeers(map[string]PairedPeerInfo{"remote": {Mode: "public_relay"}})
+	if _, err := m.RefreshLANPeer(context.Background(), "remote"); !errors.Is(err, ErrSnapshotOnly) {
+		t.Fatalf("expected snapshot-only status, got %v", err)
 	}
 }

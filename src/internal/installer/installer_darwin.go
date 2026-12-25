@@ -1,620 +1,320 @@
-//go:build darwin
-
 package installer
 
 import (
 	"archive/zip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/appsync-project/appsync/internal/model"
-	"github.com/appsync-project/appsync/internal/netutil"
 	"github.com/appsync-project/appsync/internal/peer"
 )
 
-type TaskStatus string
-
-const (
-	StatusQueued        TaskStatus = "queued"
-	StatusResolving     TaskStatus = "resolving"
-	StatusDownloading   TaskStatus = "downloading"
-	StatusVerifying     TaskStatus = "verifying"
-	StatusInstalling    TaskStatus = "installing"
-	StatusDone          TaskStatus = "done"
-	StatusOpenedBrowser TaskStatus = "opened_browser"
-	StatusCancelled     TaskStatus = "cancelled"
-	StatusFailed        TaskStatus = "failed"
-)
-
-type InstallTask struct {
-	AppID       string     `json:"appId"`
-	DisplayName string     `json:"displayName"`
-	Status      TaskStatus `json:"status"`
-	Channel     string     `json:"channel"` // homebrew | github_release | lan_peer | official_web
-	Progress    int        `json:"progress"`
-	Message     string     `json:"message"`
-	SHA256      string     `json:"sha256,omitempty"`
-	Signer      string     `json:"signer,omitempty"`
-	TargetPath  string     `json:"targetPath,omitempty"`
-}
-
-type InstallBatchState struct {
-	Running    bool          `json:"running"`
-	StartedAt  string        `json:"startedAt,omitempty"`
-	FinishedAt string        `json:"finishedAt,omitempty"`
-	Total      int           `json:"total"`
-	Completed  int           `json:"completed"`
-	Succeeded  int           `json:"succeeded"`
-	Failed     int           `json:"failed"`
-	Tasks      []InstallTask `json:"tasks"`
-}
-
-type Manager struct {
-	mu           sync.RWMutex
-	state        InstallBatchState
-	downloadRoot string
-	cancel       context.CancelFunc
-	runID        uint64
-}
-
-func NewManager(downloadRoot string) *Manager {
-	return &Manager{downloadRoot: downloadRoot}
-}
-
-// SetTargetDir 在 macOS 端保持与 Windows 端接口一致（macOS .app 统一装入 /Applications）
-func (m *Manager) SetTargetDir(_, _ string) {}
-
-func (m *Manager) GetState() InstallBatchState {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	cp := m.state
-	cp.Tasks = append([]InstallTask(nil), m.state.Tasks...)
-	return cp
-}
-
-func (m *Manager) StartBatch(
-	apps []model.AppEntry,
-	portableDestRoot string,
-	pairedPeer *peer.PairedPeerInfo,
-	githubToken string,
-	onFinished func(),
-) (InstallBatchState, error) {
-	m.mu.Lock()
-	if m.state.Running {
-		st := m.state
-		m.mu.Unlock()
-		return st, errors.New("当前已有安装任务正在运行，请等待完成后再启动新任务")
-	}
-	if len(apps) == 0 {
-		m.mu.Unlock()
-		return InstallBatchState{}, errors.New("未勾选任何待安装软件")
-	}
-
-	tasks := make([]InstallTask, len(apps))
-	for i, a := range apps {
-		tasks[i] = InstallTask{
-			AppID:       a.AppID,
-			DisplayName: a.DisplayName,
-			Status:      StatusQueued,
-			Message:     "排队等待中...",
+func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
+	switch j.channel {
+	case "lan_peer":
+		return j.transferPeerPackage(p)
+	case "private_vault":
+		return j.restoreMacVault()
+	case "github_release":
+		if !j.sourceCanAutoInstall() {
+			return installResult{status: StatusUnverified, message: "GitHub 来源尚未确认或已被锁定"}
 		}
+		release, err := j.resolveRelease()
+		if err != nil {
+			return installationIssue(err)
+		}
+		asset := bestMacAsset(release.Assets, runtime.GOARCH, j.targetDir != "")
+		if asset.Name == "" {
+			return installationIssue(&manualPackageError{reason: "该版本没有匹配当前 macOS 架构的安装包", page: release.HTMLURL})
+		}
+		file, cleanup, err := j.getReleasePackage(release, asset)
+		if err != nil {
+			return installationIssue(err)
+		}
+		return j.installMacReleasePackage(file, cleanup)
+	case "homebrew":
+		if !j.sourceCanAutoInstall() || j.version != "" {
+			return installResult{status: StatusUnverified, message: "Homebrew Cask 无法固定到已选版本，请手动确认"}
+		}
+		return j.installHomebrew(strings.TrimPrefix(j.app.Source.WingetID, "brew:"))
+	case "website":
+		return j.openWebsite()
+	default:
+		return failedInstallation(errors.New("所选安装渠道在当前 macOS 设备上不可用"))
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
-	m.runID++
-	myRun := m.runID
-	m.state = InstallBatchState{
-		Running:   true,
-		StartedAt: model.NowRFC3339(),
-		Total:     len(apps),
-		Tasks:     tasks,
-	}
-	snap := m.state
-	snap.Tasks = append([]InstallTask(nil), tasks...)
-	m.mu.Unlock()
+}
 
-	go func() {
-		defer cancel()
-		for i, app := range apps {
-			if ctx.Err() != nil {
-				break
-			}
-			m.executeOne(ctx, myRun, i, app, portableDestRoot, pairedPeer, githubToken)
-		}
-		m.mu.Lock()
-		finishedNormally := m.runID == myRun && m.state.Running
-		if m.runID == myRun {
-			m.state.Running = false
-			if m.state.FinishedAt == "" {
-				m.state.FinishedAt = model.NowRFC3339()
-			}
-			m.cancel = nil
-		}
-		m.mu.Unlock()
-		if finishedNormally && onFinished != nil {
-			onFinished()
+func (j installJob) installPeerArchive(file string) installResult {
+	return j.installBundleArchive("lan_peer", file, true)
+}
+
+var homebrewCask = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+@-]*$`)
+
+func (j installJob) installHomebrew(cask string) installResult {
+	if !homebrewCask.MatchString(cask) {
+		return failedInstallation(errors.New("Homebrew Cask 标识无效"))
+	}
+	brew := "/opt/homebrew/bin/brew"
+	if runtime.GOARCH != "arm64" {
+		brew = "/usr/local/bin/brew"
+	}
+	if _, err := os.Stat(brew); err != nil {
+		return failedInstallation(errors.New("未找到适用于当前架构的 Homebrew"))
+	}
+	j.progress("homebrew", StatusInstalling, 45, "正在通过 Homebrew 安装 "+cask)
+	action := "install"
+	if exec.CommandContext(j.ctx, brew, "list", "--cask", cask).Run() == nil {
+		action = "upgrade"
+	}
+	if result := j.checkAuthorization(); result.status != "" {
+		return result
+	}
+	if out, err := exec.Command(brew, action, "--cask", cask).CombinedOutput(); err != nil {
+		return failedInstallation(fmt.Errorf("Homebrew 操作失败：%w（%s）", err, outputExcerpt(out)))
+	}
+	return completedInstallation("Homebrew 安装程序已结束")
+}
+
+func (j installJob) restoreMacVault() installResult {
+	file, cleanup, err := j.getVaultPackage()
+	if err != nil {
+		return installationIssue(err)
+	}
+	defer cleanup()
+	if !strings.EqualFold(filepath.Ext(file), ".zip") {
+		return installResult{status: StatusUnverified, message: "私有备份的附件类型需要手动确认"}
+	}
+	return j.installBundleArchive("private_vault", file, true)
+}
+
+func (j installJob) installMacReleasePackage(file string, cleanup func()) installResult {
+	retain := false
+	defer func() {
+		if !retain {
+			cleanup()
 		}
 	}()
-
-	return snap, nil
+	const channel = "github_release"
+	switch strings.ToLower(filepath.Ext(file)) {
+	case ".zip":
+		return j.installBundleArchive(channel, file, false)
+	case ".dmg":
+		result := j.installDMG(file)
+		if result.status != StatusFailed || j.ctx.Err() != nil {
+			return result
+		}
+		retain = true
+		return j.openMacInstaller(file, result.message)
+	case ".pkg":
+		if j.targetDir != "" {
+			return installResult{status: StatusUnverified, message: "所选版本需要手动使用 macOS 安装向导，无法自动替换当前入口"}
+		}
+		retain = true
+		return j.openMacInstaller(file, "安装包 SHA-256 已核验")
+	}
+	return failedInstallation(errors.New("不支持的 macOS 安装包类型"))
 }
 
-func (m *Manager) Cancel() InstallBatchState {
-	m.mu.Lock()
-	cancelFn := m.cancel
-	m.cancel = nil
-	if m.state.Running {
-		m.state.Running = false
-		m.state.FinishedAt = model.NowRFC3339()
-		for i := range m.state.Tasks {
-			st := m.state.Tasks[i].Status
-			if st != StatusDone && st != StatusFailed && st != StatusOpenedBrowser {
-				m.state.Tasks[i].Status = StatusCancelled
-				m.state.Tasks[i].Message = "已手动停止"
-			}
+func (j installJob) openMacInstaller(file, note string) installResult {
+	if result := j.checkAuthorization(); result.status != "" {
+		return result
+	}
+	if j.targetDir == "" && j.ctx.Err() == nil {
+		if err := exec.CommandContext(j.ctx, "open", file).Run(); err == nil {
+			return installResult{status: StatusUnverified, message: note + "。已打开安装向导，请手动完成"}
 		}
 	}
-	cp := m.state
-	cp.Tasks = append([]InstallTask(nil), m.state.Tasks...)
-	m.mu.Unlock()
-	if cancelFn != nil {
-		cancelFn()
-	}
-	return cp
+	return installResult{status: StatusUnverified, message: note + "。请手动检查安装包：" + file}
 }
 
-func (m *Manager) updateTask(runID uint64, idx int, fn func(*InstallTask)) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.runID != runID || idx < 0 || idx >= len(m.state.Tasks) {
-		return
+func (j installJob) installDMG(file string) installResult {
+	j.progress("github_release", StatusInstalling, 87, "正在读取已核验的 DMG")
+	mount, err := os.MkdirTemp(j.manager.downloadRoot, ".appsync-mount-")
+	if err != nil {
+		return failedInstallation(err)
 	}
-	fn(&m.state.Tasks[idx])
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "hdiutil", "detach", "-quiet", mount).Run()
+		_ = os.Remove(mount)
+	}()
+	if err := exec.CommandContext(j.ctx, "hdiutil", "attach", "-readonly", "-nobrowse", "-quiet", "-mountpoint", mount, file).Run(); err != nil {
+		return failedInstallation(fmt.Errorf("DMG 挂载失败：%w", err))
+	}
+	return j.installMacBundle(mount, false)
 }
 
-func (m *Manager) finishTask(runID uint64, idx int, status TaskStatus, msg string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.runID != runID || idx < 0 || idx >= len(m.state.Tasks) {
-		return
+func (j installJob) installBundleArchive(channel, file string, contentsOnly bool) installResult {
+	j.progress(channel, StatusInstalling, 88, "正在暂存并检查 macOS 应用包")
+	reader, err := zip.OpenReader(file)
+	if err != nil {
+		return failedInstallation(err)
 	}
-	if m.state.Tasks[idx].Status == StatusCancelled {
-		return
+	err = validateArchive(j.ctx, reader.File, !contentsOnly)
+	reader.Close()
+	if err != nil {
+		return failedInstallation(err)
 	}
-	m.state.Tasks[idx].Status = status
-	m.state.Tasks[idx].Message = msg
-	if status == StatusDone || status == StatusOpenedBrowser {
-		m.state.Tasks[idx].Progress = 100
-		m.state.Succeeded++
+	stage, err := os.MkdirTemp(j.manager.downloadRoot, "app-")
+	if err != nil {
+		return failedInstallation(err)
+	}
+	defer os.RemoveAll(stage)
+	bundleDir := stage
+	if contentsOnly {
+		name := filepath.Base(j.app.ExeName)
+		if !strings.EqualFold(filepath.Ext(name), ".app") {
+			return failedInstallation(errors.New("配对包或私有备份缺少 macOS 应用包名称"))
+		}
+		bundleDir = filepath.Join(stage, safeFileName(name))
+		if err := os.Mkdir(bundleDir, 0o755); err != nil {
+			return failedInstallation(err)
+		}
+		err = unpackArchive(j.ctx, file, bundleDir)
 	} else {
-		m.state.Failed++
+		err = exec.CommandContext(j.ctx, "ditto", "-x", "-k", file, bundleDir).Run()
 	}
-	m.state.Completed++
-}
-
-func (m *Manager) executeOne(
-	ctx context.Context,
-	runID uint64,
-	idx int,
-	app model.AppEntry,
-	portableDestRoot string,
-	pairedPeer *peer.PairedPeerInfo,
-	githubToken string,
-) {
-	m.updateTask(runID, idx, func(t *InstallTask) {
-		t.Status = StatusResolving
-		t.Progress = 8
-		t.Message = "正在匹配 macOS 安全下载通道..."
-	})
-
-	// 1. 局域网直传绿色包（如两台 Mac 局域网配对）
-	if app.InstallKind == model.InstallKindPortable && pairedPeer != nil && pairedPeer.BaseURL != "" {
-		if err := m.installViaLANPeer(ctx, runID, idx, app, portableDestRoot, pairedPeer); err == nil {
-			return
-		}
-	}
-
-	// 2. Homebrew Cask 官方安装（优先识别 brew:<cask>）
-	if strings.HasPrefix(app.Source.WingetID, "brew:") {
-		cask := strings.TrimPrefix(app.Source.WingetID, "brew:")
-		if err := m.installViaHomebrew(ctx, runID, idx, cask); err == nil {
-			return
-		}
-	}
-
-	// 3. GitHub Releases（按 Apple Silicon arm64 / Intel amd64 智能挑选 macOS .dmg / .zip / .pkg）
-	if strings.TrimSpace(app.Source.GitHubRepo) != "" {
-		if err := m.installViaGitHubRelease(ctx, runID, idx, app, githubToken); err == nil {
-			return
-		}
-	}
-
-	// 4. 官方主页/下载页兜底（由默认浏览器安全打开）
-	openURL := strings.TrimSpace(app.Source.DownloadPageURL)
-	if openURL == "" {
-		openURL = strings.TrimSpace(app.Source.HomepageURL)
-	}
-	if strings.HasPrefix(openURL, "https://") || strings.HasPrefix(openURL, "http://") {
-		m.updateTask(runID, idx, func(t *InstallTask) {
-			t.Channel = "official_web"
-		})
-		_ = exec.Command("open", openURL).Start()
-		m.finishTask(runID, idx, StatusOpenedBrowser, "已在浏览器打开官方下载页（安全兜底）")
-		return
-	}
-
-	m.finishTask(runID, idx, StatusFailed, "该软件尚未识别到 macOS 安装源（如来源自 Windows 电脑，建议先用 AI 查源或打开官网安装）")
-}
-
-func (m *Manager) installViaHomebrew(ctx context.Context, runID uint64, idx int, cask string) error {
-	brewPath := ""
-	for _, c := range []string{"/opt/homebrew/bin/brew", "/usr/local/bin/brew"} {
-		if _, err := os.Stat(c); err == nil {
-			brewPath = c
-			break
-		}
-	}
-	if brewPath == "" {
-		return errors.New("brew not installed")
-	}
-	m.updateTask(runID, idx, func(t *InstallTask) {
-		t.Channel = "homebrew"
-		t.Status = StatusInstalling
-		t.Progress = 35
-		t.Message = fmt.Sprintf("正在通过 Homebrew 安装 %s...", cask)
-	})
-	cmd := exec.CommandContext(ctx, brewPath, "install", "--cask", cask)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("brew failed: %v (%s)", err, string(out))
-	}
-	m.finishTask(runID, idx, StatusDone, fmt.Sprintf("已通过 Homebrew Cask (%s) 安装完成", cask))
-	return nil
-}
-
-func (m *Manager) installViaGitHubRelease(ctx context.Context, runID uint64, idx int, app model.AppEntry, ghToken string) error {
-	m.updateTask(runID, idx, func(t *InstallTask) {
-		t.Channel = "github_release"
-		t.Status = StatusResolving
-		t.Progress = 15
-		t.Message = fmt.Sprintf("正在查询 GitHub (%s) macOS 发布包...", app.Source.GitHubRepo)
-	})
-
-	ghRel, err := netutil.ResolveGitHubLatestRelease(ctx, app.Source.GitHubRepo, ghToken)
 	if err != nil {
-		return err
+		return failedInstallation(fmt.Errorf("无法解压 macOS 应用包：%w", err))
 	}
-	var assets []struct {
-		Name               string `json:"name"`
-		Size               int64  `json:"size"`
-		BrowserDownloadURL string `json:"browser_download_url"`
+	if channel == "lan_peer" {
+		if err := exec.CommandContext(j.ctx, "codesign", "--verify", "--deep", "--strict", bundleDir).Run(); err != nil {
+			return failedInstallation(fmt.Errorf("直传包未通过 macOS 应用完整性检查：%w", err))
+		}
 	}
-	for _, a := range ghRel.Assets {
-		assets = append(assets, struct {
-			Name               string `json:"name"`
-			Size               int64  `json:"size"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-		}{Name: a.Name, Size: a.Size, BrowserDownloadURL: a.BrowserDownloadURL})
-	}
+	return j.installMacBundle(stage, contentsOnly)
+}
 
-	bestName, bestURL := pickBestMacAsset(assets)
-	if bestURL == "" {
-		return errors.New("no macOS asset found")
-	}
-
-	_ = os.MkdirAll(m.downloadRoot, 0o755)
-	destPath := filepath.Join(m.downloadRoot, bestName)
-	m.updateTask(runID, idx, func(t *InstallTask) {
-		t.Status = StatusDownloading
-		t.Progress = 25
-		t.Message = fmt.Sprintf("正在下载 %s...", bestName)
-	})
-
-	sha, err := downloadWithHash(ctx, bestURL, destPath, ghToken, func(pct int) {
-		m.updateTask(runID, idx, func(t *InstallTask) {
-			t.Progress = 25 + pct*55/100
-		})
-	})
+func (j installJob) installMacBundle(source string, contentsOnly bool) installResult {
+	bundle, err := chooseMacBundle(j.ctx, source, j.app.ExeName, j.app.DisplayName)
 	if err != nil {
-		_ = os.Remove(destPath)
-		return err
+		return failedInstallation(err)
 	}
-
-	m.updateTask(runID, idx, func(t *InstallTask) {
-		t.Status = StatusInstalling
-		t.SHA256 = sha
-		t.Progress = 85
-		t.Message = "SHA-256 校验完成，正在安装到应用程序目录..."
-	})
-
-	low := strings.ToLower(bestName)
-	switch {
-	case strings.HasSuffix(low, ".dmg"):
-		installedApp, err := installFromDMG(ctx, destPath)
+	bundleID, err := inspectMacBundle(j.ctx, bundle)
+	if err != nil {
+		return failedInstallation(err)
+	}
+	dest := j.targetDir
+	if dest == "" {
+		parent, err := preferredMacAppDir()
 		if err != nil {
-			_ = exec.Command("open", destPath).Start()
-			m.finishTask(runID, idx, StatusDone, "已下载并打开 .dmg 镜像，拖入 Applications 即可")
-			return nil
+			return failedInstallation(err)
 		}
-		m.updateTask(runID, idx, func(t *InstallTask) { t.TargetPath = installedApp })
-		m.finishTask(runID, idx, StatusDone, fmt.Sprintf("已自动安装到 %s", installedApp))
-	case strings.HasSuffix(low, ".zip"):
-		installedApp, err := installMacAppFromZip(ctx, destPath)
+		dest = filepath.Join(parent, filepath.Base(bundle))
+	} else {
+		info, err := os.Lstat(dest)
+		if !filepath.IsAbs(dest) || !strings.EqualFold(filepath.Ext(dest), ".app") || err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return failedInstallation(errors.New("原 macOS 应用包路径已变更，请重扫"))
+		}
+		previousID, err := inspectMacBundle(j.ctx, dest)
+		if err != nil || previousID != bundleID {
+			return failedInstallation(errors.New("macOS 应用包标识与旧版不一致"))
+		}
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(dest), ".appsync-stage-")
+	if err != nil {
+		return failedInstallation(err)
+	}
+	defer os.RemoveAll(stage)
+	next := filepath.Join(stage, filepath.Base(dest))
+	if err := exec.CommandContext(j.ctx, "ditto", bundle, next).Run(); err != nil {
+		return failedInstallation(fmt.Errorf("无法暂存 macOS 应用：%w", err))
+	}
+	if _, err := inspectMacBundle(j.ctx, next); err != nil {
+		return failedInstallation(err)
+	}
+	if result := j.checkAuthorization(); result.status != "" {
+		return result
+	}
+	if err := commitInstallDirectory(j.ctx, next, dest, j.targetDir != ""); err != nil {
+		return failedInstallation(err)
+	}
+	j.change(func(task *InstallTask) { task.TargetPath = dest })
+	if contentsOnly {
+		return completedInstallation("已部署恢复的 macOS 应用包")
+	}
+	return completedInstallation("macOS 应用包已部署")
+}
+
+func chooseMacBundle(ctx context.Context, root, exeName, displayName string) (string, error) {
+	var bundles []string
+	var matches []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		m.updateTask(runID, idx, func(t *InstallTask) { t.TargetPath = installedApp })
-		m.finishTask(runID, idx, StatusDone, fmt.Sprintf("已解压安装到 %s", installedApp))
-	default:
-		_ = exec.Command("open", destPath).Start()
-		m.finishTask(runID, idx, StatusDone, "已拉起 macOS 官方安装向导")
-	}
-	return nil
-}
-
-func pickBestMacAsset(assets []struct {
-	Name               string `json:"name"`
-	Size               int64  `json:"size"`
-	BrowserDownloadURL string `json:"browser_download_url"`
-}) (string, string) {
-	bestScore := -1
-	bestName, bestURL := "", ""
-	isArm := runtime.GOARCH == "arm64"
-
-	for _, a := range assets {
-		low := strings.ToLower(a.Name)
-		if !(strings.HasSuffix(low, ".dmg") || strings.HasSuffix(low, ".zip") || strings.HasSuffix(low, ".pkg")) {
-			continue
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if strings.Contains(low, "win") || strings.Contains(low, "linux") || strings.Contains(low, "appimage") {
-			continue
+		if !entry.IsDir() {
+			return nil
 		}
-		score := 0
-		if strings.Contains(low, "darwin") || strings.Contains(low, "mac") || strings.Contains(low, "osx") || strings.HasSuffix(low, ".dmg") {
-			score += 30
+		name := entry.Name()
+		if name == "__MACOSX" {
+			return filepath.SkipDir
 		}
-		if strings.HasSuffix(low, ".dmg") {
-			score += 20
-		} else if strings.HasSuffix(low, ".zip") {
-			score += 15
-		} else if strings.HasSuffix(low, ".pkg") {
-			score += 10
-		}
-		if strings.Contains(low, "universal") {
-			score += 25
-		} else if isArm && (strings.Contains(low, "arm64") || strings.Contains(low, "aarch64") || strings.Contains(low, "apple")) {
-			score += 35
-		} else if !isArm && (strings.Contains(low, "x64") || strings.Contains(low, "amd64") || strings.Contains(low, "x86_64") || strings.Contains(low, "intel")) {
-			score += 35
-		} else if isArm && (strings.Contains(low, "x64") || strings.Contains(low, "amd64") || strings.Contains(low, "intel")) {
-			score -= 20
-		}
-		if score > bestScore {
-			bestScore = score
-			bestName = a.Name
-			bestURL = a.BrowserDownloadURL
-		}
-	}
-	if bestScore < 20 {
-		return "", ""
-	}
-	return bestName, bestURL
-}
-
-func installFromDMG(ctx context.Context, dmgPath string) (string, error) {
-	mntDir, err := os.MkdirTemp("", "appsync-dmg-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(mntDir)
-
-	if err := exec.CommandContext(ctx, "hdiutil", "attach", "-nobrowse", "-quiet", "-mountpoint", mntDir, dmgPath).Run(); err != nil {
-		return "", err
-	}
-	defer func() {
-		_ = exec.Command("hdiutil", "detach", "-quiet", mntDir).Run()
-	}()
-
-	entries, err := os.ReadDir(mntDir)
-	if err != nil {
-		return "", err
-	}
-	for _, e := range entries {
-		if e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".app") {
-			srcApp := filepath.Join(mntDir, e.Name())
-			destDir := preferredMacAppDir()
-			destApp := filepath.Join(destDir, e.Name())
-			_ = os.RemoveAll(destApp)
-			if err := exec.CommandContext(ctx, "ditto", srcApp, destApp).Run(); err != nil {
-				return "", err
+		if strings.EqualFold(filepath.Ext(name), ".app") {
+			bundles = append(bundles, path)
+			if strings.EqualFold(name, exeName) || strings.EqualFold(name, displayName+".app") {
+				matches = append(matches, path)
 			}
-			return destApp, nil
-		}
-	}
-	return "", errors.New("no .app bundle inside dmg")
-}
-
-func installMacAppFromZip(ctx context.Context, zipPath string) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "appsync-zip-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	if err := exec.CommandContext(ctx, "ditto", "-xk", zipPath, tmpDir).Run(); err != nil {
-		return "", err
-	}
-	var foundApp string
-	_ = filepath.WalkDir(tmpDir, func(path string, d os.DirEntry, err error) error {
-		if err == nil && d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
-			foundApp = path
-			return filepath.SkipAll
+			return filepath.SkipDir
 		}
 		return nil
 	})
-	if foundApp == "" {
-		return "", errors.New("zip archive contains no .app bundle")
-	}
-	destApp := filepath.Join(preferredMacAppDir(), filepath.Base(foundApp))
-	_ = os.RemoveAll(destApp)
-	if err := exec.CommandContext(ctx, "ditto", foundApp, destApp).Run(); err != nil {
-		return "", err
-	}
-	return destApp, nil
-}
-
-func preferredMacAppDir() string {
-	// 若 /Applications 可写则安装到系统应用程序目录，否则自动安装到 ~/Applications（免管理员密码）
-	testFile := filepath.Join("/Applications", ".appsync_write_test")
-	if f, err := os.OpenFile(testFile, os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-		f.Close()
-		_ = os.Remove(testFile)
-		return "/Applications"
-	}
-	home, _ := os.UserHomeDir()
-	userApps := filepath.Join(home, "Applications")
-	_ = os.MkdirAll(userApps, 0o755)
-	return userApps
-}
-
-func (m *Manager) installViaLANPeer(ctx context.Context, runID uint64, idx int, app model.AppEntry, portableDestRoot string, pairedPeer *peer.PairedPeerInfo) error {
-	m.updateTask(runID, idx, func(t *InstallTask) {
-		t.Channel = "lan_peer"
-		t.Status = StatusDownloading
-		t.Progress = 25
-		t.Message = fmt.Sprintf("正在从「%s」局域网直传...", pairedPeer.MachineName)
-	})
-	_ = os.MkdirAll(m.downloadRoot, 0o755)
-	zipPath := filepath.Join(m.downloadRoot, fmt.Sprintf("peer_%d.zip", time.Now().UnixNano()))
-	defer os.Remove(zipPath)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pairedPeer.BaseURL+"/api/portable-zip?appId="+app.AppID, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-AppSync-Token", pairedPeer.AuthToken)
-	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("peer HTTP %d", resp.StatusCode)
-	}
-	f, err := os.Create(zipPath)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(f, resp.Body)
-	f.Close()
-	if err != nil {
-		return err
-	}
-	dest := portableDestRoot
-	if dest == "" {
-		dest = preferredMacAppDir()
-	}
-	if err := unzipSafely(zipPath, filepath.Join(dest, app.DisplayName)); err != nil {
-		return err
-	}
-	m.finishTask(runID, idx, StatusDone, "已通过局域网点对点直传完成")
-	return nil
-}
-
-func downloadWithHash(ctx context.Context, rawURL, destPath, ghToken string, onPct func(int)) (string, error) {
-	resp, err := netutil.DoWithFallback(ctx, 10*time.Minute, func(rctx context.Context) (*http.Request, error) {
-		req, rErr := http.NewRequestWithContext(rctx, http.MethodGet, rawURL, nil)
-		if rErr != nil {
-			return nil, rErr
-		}
-		req.Header.Set("User-Agent", "AppSync-macOS")
-		if ghToken != "" && strings.Contains(rawURL, "github.com") {
-			req.Header.Set("Authorization", "Bearer "+ghToken)
-		}
-		return req, nil
-	})
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	if len(matches) == 1 {
+		return matches[0], nil
 	}
-	out, err := os.Create(destPath)
+	if len(bundles) == 1 {
+		return bundles[0], nil
+	}
+	return "", errors.New("未找到唯一的 macOS 应用包")
+}
+
+func inspectMacBundle(ctx context.Context, bundle string) (string, error) {
+	plist := filepath.Join(bundle, "Contents", "Info.plist")
+	out, err := exec.CommandContext(ctx, "plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", plist).Output()
+	id := strings.TrimSpace(string(out))
+	if err != nil || id == "" {
+		return "", errors.New("macOS 应用缺少有效的包标识")
+	}
+	out, err = exec.CommandContext(ctx, "plutil", "-extract", "CFBundleExecutable", "raw", "-o", "-", plist).Output()
+	name := strings.TrimSpace(string(out))
+	if err != nil || !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return "", errors.New("macOS 应用缺少有效的启动入口")
+	}
+	executable, err := os.Lstat(filepath.Join(bundle, "Contents", "MacOS", name))
+	if err != nil || !executable.Mode().IsRegular() || executable.Mode().Perm()&0o111 == 0 {
+		return "", errors.New("macOS 应用的启动文件不存在或不可执行")
+	}
+	return id, nil
+}
+
+func preferredMacAppDir() (string, error) {
+	if test, err := os.MkdirTemp("/Applications", ".appsync-write-"); err == nil {
+		_ = os.Remove(test)
+		return "/Applications", nil
+	}
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	defer out.Close()
-	hasher := sha256.New()
-	buf := make([]byte, 64*1024)
-	var done int64
-	total := resp.ContentLength
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				return "", wErr
-			}
-			_, _ = hasher.Write(buf[:n])
-			done += int64(n)
-			if total > 0 && onPct != nil {
-				onPct(int(done * 100 / total))
-			}
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			return "", rErr
-		}
-	}
-	return hex.EncodeToString(hasher.Sum(nil)), nil
+	dir := filepath.Join(home, "Applications")
+	return dir, os.MkdirAll(dir, 0o755)
 }
 
-func unzipSafely(zipPath, destDir string) error {
-	r, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	_ = os.MkdirAll(destDir, 0o755)
-	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
-	for _, f := range r.File {
-		target := filepath.Join(destDir, f.Name)
-		if !strings.HasPrefix(filepath.Clean(target)+string(os.PathSeparator), cleanDest) && filepath.Clean(target) != filepath.Clean(destDir) {
-			return errors.New("zip slip detected")
-		}
-		if f.FileInfo().IsDir() {
-			_ = os.MkdirAll(target, 0o755)
-			continue
-		}
-		_ = os.MkdirAll(filepath.Dir(target), 0o755)
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		_, copyErr := io.Copy(out, rc)
-		out.Close()
-		rc.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-	}
-	return nil
+func openURLInBrowser(ctx context.Context, url string) error {
+	return exec.CommandContext(ctx, "open", url).Run()
 }

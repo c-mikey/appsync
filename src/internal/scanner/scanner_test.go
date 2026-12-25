@@ -14,6 +14,20 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 )
 
+func TestDiscoveryIdentityDoesNotDeduplicateByNameAlone(t *testing.T) {
+	first := model.AppEntry{AppID: "owner.editor", DisplayName: "Editor 1.1", Publisher: "Example Publisher", Version: "1.1", ExeName: "editor.exe", DiscoverySource: "registry"}
+	second := model.AppEntry{AppID: "owner.editor", DisplayName: "Editor 2.0", Publisher: "Example Publisher", Version: "2.0", ExeName: "editor.exe", DiscoverySource: "registry"}
+	firstMeta := LocalAppMeta{RawInstallDir: `D:\Programs\Editor1`, RawExePath: `D:\Programs\Editor1\editor.exe`}
+	secondMeta := LocalAppMeta{RawInstallDir: `D:\Programs\Editor2`, RawExePath: `D:\Programs\Editor2\editor.exe`}
+	if sameDiscoveredApp(first, second, firstMeta, secondMeta) {
+		t.Fatal("two installed editions fell into the same inventory entry")
+	}
+	second.DiscoverySource = "shortcut"
+	if !sameDiscoveredApp(first, second, firstMeta, firstMeta) || prefersCandidate(second, first) {
+		t.Fatal("the same executable should merge while retaining registry metadata")
+	}
+}
+
 func TestDetectAppUpdaterPedigreeNSH(t *testing.T) {
 	tmp := t.TempDir()
 	exe := filepath.Join(tmp, "Sip.exe")

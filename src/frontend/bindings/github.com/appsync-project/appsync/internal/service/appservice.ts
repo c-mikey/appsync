@@ -45,11 +45,8 @@ import * as watcher$0 from "../watcher/models.js";
 // @ts-ignore: Unused imports
 import * as $models from "./models.js";
 
-/**
- * BackupAppToPrivateVault 将绿色免安装软件目录打包成 ZIP 并上传到用户私有 GitHub 仓库的 vault-binaries Release（≤2GB，不污染 Git 历史）
- */
-export function BackupAppToPrivateVault(appID: string): $CancellablePromise<model$0.BackupAsset | null> {
-    return $Call.ByID(2583523558, appID).then(($result: any) => {
+export function BackupAppToPrivateVault(appID: string, confirmedFolder: string, confirmedRepo: string, confirmedVersion: string): $CancellablePromise<model$0.BackupAsset | null> {
+    return $Call.ByID(2583523558, appID, confirmedFolder, confirmedRepo, confirmedVersion).then(($result: any) => {
         return $$createType1($result);
     });
 }
@@ -66,9 +63,6 @@ export function CancelInstallBatch(): $CancellablePromise<installer$0.InstallBat
     });
 }
 
-/**
- * CheckAllUpdates 批量检测本机软件官方最新版（自动跳过已锁定自定义来源的软件）
- */
 export function CheckAllUpdates(): $CancellablePromise<updater$0.CheckAllResult | null> {
     return $Call.ByID(2501080456).then(($result: any) => {
         return $$createType5($result);
@@ -93,11 +87,8 @@ export function CleanAppLeftovers(appID: string, items: uninstaller$0.LeftoverIt
     });
 }
 
-/**
- * CompareWithMachine 对比本机与指定远程设备的软件清单差异（若为已配对局域网设备且在线，自动拉取最新实时清单）
- */
-export function CompareWithMachine(remoteMachineID: string): $CancellablePromise<model$0.DiffResult | null> {
-    return $Call.ByID(1063859057, remoteMachineID).then(($result: any) => {
+export function CompareWithMachine(machineID: string): $CancellablePromise<model$0.DiffResult | null> {
+    return $Call.ByID(1063859057, machineID).then(($result: any) => {
         return $$createType10($result);
     });
 }
@@ -124,9 +115,6 @@ export function ConsumePendingEnrollPath(): $CancellablePromise<string> {
     return $Call.ByID(4142801203);
 }
 
-/**
- * CreateDemoMachine 生成一份示例远程电脑清单，方便单机开发阶段体验双机差异对比界面
- */
 export function CreateDemoMachine(): $CancellablePromise<syncer$0.MachineSummary[]> {
     return $Call.ByID(2092206055).then(($result: any) => {
         return $$createType16($result);
@@ -185,6 +173,12 @@ export function GetAppVersion(): $CancellablePromise<string> {
     return $Call.ByID(3810338574);
 }
 
+export function GetBackupScope(appID: string): $CancellablePromise<$models.BackupScope | null> {
+    return $Call.ByID(3772735171, appID).then(($result: any) => {
+        return $$createType26($result);
+    });
+}
+
 export function GetBatchIdentifyState(): $CancellablePromise<$models.BatchIdentifyState> {
     return $Call.ByID(1924979514).then(($result: any) => {
         return $$createType2($result);
@@ -196,7 +190,7 @@ export function GetBatchIdentifyState(): $CancellablePromise<$models.BatchIdenti
  */
 export function GetConfig(): $CancellablePromise<config$0.PublicConfig | null> {
     return $Call.ByID(3693496965).then(($result: any) => {
-        return $$createType26($result);
+        return $$createType28($result);
     });
 }
 
@@ -211,7 +205,7 @@ export function GetInstallBatchState(): $CancellablePromise<installer$0.InstallB
  */
 export function GetLastScan(): $CancellablePromise<model$0.ScanResult | null> {
     return $Call.ByID(171698830).then(($result: any) => {
-        return $$createType28($result);
+        return $$createType30($result);
     });
 }
 
@@ -226,7 +220,7 @@ export function GetShareStatus(): $CancellablePromise<peer$0.ShareStatus> {
  */
 export function GetUninstallPlan(appID: string): $CancellablePromise<uninstaller$0.UninstallPlan | null> {
     return $Call.ByID(4264870996, appID).then(($result: any) => {
-        return $$createType30($result);
+        return $$createType32($result);
     });
 }
 
@@ -239,18 +233,15 @@ export function GetWatcherStatus(): $CancellablePromise<watcher$0.WatcherStatus>
     });
 }
 
-/**
- * IdentifyAppWithAI 针对单个待识别软件，由主程序调度当前启用的 AI 引擎进行来源考古
- */
 export function IdentifyAppWithAI(appID: string): $CancellablePromise<ai$0.IdentifyResult | null> {
     return $Call.ByID(822545546, appID).then(($result: any) => {
-        return $$createType32($result);
+        return $$createType34($result);
     });
 }
 
 export function InspectExePath(exePath: string): $CancellablePromise<watcher$0.InspectExeResult | null> {
     return $Call.ByID(362474926, exePath).then(($result: any) => {
-        return $$createType34($result);
+        return $$createType36($result);
     });
 }
 
@@ -259,7 +250,7 @@ export function InspectExePath(exePath: string): $CancellablePromise<watcher$0.I
  */
 export function InstallAgentCLI(kind: ai$0.ProviderKind): $CancellablePromise<ai$0.CLIInstallResult> {
     return $Call.ByID(1719356709, kind).then(($result: any) => {
-        return $$createType35($result);
+        return $$createType37($result);
     });
 }
 
@@ -268,7 +259,7 @@ export function InstallAgentCLI(kind: ai$0.ProviderKind): $CancellablePromise<ai
  */
 export function InstallNodeJSLTS(): $CancellablePromise<ai$0.CLIInstallResult> {
     return $Call.ByID(3869296072).then(($result: any) => {
-        return $$createType35($result);
+        return $$createType37($result);
     });
 }
 
@@ -287,9 +278,6 @@ export function LaunchAgentCLILogin(kind: ai$0.ProviderKind): $CancellablePromis
     return $Call.ByID(1475601244, kind);
 }
 
-/**
- * ListSyncedMachines 列出同步库中所有设备清单
- */
 export function ListSyncedMachines(): $CancellablePromise<syncer$0.MachineSummary[]> {
     return $Call.ByID(2710119645).then(($result: any) => {
         return $$createType16($result);
@@ -298,7 +286,7 @@ export function ListSyncedMachines(): $CancellablePromise<syncer$0.MachineSummar
 
 export function PickExeForEnroll(): $CancellablePromise<watcher$0.InspectExeResult | null> {
     return $Call.ByID(3428496339).then(($result: any) => {
-        return $$createType34($result);
+        return $$createType36($result);
     });
 }
 
@@ -307,7 +295,13 @@ export function PickExeForEnroll(): $CancellablePromise<watcher$0.InspectExeResu
  */
 export function ProbeAIProviders(): $CancellablePromise<ai$0.HealthStatus[]> {
     return $Call.ByID(554966955).then(($result: any) => {
-        return $$createType37($result);
+        return $$createType39($result);
+    });
+}
+
+export function RefreshComparison(machineID: string): $CancellablePromise<model$0.DiffResult | null> {
+    return $Call.ByID(2711461765, machineID).then(($result: any) => {
+        return $$createType10($result);
     });
 }
 
@@ -316,7 +310,7 @@ export function ProbeAIProviders(): $CancellablePromise<ai$0.HealthStatus[]> {
  */
 export function RunStandardUninstall(appID: string): $CancellablePromise<uninstaller$0.StandardUninstallResult | null> {
     return $Call.ByID(2587500247, appID).then(($result: any) => {
-        return $$createType39($result);
+        return $$createType41($result);
     });
 }
 
@@ -325,7 +319,7 @@ export function RunStandardUninstall(appID: string): $CancellablePromise<uninsta
  */
 export function SaveConfig(req: config$0.SaveConfigRequest): $CancellablePromise<config$0.PublicConfig | null> {
     return $Call.ByID(4183792406, req).then(($result: any) => {
-        return $$createType26($result);
+        return $$createType28($result);
     });
 }
 
@@ -334,16 +328,13 @@ export function SaveConfig(req: config$0.SaveConfigRequest): $CancellablePromise
  */
 export function ScanAppLeftovers(appID: string): $CancellablePromise<uninstaller$0.LeftoverScanResult | null> {
     return $Call.ByID(996200737, appID).then(($result: any) => {
-        return $$createType41($result);
+        return $$createType43($result);
     });
 }
 
-/**
- * ScanLocalApps 扫描本机已安装及绿色免安装软件（离线主干，< 1.5s），并合并手动收录、自定义锁定、私有兜底包与后台捕获来源
- */
 export function ScanLocalApps(): $CancellablePromise<model$0.ScanResult | null> {
     return $Call.ByID(1317501295).then(($result: any) => {
-        return $$createType28($result);
+        return $$createType30($result);
     });
 }
 
@@ -370,8 +361,14 @@ export function StartBatchIdentify(maxCount: number): $CancellablePromise<$model
     });
 }
 
-export function StartBatchInstall(remoteMachineID: string, appIDs: string[]): $CancellablePromise<installer$0.InstallBatchState> {
-    return $Call.ByID(4005391252, remoteMachineID, appIDs).then(($result: any) => {
+export function StartBatchIdentifyForApps(appIDs: string[]): $CancellablePromise<$models.BatchIdentifyState> {
+    return $Call.ByID(1524018604, appIDs).then(($result: any) => {
+        return $$createType2($result);
+    });
+}
+
+export function StartBatchInstall(machineID: string, appIDs: string[]): $CancellablePromise<installer$0.InstallBatchState> {
+    return $Call.ByID(4005391252, machineID, appIDs).then(($result: any) => {
         return $$createType3($result);
     });
 }
@@ -388,12 +385,9 @@ export function StopLANShare(): $CancellablePromise<peer$0.ShareStatus> {
     });
 }
 
-/**
- * SyncNow 将本机清单写入分设备 JSON，并与配置的 GitHub 私有仓库同步
- */
-export function SyncNow(): $CancellablePromise<syncer$0.GitSyncStatus | null> {
-    return $Call.ByID(108539498).then(($result: any) => {
-        return $$createType43($result);
+export function SyncNow(confirmedRemoteURL: string): $CancellablePromise<syncer$0.GitSyncStatus | null> {
+    return $Call.ByID(108539498, confirmedRemoteURL).then(($result: any) => {
+        return $$createType45($result);
     });
 }
 
@@ -402,7 +396,7 @@ export function SyncNow(): $CancellablePromise<syncer$0.GitSyncStatus | null> {
  */
 export function TestAIConnection(kind: ai$0.ProviderKind): $CancellablePromise<ai$0.ConnectionTestResult | null> {
     return $Call.ByID(2255571783, kind).then(($result: any) => {
-        return $$createType45($result);
+        return $$createType47($result);
     });
 }
 
@@ -414,12 +408,9 @@ export function ToggleContextMenu(enable: boolean): $CancellablePromise<boolean>
     return $Call.ByID(34043587, enable);
 }
 
-/**
- * ToggleCustomLock 锁定或解锁指定软件的「自定义/非官方来源」状态（锁定后绝不被官版新版覆盖）
- */
 export function ToggleCustomLock(appID: string, locked: boolean): $CancellablePromise<model$0.ScanResult | null> {
     return $Call.ByID(3349934649, appID, locked).then(($result: any) => {
-        return $$createType28($result);
+        return $$createType30($result);
     });
 }
 
@@ -429,18 +420,12 @@ export function ToggleWatcher(enable: boolean): $CancellablePromise<watcher$0.Wa
     });
 }
 
-/**
- * UpdateAppSource 允许用户手动修正或补充任意软件的来源（GitHub 仓库 / Winget / 官方或破解版下载页 / 网盘提取码）并永久落盘
- */
 export function UpdateAppSource(appID: string, githubRepo: string, wingetID: string, homepageURL: string, downloadPageURL: string, shareCode: string): $CancellablePromise<model$0.ScanResult | null> {
     return $Call.ByID(2816221314, appID, githubRepo, wingetID, homepageURL, downloadPageURL, shareCode).then(($result: any) => {
-        return $$createType28($result);
+        return $$createType30($result);
     });
 }
 
-/**
- * UpgradeLocalApp 针对本机已检测到新版的软件，直接调用安全执行器原地升级
- */
 export function UpgradeLocalApp(appID: string): $CancellablePromise<installer$0.InstallBatchState> {
     return $Call.ByID(2659961997, appID).then(($result: any) => {
         return $$createType3($result);
@@ -473,24 +458,26 @@ const $$createType21 = ai$0.APIPreset.createFrom;
 const $$createType22 = $Create.Array($$createType21);
 const $$createType23 = $Create.Map($Create.Any, $Create.Any);
 const $$createType24 = selfupdate$0.SelfUpdateState.createFrom;
-const $$createType25 = config$0.PublicConfig.createFrom;
+const $$createType25 = $models.BackupScope.createFrom;
 const $$createType26 = $Create.Nullable($$createType25);
-const $$createType27 = model$0.ScanResult.createFrom;
+const $$createType27 = config$0.PublicConfig.createFrom;
 const $$createType28 = $Create.Nullable($$createType27);
-const $$createType29 = uninstaller$0.UninstallPlan.createFrom;
+const $$createType29 = model$0.ScanResult.createFrom;
 const $$createType30 = $Create.Nullable($$createType29);
-const $$createType31 = ai$0.IdentifyResult.createFrom;
+const $$createType31 = uninstaller$0.UninstallPlan.createFrom;
 const $$createType32 = $Create.Nullable($$createType31);
-const $$createType33 = watcher$0.InspectExeResult.createFrom;
+const $$createType33 = ai$0.IdentifyResult.createFrom;
 const $$createType34 = $Create.Nullable($$createType33);
-const $$createType35 = ai$0.CLIInstallResult.createFrom;
-const $$createType36 = ai$0.HealthStatus.createFrom;
-const $$createType37 = $Create.Array($$createType36);
-const $$createType38 = uninstaller$0.StandardUninstallResult.createFrom;
-const $$createType39 = $Create.Nullable($$createType38);
-const $$createType40 = uninstaller$0.LeftoverScanResult.createFrom;
+const $$createType35 = watcher$0.InspectExeResult.createFrom;
+const $$createType36 = $Create.Nullable($$createType35);
+const $$createType37 = ai$0.CLIInstallResult.createFrom;
+const $$createType38 = ai$0.HealthStatus.createFrom;
+const $$createType39 = $Create.Array($$createType38);
+const $$createType40 = uninstaller$0.StandardUninstallResult.createFrom;
 const $$createType41 = $Create.Nullable($$createType40);
-const $$createType42 = syncer$0.GitSyncStatus.createFrom;
+const $$createType42 = uninstaller$0.LeftoverScanResult.createFrom;
 const $$createType43 = $Create.Nullable($$createType42);
-const $$createType44 = ai$0.ConnectionTestResult.createFrom;
+const $$createType44 = syncer$0.GitSyncStatus.createFrom;
 const $$createType45 = $Create.Nullable($$createType44);
+const $$createType46 = ai$0.ConnectionTestResult.createFrom;
+const $$createType47 = $Create.Nullable($$createType46);

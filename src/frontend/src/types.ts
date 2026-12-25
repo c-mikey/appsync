@@ -71,6 +71,7 @@ export interface AppEntry {
   signerSubject?: string;
   installKind: InstallKind;
   discoverySource: string;
+  locationUnavailable?: boolean;
   actuallyUsed: boolean;
   usage: UsageSignals;
   installPath?: string;
@@ -171,6 +172,7 @@ export interface CLIInstallResult {
 }
 
 export interface IdentifyResult {
+  adopted?: boolean;
   wingetId?: string;
   githubRepo?: string;
   homepageUrl?: string;
@@ -197,12 +199,15 @@ export interface MachineSummary {
   isCurrent: boolean;
 }
 
-export type DiffStatus = "missing_on_local" | "outdated_local" | "local_only" | "synced";
+export type DiffStatus = "missing_on_local" | "outdated_local" | "local_only" | "synced" | "local_newer" | "version_unknown" | "ambiguous";
 
 export interface DiffItem {
   appId: string;
   displayName: string;
   status: DiffStatus;
+  installBlockedReason?: string;
+  installTargetPath?: string;
+  installChannel?: string;
   localVersion?: string;
   remoteVersion?: string;
   remoteApp?: AppEntry;
@@ -219,6 +224,12 @@ export interface DiffResult {
   outdatedCount: number;
   localOnlyCount: number;
   syncedCount: number;
+  localNewerCount: number;
+  versionUnknownCount: number;
+  ambiguousCount: number;
+  freshness: "live" | "cached";
+  remoteUpdatedAt: string;
+  refreshError?: string;
   items: DiffItem[];
 }
 
@@ -294,6 +305,8 @@ export interface ShareStatus {
   lanPin: string;
   directShareKey: string;
   publicPairCode: string;
+  publicState?: "idle" | "waiting" | "paired" | "expired";
+  publicExpiresAt?: string;
   publicRelayUrl: string;
   publicReadyAt?: string;
   waitingForPeer?: boolean;
@@ -330,6 +343,8 @@ export interface PeerConnectResult {
 }
 
 export interface BatchIdentifyState {
+  skipped?: number;
+  cancelled?: boolean;
   running: boolean;
   total: number;
   completed: number;
@@ -348,6 +363,7 @@ export type InstallTaskStatus =
   | "installing"
   | "done"
   | "opened_browser"
+  | "unverified"
   | "cancelled"
   | "failed";
 
@@ -361,6 +377,7 @@ export interface InstallTask {
   sha256?: string;
   signer?: string;
   targetPath?: string;
+  expectedVersion?: string;
 }
 
 export interface InstallBatchState {

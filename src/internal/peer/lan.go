@@ -1,14 +1,12 @@
 package peer
 
 import (
-	"archive/zip"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +14,8 @@ import (
 
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
+	"github.com/appsync-project/appsync/internal/syncer"
+	"github.com/appsync-project/appsync/internal/vault"
 )
 
 const discoveryUDPPort = 18766
@@ -49,18 +49,22 @@ type ShareStatus struct {
 	PublicPairCode   string             `json:"publicPairCode"` // 公网零服务器端到端加密配对码
 	PublicRelayURL   string             `json:"publicRelayUrl"`
 	PublicReadyAt    string             `json:"publicReadyAt,omitempty"`
+	PublicState      string             `json:"publicState"`
+	PublicExpiresAt  string             `json:"publicExpiresAt,omitempty"`
 	WaitingForPeer   bool               `json:"waitingForPeer"`             // 是否正在后台等待对方输入配对码并自动完成双向连接
 	LastIncomingPeer *IncomingPeerEvent `json:"lastIncomingPeer,omitempty"` // 最近一次对方主动连入完成双向握手的记录
 }
 
 // PairedPeerInfo 已成功配对的对方电脑连接信息（用于后续直接流式拉取绿色软件 ZIP）
 type PairedPeerInfo struct {
-	MachineID   string   `json:"machineId"`
-	MachineName string   `json:"machineName"`
-	BaseURL     string   `json:"baseUrl,omitempty"` // 局域网/Tailscale 可直连时有值
-	AuthToken   string   `json:"authToken,omitempty"`
-	Mode        string   `json:"mode"` // lan_direct | public_relay
-	PairedAt    string   `json:"pairedAt"`
+	MachineID    string `json:"machineId"`
+	MachineName  string `json:"machineName"`
+	BaseURL      string `json:"baseUrl,omitempty"` // 局域网/Tailscale 可直连时有值
+	AuthToken    string `json:"authToken,omitempty"`
+	InboundToken string `json:"inboundToken,omitempty"`
+	Durable      bool   `json:"durable,omitempty"`
+	Mode         string `json:"mode"` // lan_direct | public_relay
+	PairedAt     string `json:"pairedAt"`
 }
 
 // DirectSharePayload 编码在直连分享码中的结构
@@ -100,7 +104,7 @@ func GetLocalIPs() []string {
 				continue
 			}
 			v4 := ip.To4()
-			if v4 == nil || v4.IsLinkLocalUnicast() {
+			if v4 == nil || !validLANIP(v4) {
 				continue
 			}
 			s := v4.String()
@@ -111,6 +115,12 @@ func GetLocalIPs() []string {
 		}
 	}
 	return ips
+}
+
+func validLANIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+		v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
 }
 
 // LANHost 负责本机局域网/Tailscale HTTP 对等服务与 UDP 广播发现
@@ -124,11 +134,16 @@ type LANHost struct {
 	port        int
 	getManifest func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
 	getIcons    func() map[string]string
-	onExchange  func(bundle PeerBundle, remoteAddr string)
+	onExchange  func(bundle PeerBundle, remoteAddr string) (string, error)
+	getFresh    func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
+	authorize   func(token string) bool
+	getRoots    func() []string
+	listenAddr  string
+	discovery   bool
 }
 
 func NewLANHost(getManifest func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)) *LANHost {
-	return &LANHost{getManifest: getManifest}
+	return &LANHost{getManifest: getManifest, listenAddr: "0.0.0.0:18765", discovery: true}
 }
 
 func (h *LANHost) SetIconProvider(fn func() map[string]string) {
@@ -137,7 +152,7 @@ func (h *LANHost) SetIconProvider(fn func() map[string]string) {
 	h.mu.Unlock()
 }
 
-func (h *LANHost) SetOnExchange(fn func(bundle PeerBundle, remoteAddr string)) {
+func (h *LANHost) SetOnExchange(fn func(bundle PeerBundle, remoteAddr string) (string, error)) {
 	h.mu.Lock()
 	h.onExchange = fn
 	h.mu.Unlock()
@@ -150,12 +165,12 @@ func (h *LANHost) Start() (int, string, error) {
 		return h.port, h.pin, nil
 	}
 
-	ln, err := net.Listen("tcp", "0.0.0.0:18765")
-	if err != nil {
+	ln, err := net.Listen("tcp", h.listenAddr)
+	if err != nil && h.listenAddr == "0.0.0.0:18765" {
 		ln, err = net.Listen("tcp", "0.0.0.0:0")
-		if err != nil {
-			return 0, "", fmt.Errorf("启动局域网配对服务失败: %w", err)
-		}
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("启动局域网配对服务失败: %w", err)
 	}
 
 	pin := GenerateSixDigitPIN()
@@ -168,6 +183,7 @@ func (h *LANHost) Start() (int, string, error) {
 	mux.HandleFunc("/api/ping", h.handlePing)
 	mux.HandleFunc("/api/manifest", h.handleManifest)
 	mux.HandleFunc("/api/exchange", h.handleExchange)
+	mux.HandleFunc("/api/refresh", h.handleRefresh)
 	mux.HandleFunc("/api/portable-zip", h.handlePortableZip)
 
 	h.server = &http.Server{
@@ -178,31 +194,31 @@ func (h *LANHost) Start() (int, string, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 
-	go func() {
-		_ = h.server.Serve(ln)
-	}()
-	go h.broadcastLoop(ctx)
+	server := h.server
+	go func() { _ = server.Serve(ln) }()
+	if h.discovery {
+		go h.broadcastLoop(ctx)
+	}
 
 	return h.port, h.pin, nil
 }
 
 func (h *LANHost) Stop() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	server := h.server
 	if h.cancel != nil {
 		h.cancel()
 		h.cancel = nil
 	}
-	if h.server != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = h.server.Shutdown(ctx)
-		cancel()
-		h.server = nil
-	}
+	h.server = nil
 	h.listener = nil
 	h.port = 0
 	h.pin = ""
 	h.authToken = ""
+	h.mu.Unlock()
+	if server != nil {
+		_ = server.Close()
+	}
 }
 
 func (h *LANHost) Info() (bool, int, string) {
@@ -212,6 +228,9 @@ func (h *LANHost) Info() (bool, int, string) {
 }
 
 func (h *LANHost) checkAuth(r *http.Request) bool {
+	if !localRequest(r) {
+		return false
+	}
 	h.mu.RLock()
 	expected := h.authToken
 	h.mu.RUnlock()
@@ -249,114 +268,163 @@ func (h *LANHost) handleManifest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(manifest)
+	_ = json.NewEncoder(w).Encode(syncer.ShareableManifest(manifest))
 }
 
-// handleExchange 局域网/Tailscale 一步双向握手：接收对方清单与图标，同时回传本机清单与图标
+// handleExchange exchanges snapshots and remembers the explicitly paired devices.
 func (h *LANHost) handleExchange(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	if !h.checkAuth(r) {
 		http.Error(w, "invalid pairing PIN", http.StatusUnauthorized)
 		return
 	}
-	if r.Method == http.MethodPost {
-		raw, err := io.ReadAll(io.LimitReader(r.Body, 25<<20))
-		if err == nil && len(raw) > 0 {
-			if incoming, err := UnmarshalPeerBundle(raw); err == nil && incoming.Manifest.MachineID != "" {
-				h.mu.RLock()
-				cb := h.onExchange
-				h.mu.RUnlock()
-				if cb != nil {
-					cb(*incoming, r.RemoteAddr)
-				}
-			}
-		}
-	}
-
-	manifest, _, err := h.getManifest()
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 25<<20))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "invalid pairing bundle", http.StatusBadRequest)
 		return
 	}
+	incoming, err := UnmarshalPeerBundle(raw)
+	if err != nil || incoming.Manifest.MachineID == "" {
+		http.Error(w, "invalid pairing bundle", http.StatusBadRequest)
+		return
+	}
+	manifest, _, err := h.getManifest()
+	if err != nil {
+		http.Error(w, "local manifest unavailable", http.StatusInternalServerError)
+		return
+	}
+	if incoming.Manifest.MachineID == manifest.MachineID {
+		http.Error(w, "cannot pair this device with itself", http.StatusBadRequest)
+		return
+	}
+	h.mu.RLock()
+	cb := h.onExchange
+	h.mu.RUnlock()
+	out := h.withIcons(manifest)
+	if cb != nil {
+		token, err := cb(*incoming, r.RemoteAddr)
+		if err != nil {
+			http.Error(w, "failed to save paired device", http.StatusInternalServerError)
+			return
+		}
+		out.LAN = &LANPairing{Token: token}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (h *LANHost) withIcons(manifest model.MachineManifest) PeerBundle {
+	manifest = syncer.ShareableManifest(manifest)
 	h.mu.RLock()
 	iconFn := h.getIcons
 	h.mu.RUnlock()
 	var icons map[string]string
 	if iconFn != nil {
-		icons = iconFn()
+		icons = manifestIcons(manifest, iconFn())
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(PeerBundle{
-		Manifest: manifest,
-		Icons:    icons,
-	})
+	return PeerBundle{Manifest: manifest, Icons: icons}
 }
 
-// handlePortableZip 将本机绿色免安装软件目录实时打包为 ZIP 流式传给已配对的对方电脑（零中转、局域网满速）
+func (h *LANHost) pairedRequest(r *http.Request) bool {
+	h.mu.RLock()
+	authorize := h.authorize
+	active := h.server != nil
+	h.mu.RUnlock()
+	return active && localRequest(r) && authorize != nil && authorize(r.Header.Get("X-AppSync-Token"))
+}
+
+func localRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && validLANIP(net.ParseIP(host))
+}
+
+func (h *LANHost) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.pairedRequest(r) {
+		http.Error(w, "paired device required", http.StatusUnauthorized)
+		return
+	}
+	h.mu.RLock()
+	freshFn := h.getFresh
+	h.mu.RUnlock()
+	if freshFn == nil {
+		http.Error(w, "fresh scan unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	manifest, _, err := freshFn()
+	if err != nil {
+		http.Error(w, "fresh scan failed", http.StatusServiceUnavailable)
+		return
+	}
+	out := h.withIcons(manifest)
+	out.Fresh = true
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
 func (h *LANHost) handlePortableZip(w http.ResponseWriter, r *http.Request) {
-	if !h.checkAuth(r) {
-		http.Error(w, "invalid pairing PIN", http.StatusUnauthorized)
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.pairedRequest(r) {
+		http.Error(w, "paired device required", http.StatusUnauthorized)
 		return
 	}
 	appID := strings.TrimSpace(r.URL.Query().Get("appId"))
-	if appID == "" {
-		http.Error(w, "missing appId", http.StatusBadRequest)
+	version := strings.TrimSpace(r.URL.Query().Get("version"))
+	if appID == "" || version == "" {
+		http.Error(w, "appId and expected version are required", http.StatusBadRequest)
 		return
 	}
-	_, metaMap, err := h.getManifest()
+	h.mu.RLock()
+	getRoots := h.getRoots
+	freshFn := h.getFresh
+	h.mu.RUnlock()
+	if freshFn == nil || getRoots == nil {
+		http.Error(w, "portable app sharing unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	manifest, metaMap, err := freshFn()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "local manifest unavailable", http.StatusInternalServerError)
 		return
 	}
-	meta, ok := metaMap[appID]
-	if !ok || meta.RawInstallDir == "" {
-		http.Error(w, "app folder not found on peer", http.StatusNotFound)
+	var appVersion string
+	for _, app := range manifest.Apps {
+		if app.AppID == appID && app.InstallKind == model.InstallKindPortable && app.UserState != model.StateIgnored {
+			appVersion = strings.TrimSpace(app.Version)
+			break
+		}
+	}
+	if appVersion != version {
+		http.Error(w, "the requested app version is unavailable", http.StatusConflict)
 		return
 	}
-	if meta.InstallKind != model.InstallKindPortable {
-		http.Error(w, "only portable apps can be direct-streamed", http.StatusForbidden)
+	dir, err := PortableShareDir(metaMap[appID], getRoots())
+	if err != nil {
+		http.Error(w, "portable app is outside the sharing scope", http.StatusForbidden)
 		return
 	}
-	st, err := os.Stat(meta.RawInstallDir)
-	if err != nil || !st.IsDir() {
-		http.Error(w, "portable directory unavailable", http.StatusNotFound)
+	archive, err := vault.PlanPortableArchive(dir)
+	if err != nil {
+		http.Error(w, "portable archive unavailable", http.StatusUnprocessableEntity)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.zip"`, filepath.Base(meta.RawInstallDir)))
-
-	zw := zip.NewWriter(w)
-	defer zw.Close()
-
-	baseDir := filepath.Clean(meta.RawInstallDir)
-	_ = filepath.Walk(baseDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil || info == nil || info.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(baseDir, path)
-		if err != nil {
-			return nil
-		}
-		hdr, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return nil
-		}
-		hdr.Name = filepath.ToSlash(rel)
-		hdr.Method = zip.Deflate
-		fw, err := zw.CreateHeader(hdr)
-		if err != nil {
-			return err
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		_, _ = io.Copy(fw, f)
-		f.Close()
-		return nil
-	})
+	w.Header().Set("X-AppSync-App-Version", appVersion)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.zip"`, filepath.Base(dir)))
+	if err := archive.WriteZIP(w); err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
-
 func (h *LANHost) broadcastLoop(ctx context.Context) {
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{
 		IP:   net.IPv4bcast,

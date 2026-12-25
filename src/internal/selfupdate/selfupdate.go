@@ -62,13 +62,14 @@ type SelfUpdateState struct {
 }
 
 type Manager struct {
-	mu          sync.RWMutex
-	apiBase     string
-	webBase     string
-	repo        string
-	proxyFn     func() (*url.URL, error) // 测试可注入模拟代理
-	state       SelfUpdateState
-	last        *SelfUpdateInfo
+	mu      sync.RWMutex
+	checkMu sync.Mutex
+	apiBase string
+	webBase string
+	repo    string
+	proxyFn func() (*url.URL, error) // 测试可注入模拟代理
+	state   SelfUpdateState
+	last    *SelfUpdateInfo
 }
 
 func NewManager() *Manager {
@@ -142,13 +143,22 @@ func (m *Manager) buildAttemptClients(timeout time.Duration) []namedClient {
 
 // Check 查询 GitHub Releases 最新版本，自动在「系统代理 → 直连」及「API → 零限流重定向」之间容错切换
 func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, error) {
+	m.checkMu.Lock()
+	defer m.checkMu.Unlock()
 	now := model.NowRFC3339()
 	cur := m.GetCurrentVersion()
 
 	m.mu.Lock()
-	if m.state.Stage != "downloading" && m.state.Stage != "verifying" && m.state.Stage != "applying" {
-		m.state = SelfUpdateState{Stage: "checking", Message: "正在检查 AppSync 新版本..."}
+	if updating(m.state.Stage) {
+		info := m.last
+		m.mu.Unlock()
+		if info != nil {
+			return *info, nil
+		}
+		return SelfUpdateInfo{}, errors.New("客户端正在更新")
 	}
+	m.state = SelfUpdateState{Stage: "checking", Message: "正在检查 AppSync 新版本..."}
+	m.last = nil
 	apiBase := m.apiBase
 	repo := m.repo
 	m.mu.Unlock()
@@ -166,9 +176,15 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 			return info, nil
 		}
 		lastErr = err
+		if errors.Is(err, errAssetPending) {
+			break
+		}
 	}
 
 	friendly := formatFriendlyNetError(lastErr, detectedProxy)
+	if errors.Is(lastErr, errAssetPending) {
+		friendly = errAssetPending.Error()
+	}
 	failInfo := SelfUpdateInfo{
 		CurrentVersion: cur,
 		ReleaseURL:     releasesPage,
@@ -201,29 +217,17 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 	resp, err := client.Do(req)
 	if err != nil {
 		// 若 api.github.com 直连超时或被干扰，立即尝试零限流 github.com/releases/latest 通道
-		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil {
-			return fb, nil
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil || errors.Is(fbErr, errAssetPending) {
+			return fb, fbErr
 		}
 		return SelfUpdateInfo{}, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		info := SelfUpdateInfo{
-			CurrentVersion: cur,
-			LatestVersion:  cur,
-			HasUpdate:      false,
-			ReleaseURL:     fmt.Sprintf("https://github.com/%s/releases", repo),
-			CheckedAt:      now,
-			Note:           "当前已是最新版本（尚未发布更新的 Release）",
-		}
-		m.setUpToDate(info)
-		return info, nil
-	}
 	if resp.StatusCode >= 400 {
 		// 公共代理/无 Token 时 api.github.com 易触发 403/429 限流，无缝切到零限流 releases/latest 重定向通道
-		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil {
-			return fb, nil
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now, ghToken); fbErr == nil || errors.Is(fbErr, errAssetPending) {
+			return fb, fbErr
 		}
 		return SelfUpdateInfo{}, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
 	}
@@ -250,16 +254,14 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 	var exeSize int64
 	for _, a := range rel.Assets {
 		low := strings.ToLower(a.Name)
-		if strings.HasSuffix(low, ".exe") {
-			if exeURL == "" || strings.Contains(low, "amd64") || strings.Contains(low, "appsync") {
-				exeName = a.Name
-				exeURL = a.BrowserDownloadURL
-				exeSize = a.Size
-				if strings.HasPrefix(strings.ToLower(a.Digest), "sha256:") {
-					exeDigest = strings.TrimPrefix(strings.ToLower(a.Digest), "sha256:")
-				}
+		if strings.EqualFold(a.Name, releaseAssetName(rel.TagName)) {
+			exeName = a.Name
+			exeURL = a.BrowserDownloadURL
+			exeSize = a.Size
+			if strings.HasPrefix(strings.ToLower(a.Digest), "sha256:") {
+				exeDigest = strings.TrimPrefix(strings.ToLower(a.Digest), "sha256:")
 			}
-		} else if low == "sha256sums.txt" || strings.Contains(low, "sha256") {
+		} else if low == "sha256sums.txt" {
 			sumsURL = a.BrowserDownloadURL
 		}
 	}
@@ -291,6 +293,9 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 		Note:           note,
 	}
 
+	if err := validateRelease(info); err != nil {
+		return SelfUpdateInfo{}, err
+	}
 	m.mu.Lock()
 	m.last = &info
 	if hasUpdate {
@@ -361,24 +366,9 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 		releaseURL = webBase + releaseURL
 	}
 
-	assetName := fmt.Sprintf("AppSync-%s-windows-amd64.exe", tag)
-	expectedSHA := ""
+	assetName := releaseAssetName(tag)
 	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, tag)
-	if sumsReq, sErr := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil); sErr == nil {
-		sumsReq.Header.Set("User-Agent", "AppSync-SelfUpdater/"+cur)
-		if sumsResp, dErr := baseClient.Do(sumsReq); dErr == nil {
-			if sumsResp.StatusCode < 400 {
-				if raw, rErr := io.ReadAll(io.LimitReader(sumsResp.Body, 256*1024)); rErr == nil {
-					if name, hash := findAssetInSHA256Sums(string(raw), ".exe", "windows"); name != "" {
-						assetName = name
-						expectedSHA = hash
-					}
-				}
-			}
-			sumsResp.Body.Close()
-		}
-	}
-
+	expectedSHA, _ := fetchExpectedSHA256(ctx, baseClient, sumsURL, assetName, "")
 	downloadURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, tag, assetName)
 	hasUpdate := latest != "" && CompareSemVer(latest, cur) > 0
 	note := "当前已是最新版本"
@@ -390,7 +380,7 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 		LatestVersion:  latest,
 		HasUpdate:      hasUpdate,
 		ReleaseTitle:   "AppSync " + tag,
-		ReleaseNotes:   "通过零限流直连通道检测到官方新版本（支持 PE + SHA-256 完整校验与原地自动重启更新）。",
+		ReleaseNotes:   "通过 GitHub 发布页检测到新版本。下载后将核对文件格式和 SHA-256。",
 		ReleaseURL:     releaseURL,
 		AssetName:      assetName,
 		DownloadURL:    downloadURL,
@@ -399,6 +389,9 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 		Note:           note,
 	}
 
+	if err := checkAssetURL(ctx, baseClient, info); err != nil {
+		return SelfUpdateInfo{}, err
+	}
 	m.mu.Lock()
 	m.last = &info
 	if hasUpdate {
@@ -408,32 +401,6 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 	}
 	m.mu.Unlock()
 	return info, nil
-}
-
-func findAssetInSHA256Sums(content, extSuffix, keyword string) (string, string) {
-	content = strings.TrimPrefix(content, "\uFEFF")
-	sc := bufio.NewScanner(strings.NewReader(content))
-	var fallbackName, fallbackHash string
-	for sc.Scan() {
-		fields := strings.Fields(strings.TrimSpace(sc.Text()))
-		if len(fields) < 2 {
-			continue
-		}
-		hash := strings.ToLower(strings.TrimSpace(fields[0]))
-		name := filepath.Base(strings.TrimPrefix(strings.TrimSpace(fields[1]), "*"))
-		low := strings.ToLower(name)
-		if len(hash) != 64 || !strings.HasSuffix(low, extSuffix) {
-			continue
-		}
-		if keyword != "" && strings.Contains(low, strings.ToLower(keyword)) {
-			return name, hash
-		}
-		if fallbackName == "" {
-			fallbackName = name
-			fallbackHash = hash
-		}
-	}
-	return fallbackName, fallbackHash
 }
 
 // StartUpdate 异步下载新版 appsync.exe、校验 PE 与 SHA-256、原子替换当前可执行文件并重启新进程
@@ -461,7 +428,15 @@ func (m *Manager) StartUpdate(ghToken string, onReadyToQuit func()) (SelfUpdateS
 		return m.GetState(), errors.New("该版本 Release 未附带 Windows .exe 安装包，请前往 GitHub 发布页手动下载")
 	}
 
+	if err := validateRelease(*info); err != nil {
+		return m.GetState(), err
+	}
 	m.mu.Lock()
+	if updating(m.state.Stage) || m.state.Stage == "checking" || m.last == nil || m.last.AssetName != info.AssetName || m.last.ExpectedSHA256 != info.ExpectedSHA256 {
+		st := m.state
+		m.mu.Unlock()
+		return st, errors.New("更新状态已改变，请重新检查")
+	}
 	m.state = SelfUpdateState{
 		Stage:      "downloading",
 		Progress:   2,
@@ -528,7 +503,7 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 		m.setError("下载文件不是有效的 Windows 可执行程序，已中止更新")
 		return
 	}
-	if info.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
+	if !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
 		_ = os.Remove(newPath)
 		m.setError("SHA-256 校验不匹配，下载包可能损坏，已拒绝替换")
 		return
@@ -543,7 +518,10 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 		return
 	}
 	if err := os.Rename(newPath, exePath); err != nil {
-		_ = os.Rename(oldPath, exePath)
+		if restoreErr := os.Rename(oldPath, exePath); restoreErr != nil {
+			m.setError("写入失败，旧程序保留在 " + oldPath + "，请退出后恢复：" + restoreErr.Error())
+			return
+		}
 		_ = os.Remove(newPath)
 		m.setError("写入新程序失败，已自动回滚旧版：" + err.Error())
 		return
@@ -552,12 +530,8 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 	// 4. 分离式等待旧进程完全退出后再拉起新版 AppSync（传入旧 PID，确保旧窗口彻底关闭、单实例锁彻底释放后再打开新版，绝不出现新旧双窗口并存）
 	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启...", info.LatestVersion))
 	if err := scheduleDetachedRelaunch(exePath, os.Getpid()); err != nil {
-		cmd := exec.Command(exePath)
-		cmd.Dir = filepath.Dir(exePath)
-		if err2 := cmd.Start(); err2 != nil {
-			m.setError("新版本已替换成功，但自动拉起失败，请手动双击打开 appsync.exe：" + err2.Error())
-			return
-		}
+		m.setError("新版本已写入，但无法安排重启。请退出后重新打开 AppSync。")
+		return
 	}
 	time.Sleep(250 * time.Millisecond)
 	if onReadyToQuit != nil {

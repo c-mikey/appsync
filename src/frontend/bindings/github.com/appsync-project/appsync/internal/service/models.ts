@@ -5,9 +5,34 @@
 // @ts-ignore: Unused imports
 import { Create as $Create } from "@wailsio/runtime";
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore: Unused imports
-import * as peer$0 from "../peer/models.js";
+export class BackupScope {
+    "folder": string;
+    "repository": string;
+    "version": string;
+
+    /** Creates a new BackupScope instance. */
+    constructor($$source: Partial<BackupScope> = {}) {
+        if (!("folder" in $$source)) {
+            this["folder"] = "";
+        }
+        if (!("repository" in $$source)) {
+            this["repository"] = "";
+        }
+        if (!("version" in $$source)) {
+            this["version"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new BackupScope instance from a string or object.
+     */
+    static createFrom($$source: any = {}): BackupScope {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new BackupScope($$parsedSource as Partial<BackupScope>);
+    }
+}
 
 /**
  * BatchIdentifyState 批量 AI 查源的实时进度
@@ -18,6 +43,8 @@ export class BatchIdentifyState {
     "completed": number;
     "succeeded": number;
     "failed": number;
+    "skipped": number;
+    "cancelled": boolean;
     "currentApp": string;
     "lastError"?: string;
     "logs": string[];
@@ -39,6 +66,12 @@ export class BatchIdentifyState {
         if (!("failed" in $$source)) {
             this["failed"] = 0;
         }
+        if (!("skipped" in $$source)) {
+            this["skipped"] = 0;
+        }
+        if (!("cancelled" in $$source)) {
+            this["cancelled"] = false;
+        }
         if (!("currentApp" in $$source)) {
             this["currentApp"] = "";
         }
@@ -53,10 +86,10 @@ export class BatchIdentifyState {
      * Creates a new BatchIdentifyState instance from a string or object.
      */
     static createFrom($$source: any = {}): BatchIdentifyState {
-        const $$createField7_0 = $$createType0;
+        const $$createField9_0 = $$createType0;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("logs" in $$parsedSource) {
-            $$parsedSource["logs"] = $$createField7_0($$parsedSource["logs"]);
+            $$parsedSource["logs"] = $$createField9_0($$parsedSource["logs"]);
         }
         return new BatchIdentifyState($$parsedSource as Partial<BatchIdentifyState>);
     }
@@ -77,7 +110,6 @@ export class PeerConnectResult {
      * lan_direct | public_relay
      */
     "mode": string;
-    "peerInfo"?: peer$0.PairedPeerInfo | null;
 
     /** Creates a new PeerConnectResult instance. */
     constructor($$source: Partial<PeerConnectResult> = {}) {
@@ -110,16 +142,10 @@ export class PeerConnectResult {
      * Creates a new PeerConnectResult instance from a string or object.
      */
     static createFrom($$source: any = {}): PeerConnectResult {
-        const $$createField7_0 = $$createType2;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
-        if ("peerInfo" in $$parsedSource) {
-            $$parsedSource["peerInfo"] = $$createField7_0($$parsedSource["peerInfo"]);
-        }
         return new PeerConnectResult($$parsedSource as Partial<PeerConnectResult>);
     }
 }
 
 // Private type creation functions
 const $$createType0 = $Create.Array($Create.Any);
-const $$createType1 = peer$0.PairedPeerInfo.createFrom;
-const $$createType2 = $Create.Nullable($$createType1);

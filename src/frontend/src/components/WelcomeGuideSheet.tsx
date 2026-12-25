@@ -79,7 +79,7 @@ export function WelcomeGuideSheet({
               className="mt-1.5 max-w-[420px] text-[12.5px] leading-relaxed"
               style={{ color: "var(--ink-secondary)" }}
             >
-              一款零服务器的跨电脑软件同步工具。帮你把常用软件安全同步到另一台电脑，随时查更新、记来源、彻底卸载不留残渣。
+              对比两台电脑的常用软件，核对来源和版本，再选出要在本机补装的软件。
             </p>
           </div>
 
@@ -100,7 +100,7 @@ export function WelcomeGuideSheet({
                   1. 30 秒连上另一台电脑，缺啥补啥
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  在两台电脑都打开 AppSync，点顶部「配对另一台电脑」即可互连（同 Wi-Fi 自动局域网直传绿色软件，跨网用加密配对码，无需注册账号）。
+                  两台电脑都打开 AppSync。局域网双方开启共享后配对可刷新清单，公网配对码用于交换一次加密快照。
                 </p>
               </div>
             </div>
@@ -120,7 +120,7 @@ export function WelcomeGuideSheet({
                   2. 查新版、锁自定义版、深度卸载
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  已自动整理出本机 <strong style={{ color: "var(--ink-primary)" }}>{appCount}</strong> 款常用软件。点击任意软件可一键查源、锁定自定义版防官版覆盖，或执行两步式深度卸载（文件进回收站、注册表自动备份，可反悔）。
+                  已自动整理出本机 <strong style={{ color: "var(--ink-primary)" }}>{appCount}</strong> 款常用软件。点击软件可核对来源、锁定自定义版或卸载。清理前请逐项确认，部分操作无法撤销。
                 </p>
               </div>
             </div>
@@ -140,7 +140,7 @@ export function WelcomeGuideSheet({
                   3. 不配 AI、不建仓库也能直接用
                 </div>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
-                  配对码同步、局域网直传、升级与深度卸载全部开箱即用。
+                  清单对比无需配置 AI。安装和升级取决于当前平台能否获取对应版本。
                   {aiReady ? (
                     <span style={{ color: "var(--ok)" }}>（已检测到你本机 AI 引擎就绪，可随时补齐未知软件官网）</span>
                   ) : (
@@ -174,7 +174,7 @@ export function WelcomeGuideSheet({
                 </div>
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>· 我的软件清单和密钥会被上传到作者服务器吗？</strong>
-                  <div>绝对不会。本项目零中心服务器，API Key / Token 仅用系统本地硬件加密保存在本机，配对码跨网同步全程端到端加密。</div>
+                  <div>配对会分享设备名、常用软件、版本、来源和图标。公网配对使用 ntfy.sh 中继加密快照。请只向可信设备分享配对码。</div>
                 </div>
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>· 以后在哪里重新打开这份指引？</strong>

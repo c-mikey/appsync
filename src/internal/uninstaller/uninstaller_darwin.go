@@ -97,6 +97,9 @@ func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) Standa
 	if appPath == "" {
 		return StandardUninstallResult{Success: true, Skipped: true, Message: "未找到主程序路径，已直接进入残留扫描"}
 	}
+	if !strings.HasSuffix(strings.ToLower(filepath.Clean(appPath)), ".app") {
+		return StandardUninstallResult{Message: "未能确认应用程序包路径，操作已停止"}
+	}
 	if err := moveToMacTrash(ctx, appPath); err != nil {
 		return StandardUninstallResult{Success: false, ExitCode: 1, Message: "移入废纸篓失败：" + err.Error()}
 	}
@@ -168,7 +171,7 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 				SizeBytes:   sz,
 				Confidence:  conf,
 				Reason:      base.reason,
-				PreSelected: conf == "high",
+				PreSelected: false,
 			})
 			totalBytes += sz
 		}

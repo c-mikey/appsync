@@ -58,6 +58,7 @@ type SelfUpdateState struct {
 
 type Manager struct {
 	mu      sync.RWMutex
+	checkMu sync.Mutex
 	apiBase string
 	webBase string
 	repo    string
@@ -150,12 +151,21 @@ func (m *Manager) buildAttemptClients(timeout time.Duration) []namedClient {
 }
 
 func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, error) {
+	m.checkMu.Lock()
+	defer m.checkMu.Unlock()
 	now := model.NowRFC3339()
 	cur := m.GetCurrentVersion()
 	m.mu.Lock()
-	if m.state.Stage != "downloading" && m.state.Stage != "verifying" && m.state.Stage != "applying" {
-		m.state = SelfUpdateState{Stage: "checking", Message: "正在检查 AppSync 新版本..."}
+	if updating(m.state.Stage) {
+		info := m.last
+		m.mu.Unlock()
+		if info != nil {
+			return *info, nil
+		}
+		return SelfUpdateInfo{}, errors.New("客户端正在更新")
 	}
+	m.state = SelfUpdateState{Stage: "checking", Message: "正在检查 AppSync 新版本..."}
+	m.last = nil
 	apiBase := m.apiBase
 	repo := m.repo
 	m.mu.Unlock()
@@ -173,9 +183,15 @@ func (m *Manager) Check(ctx context.Context, ghToken string) (SelfUpdateInfo, er
 			return info, nil
 		}
 		lastErr = err
+		if errors.Is(err, errAssetPending) {
+			break
+		}
 	}
 
 	friendly := formatFriendlyNetError(lastErr, detectedProxy)
+	if errors.Is(lastErr, errAssetPending) {
+		friendly = errAssetPending.Error()
+	}
 	failInfo := SelfUpdateInfo{
 		CurrentVersion: cur,
 		ReleaseURL:     releasesPage,
@@ -202,31 +218,16 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 
 	resp, err := client.Do(req)
 	if err != nil {
-		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil {
-			return fb, nil
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil || errors.Is(fbErr, errAssetPending) {
+			return fb, fbErr
 		}
 		return SelfUpdateInfo{}, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		info := SelfUpdateInfo{
-			CurrentVersion: cur,
-			LatestVersion:  cur,
-			HasUpdate:      false,
-			ReleaseURL:     fmt.Sprintf("https://github.com/%s/releases", repo),
-			CheckedAt:      now,
-			Note:           "当前已是最新版本",
-		}
-		m.mu.Lock()
-		m.last = &info
-		m.state = SelfUpdateState{Stage: "up_to_date", Message: info.Note, Info: &info}
-		m.mu.Unlock()
-		return info, nil
-	}
 	if resp.StatusCode >= 400 {
-		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil {
-			return fb, nil
+		if fb, fbErr := m.checkViaWebRedirect(ctx, client, cur, now); fbErr == nil || errors.Is(fbErr, errAssetPending) {
+			return fb, fbErr
 		}
 		return SelfUpdateInfo{}, fmt.Errorf("GitHub API HTTP %d", resp.StatusCode)
 	}
@@ -249,19 +250,14 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 	}
 
 	latest := normalizeVer(rel.TagName)
-	archKey := "darwin-" + runtime.GOARCH
 	var assetName, assetURL, assetDigest, sumsURL string
 	var assetSize int64
 	for _, a := range rel.Assets {
 		low := strings.ToLower(a.Name)
-		if strings.HasSuffix(low, ".zip") && (strings.Contains(low, archKey) || strings.Contains(low, "darwin-universal") || strings.Contains(low, "macos")) {
-			if assetURL == "" || strings.Contains(low, archKey) {
-				assetName = a.Name
-				assetURL = a.BrowserDownloadURL
-				assetSize = a.Size
-				if strings.HasPrefix(strings.ToLower(a.Digest), "sha256:") {
-					assetDigest = strings.TrimPrefix(strings.ToLower(a.Digest), "sha256:")
-				}
+		if strings.EqualFold(a.Name, releaseAssetName(rel.TagName)) {
+			assetName, assetURL, assetSize = a.Name, a.BrowserDownloadURL, a.Size
+			if strings.HasPrefix(strings.ToLower(a.Digest), "sha256:") {
+				assetDigest = strings.TrimPrefix(strings.ToLower(a.Digest), "sha256:")
 			}
 		} else if low == "sha256sums.txt" {
 			sumsURL = a.BrowserDownloadURL
@@ -292,6 +288,9 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 		PublishedAt:    rel.PublishedAt,
 		CheckedAt:      now,
 		Note:           note,
+	}
+	if err := validateRelease(info); err != nil {
+		return SelfUpdateInfo{}, err
 	}
 	m.mu.Lock()
 	m.last = &info
@@ -347,8 +346,7 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 	}
 
 	latest := normalizeVer(tag)
-	archKey := "darwin-" + runtime.GOARCH
-	assetName := fmt.Sprintf("AppSync-%s-%s.zip", tag, archKey)
+	assetName := releaseAssetName(tag)
 	expectedSHA := ""
 	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, tag)
 	if sum, err := fetchSums(ctx, baseClient, sumsURL, assetName, ""); err == nil {
@@ -375,6 +373,9 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 		ExpectedSHA256: expectedSHA,
 		CheckedAt:      now,
 		Note:           note,
+	}
+	if err := checkAssetURL(ctx, baseClient, info); err != nil {
+		return SelfUpdateInfo{}, err
 	}
 	m.mu.Lock()
 	m.last = &info
@@ -405,7 +406,15 @@ func (m *Manager) StartUpdate(ghToken string, onReadyToQuit func()) (SelfUpdateS
 		return m.GetState(), errors.New("当前 Release 暂未包含匹配的 macOS 架构安装包，请前往 GitHub 发布页查看")
 	}
 
+	if err := validateRelease(*info); err != nil {
+		return m.GetState(), err
+	}
 	m.mu.Lock()
+	if updating(m.state.Stage) || m.state.Stage == "checking" || m.last == nil || m.last.AssetName != info.AssetName || m.last.ExpectedSHA256 != info.ExpectedSHA256 {
+		st := m.state
+		m.mu.Unlock()
+		return st, errors.New("更新状态已改变，请重新检查")
+	}
 	m.state = SelfUpdateState{
 		Stage:      "downloading",
 		Progress:   5,
@@ -515,7 +524,7 @@ func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQ
 
 	m.setStage("verifying", 88, "正在校验 SHA-256 并解压新版应用...")
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if info.ExpectedSHA256 != "" && !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
+	if !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
 		m.setError("SHA-256 校验不匹配，已中止更新")
 		return
 	}
@@ -539,20 +548,41 @@ func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQ
 	}
 
 	m.setStage("applying", 95, "正在原地替换 AppSync.app...")
+	stageDir, err := os.MkdirTemp(filepath.Dir(appBundle), ".appsync-update-*")
+	if err != nil {
+		m.setError("无法准备临时目录：" + err.Error())
+		return
+	}
+	defer os.RemoveAll(stageDir)
+	staged := filepath.Join(stageDir, "AppSync.app")
+	if err := exec.Command("ditto", newApp, staged).Run(); err != nil {
+		m.setError("复制更新包失败，保留现有版本：" + err.Error())
+		return
+	}
+	if err := exec.Command("codesign", "--verify", "--deep", "--strict", staged).Run(); err != nil {
+		m.setError("新版应用签名校验失败，保留现有版本")
+		return
+	}
 	oldBundle := appBundle + ".old"
 	_ = os.RemoveAll(oldBundle)
 	if err := os.Rename(appBundle, oldBundle); err != nil {
 		m.setError("替换旧版 AppSync.app 失败（请检查目录写权限）：" + err.Error())
 		return
 	}
-	if err := exec.Command("ditto", newApp, appBundle).Run(); err != nil {
-		_ = os.Rename(oldBundle, appBundle)
-		m.setError("写入新版 AppSync.app 失败，已自动回滚：" + err.Error())
+	if err := os.Rename(staged, appBundle); err != nil {
+		if restoreErr := os.Rename(oldBundle, appBundle); restoreErr != nil {
+			m.setError("替换失败，原应用保留在 " + oldBundle)
+			return
+		}
+		m.setError("替换失败，已恢复旧版：" + err.Error())
 		return
 	}
-
+	_ = os.Remove(stageDir)
 	m.setStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启...", info.LatestVersion))
-	_ = exec.Command("/bin/sh", "-c", `pid="$1"; app="$2"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.15; i=$((i+1)); done; sleep 0.2; open -n "$app"`, "_", strconv.Itoa(os.Getpid()), appBundle).Start()
+	if err := exec.Command("/bin/sh", "-c", `pid="$1"; app="$2"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.15; i=$((i+1)); done; sleep 0.2; open -n "$app"`, "_", strconv.Itoa(os.Getpid()), appBundle).Start(); err != nil {
+		m.setError("已写入新版本，请退出后重新打开 AppSync")
+		return
+	}
 	time.Sleep(250 * time.Millisecond)
 	if onReadyToQuit != nil {
 		go onReadyToQuit()
@@ -664,6 +694,9 @@ func fetchSums(ctx context.Context, client *http.Client, sumsURL, targetAsset, g
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("校验清单 HTTP %d", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
 		return "", err

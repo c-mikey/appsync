@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Ban,
   CheckCircle2,
@@ -9,7 +9,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { batchSummary, working } from "../workflow";
 import type { InstallBatchState, InstallTask } from "../types";
 
 interface Props {
@@ -19,53 +19,16 @@ interface Props {
 }
 
 export function InstallProgressModal({ initialState, onCancel, onClose }: Props) {
-  const [state, setState] = useState<InstallBatchState>(initialState);
+  const state = initialState;
   const [cancelling, setCancelling] = useState(false);
-
-  useEffect(() => {
-    setState(initialState);
-  }, [initialState]);
-
-  useEffect(() => {
-    if (!state.running) return;
-    const timer = setInterval(async () => {
-      try {
-        const next = await api.getInstallBatchState();
-        setState(next);
-        if (!next.running) {
-          clearInterval(timer);
-        }
-      } catch {
-        // ignore transient poll error
-      }
-    }, 600);
-    return () => clearInterval(timer);
-  }, [state.running]);
-
   async function handleStopClick() {
     setCancelling(true);
-    try {
-      await onCancel();
-      const next = await api.getInstallBatchState();
-      setState(next);
-    } finally {
-      setCancelling(false);
-    }
+    try { await onCancel(); } finally { setCancelling(false); }
   }
-
-  const singleTask = state.tasks.length === 1 ? state.tasks[0] : null;
-  const hasCancelled = state.tasks.some((t) => t.status === "cancelled");
+  const needsReview = state.failed === 0 && state.succeeded !== state.total;
   const heading = state.running
-    ? singleTask
-      ? `正在处理 · ${singleTask.displayName}`
-      : "正在安全下载与安装软件..."
-    : hasCancelled && state.succeeded === 0
-    ? "升级 / 安装已手动停止"
-    : singleTask
-    ? state.failed > 0
-      ? `${singleTask.displayName} 安装/升级未完成`
-      : `${singleTask.displayName} 处理完成`
-    : "批量同步安装已结束";
+    ? "正在处理" + (state.total === 1 ? " · " + state.tasks[0].displayName : "")
+    : state.total === state.succeeded ? "安装结果已验证" : "请查看处理结果";
 
   return (
     <div
@@ -87,14 +50,14 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
               style={{
                 background: state.running
                   ? "var(--accent-soft)"
-                  : hasCancelled && state.succeeded === 0
+                  : needsReview
                   ? "var(--warn-soft)"
                   : state.failed > 0
                   ? "var(--danger-soft)"
                   : "var(--ok-soft)",
                 color: state.running
                   ? "var(--accent)"
-                  : hasCancelled && state.succeeded === 0
+                  : needsReview
                   ? "var(--warn)"
                   : state.failed > 0
                   ? "var(--danger)"
@@ -103,7 +66,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
             >
               {state.running ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
-              ) : hasCancelled && state.succeeded === 0 ? (
+              ) : needsReview ? (
                 <Ban className="h-4 w-4" />
               ) : state.failed > 0 ? (
                 <ShieldAlert className="h-4 w-4" />
@@ -116,7 +79,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
                 {heading}
               </h3>
               <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                进度 {state.completed} / {state.total}（成功 {state.succeeded} · 失败 {state.failed}）
+                {state.completed} / {state.total} · {batchSummary(state)}
               </p>
             </div>
           </div>
@@ -145,8 +108,8 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
         >
           <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
             {state.running
-              ? "下载缓慢或不想继续？可随时点「停止升级」立即中断并清理临时文件"
-              : "你可以直接关闭窗口，或重新点击软件发起升级"}
+              ? "停止会取消待处理项，已启动的系统安装程序可能继续运行。"
+              : "如需手动安装，请在完成后刷新软件列表。"}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             {state.running && (
@@ -161,7 +124,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
                 ) : (
                   <Square className="h-3 w-3 fill-current" />
                 )}
-                停止升级
+                停止任务
               </button>
             )}
             <button
@@ -180,7 +143,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose }: Props)
                     }
               }
             >
-              {state.running ? "隐藏到后台继续" : "完成并关闭"}
+              {state.running ? "隐藏到后台继续" : "关闭"}
             </button>
           </div>
         </div>
@@ -194,7 +157,8 @@ function TaskRow({ task }: { task: InstallTask }) {
   const isBrowser = task.status === "opened_browser";
   const isCancelled = task.status === "cancelled";
   const isFailed = task.status === "failed";
-  const isWorking = !isDone && !isBrowser && !isFailed && !isCancelled && task.status !== "queued";
+  const isWorking = working(task);
+  const unverified = task.status === "unverified";
 
   return (
     <div
@@ -210,7 +174,8 @@ function TaskRow({ task }: { task: InstallTask }) {
           {isBrowser && <ExternalLink className="h-4 w-4" style={{ color: "var(--accent)" }} />}
           {isCancelled && <Ban className="h-4 w-4" style={{ color: "var(--warn)" }} />}
           {isFailed && <ShieldAlert className="h-4 w-4" style={{ color: "var(--danger)" }} />}
-          {(isWorking || task.status === "queued") && (
+          {unverified && <ShieldAlert size={16} style={{ color: "var(--warn)" }} />}
+          {isWorking && (
             <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
           )}
           <span>{task.displayName}</span>
@@ -220,14 +185,14 @@ function TaskRow({ task }: { task: InstallTask }) {
               style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
             >
               {task.channel === "winget"
-                ? "Winget官方"
+                ? "WinGet"
                 : task.channel === "github_release"
                 ? "GitHub Releases"
                 : task.channel === "lan_peer"
                 ? "局域网直传"
                 : task.channel === "private_vault"
                 ? "私有云兜底包"
-                : "官网/记录页"}
+                : task.channel === "homebrew" ? "Homebrew" : "来源页面"}
             </span>
           )}
         </div>
@@ -246,9 +211,9 @@ function TaskRow({ task }: { task: InstallTask }) {
             width: `${Math.max(4, task.progress)}%`,
             background: isFailed
               ? "var(--danger)"
-              : isCancelled
+              : isCancelled || unverified || isBrowser
               ? "var(--warn)"
-              : isDone || isBrowser
+              : isDone
               ? "var(--ok)"
               : "var(--accent)",
           }}
@@ -256,12 +221,15 @@ function TaskRow({ task }: { task: InstallTask }) {
       </div>
 
       <div className="mt-1.5 text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-        {task.message || "正在准备下载源..."}
+        {isBrowser ? "需手动安装 · " : unverified ? "待复核 · " : isDone ? "已验证 · " : ""}
+        {task.message || (isWorking ? "正在准备…" : "")}
+        {task.expectedVersion && <div>目标版本 {task.expectedVersion}</div>}
+        {task.targetPath && <div className="break-all">目标位置 {task.targetPath}</div>}
       </div>
       {task.sha256 && (
-        <div className="mt-1 truncate font-mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
-          SHA-256: {task.sha256}
-          {task.signer ? ` | 签名: ${task.signer}` : ""}
+        <div className="mt-1 break-all font-mono text-[10px]" style={{ color: "var(--ink-muted)" }}>
+          文件指纹 SHA-256 {task.sha256}
+          {task.signer ? ` | 证书主体 ${task.signer}` : ""}
         </div>
       )}
     </div>

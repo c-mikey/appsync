@@ -5,9 +5,6 @@
 // @ts-ignore: Unused imports
 import { Create as $Create } from "@wailsio/runtime";
 
-/**
- * GitSyncStatus Git 同步执行结果
- */
 export class GitSyncStatus {
     "success": boolean;
     "message": string;

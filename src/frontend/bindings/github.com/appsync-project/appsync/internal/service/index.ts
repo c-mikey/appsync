@@ -7,6 +7,7 @@ export {
 };
 
 export {
+    BackupScope,
     BatchIdentifyState,
     PeerConnectResult
 } from "./models.js";

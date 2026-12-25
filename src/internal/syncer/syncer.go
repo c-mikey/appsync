@@ -1,12 +1,13 @@
 package syncer
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/appsync-project/appsync/internal/model"
@@ -24,6 +25,9 @@ type MachineSummary struct {
 
 // SaveLocalManifest 将本机清单写入 machines/<machineId>.json（分机存储，避免 Git 冲突）
 func SaveLocalManifest(repoDir string, manifest model.MachineManifest) (string, error) {
+	if !ValidMachineID(manifest.MachineID) {
+		return "", fmt.Errorf("设备标识无效")
+	}
 	machinesDir := filepath.Join(repoDir, "machines")
 	if err := os.MkdirAll(machinesDir, 0o755); err != nil {
 		return "", err
@@ -38,7 +42,20 @@ func SaveLocalManifest(repoDir string, manifest model.MachineManifest) (string, 
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(target, append(data, '\n'), 0o644); err != nil {
+	f, err := os.CreateTemp(machinesDir, ".manifest-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(append(data, '\n'))
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if err := os.Rename(f.Name(), target); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -60,7 +77,7 @@ func ListMachines(repoDir string, currentMachineID string) ([]MachineSummary, er
 			continue
 		}
 		m, err := LoadManifest(filepath.Join(machinesDir, e.Name()))
-		if err != nil {
+		if err != nil || !ValidMachineID(m.MachineID) || m.MachineID+".json" != e.Name() {
 			continue
 		}
 		out = append(out, MachineSummary{
@@ -95,243 +112,301 @@ func LoadManifest(filePath string) (*model.MachineManifest, error) {
 
 // LoadMachineByID 按 machineId 读取同步仓库中的清单
 func LoadMachineByID(repoDir string, machineID string) (*model.MachineManifest, error) {
+	if !ValidMachineID(machineID) {
+		return nil, fmt.Errorf("设备标识无效")
+	}
 	p := filepath.Join(repoDir, "machines", machineID+".json")
-	return LoadManifest(p)
+	manifest, err := LoadManifest(p)
+	if err == nil && manifest.MachineID != machineID {
+		return nil, fmt.Errorf("设备清单标识与文件名不一致")
+	}
+	return manifest, err
 }
 
-// CompareManifests 确定性计算两台设备的软件差异（零 AI 消耗，按 appId / GitHub / Winget / 规范化去版本号基础名 / 唯一 exe 名多层精准匹配）
+var machineIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+
+func ValidMachineID(id string) bool {
+	return machineIDPattern.MatchString(id)
+}
+
+// CompareManifests picks one local entry per remote entry and does not treat conflicting clues as proof of identity.
 func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
-	localByID := make(map[string]model.AppEntry, len(local.Apps))
-	localByName := make(map[string]model.AppEntry, len(local.Apps))
-	localByCanon := make(map[string]model.AppEntry, len(local.Apps))
-	localByRepo := make(map[string]model.AppEntry, len(local.Apps))
-	localByWinget := make(map[string]model.AppEntry, len(local.Apps))
-	localByExe := make(map[string]model.AppEntry, len(local.Apps))
-
-	for _, a := range local.Apps {
-		if a.UserState == model.StateIgnored {
+	result := model.DiffResult{
+		LocalMachineID: local.MachineID, LocalMachineName: local.MachineName,
+		RemoteMachineID: remote.MachineID, RemoteMachineName: remote.MachineName,
+		ComparedAt: model.NowRFC3339(), RemoteUpdatedAt: remote.UpdatedAt, Freshness: "cached",
+		Items: make([]model.DiffItem, 0, len(local.Apps)+len(remote.Apps)),
+	}
+	localKeys := make([]identityKeys, len(local.Apps))
+	hasUsedApps := false
+	for i, app := range local.Apps {
+		localKeys[i] = newIdentityKeys(app)
+		hasUsedApps = hasUsedApps || app.ActuallyUsed
+	}
+	type match struct {
+		localIndex int
+		strength   int
+		conflict   bool
+		candidates []int
+	}
+	matches := make([]match, len(remote.Apps))
+	claims := make(map[int][]int)
+	remoteIDs := make(map[string]int)
+	for i, app := range remote.Apps {
+		if app.UserState == model.StateIgnored || app.LocationUnavailable || scanner.IsFilteredNoiseEntry(app.DisplayName, app.ExeName) {
+			matches[i].localIndex = -2
 			continue
 		}
-		localByID[a.AppID] = a
-		if nk := normalizeKey(a.DisplayName); nk != "" {
-			localByName[nk] = a
+		key := newIdentityKeys(app)
+		if key.id != "" {
+			remoteIDs[key.id]++
 		}
-		if ck := scanner.CanonicalAppKey(a.DisplayName); ck != "" {
-			localByCanon[ck] = a
+		best := match{localIndex: -1}
+		for j, localApp := range local.Apps {
+			if localApp.LocationUnavailable {
+				continue
+			}
+			strength, conflict := key.match(localKeys[j])
+			if strength == 0 || strength < best.strength {
+				continue
+			}
+			if strength == best.strength {
+				best.conflict = true
+				best.candidates = append(best.candidates, j)
+				continue
+			}
+			best = match{localIndex: j, strength: strength, conflict: conflict, candidates: []int{j}}
 		}
-		if a.Source.GitHubRepo != "" {
-			localByRepo[strings.ToLower(strings.TrimSpace(a.Source.GitHubRepo))] = a
-		}
-		if a.Source.WingetID != "" {
-			localByWinget[strings.ToLower(strings.TrimSpace(a.Source.WingetID))] = a
-		}
-		if ek := uniqueExeKey(a.ExeName); ek != "" {
-			localByExe[ek] = a
+		matches[i] = best
+		if best.localIndex >= 0 && !best.conflict {
+			claims[best.localIndex] = append(claims[best.localIndex], i)
 		}
 	}
-
-	matchLocal := func(rApp model.AppEntry) (model.AppEntry, bool) {
-		if l, ok := localByID[rApp.AppID]; ok {
-			return l, true
-		}
-		if rApp.Source.GitHubRepo != "" {
-			if l, ok := localByRepo[strings.ToLower(strings.TrimSpace(rApp.Source.GitHubRepo))]; ok {
-				return l, true
-			}
-		}
-		if rApp.Source.WingetID != "" {
-			if l, ok := localByWinget[strings.ToLower(strings.TrimSpace(rApp.Source.WingetID))]; ok {
-				return l, true
-			}
-		}
-		if nk := normalizeKey(rApp.DisplayName); nk != "" {
-			if l, ok := localByName[nk]; ok {
-				return l, true
-			}
-		}
-		if ck := scanner.CanonicalAppKey(rApp.DisplayName); ck != "" {
-			if l, ok := localByCanon[ck]; ok {
-				return l, true
-			}
-		}
-		if ek := uniqueExeKey(rApp.ExeName); ek != "" {
-			if l, ok := localByExe[ek]; ok {
-				return l, true
-			}
-		}
-		return model.AppEntry{}, false
-	}
-
-	remoteMatchedLocal := make(map[string]bool)
-	items := make([]model.DiffItem, 0, len(remote.Apps)+len(local.Apps))
-
-	res := model.DiffResult{
-		LocalMachineID:    local.MachineID,
-		LocalMachineName:  local.MachineName,
-		RemoteMachineID:   remote.MachineID,
-		RemoteMachineName: remote.MachineName,
-		ComparedAt:        model.NowRFC3339(),
-	}
-
-	for i := range remote.Apps {
-		rApp := remote.Apps[i]
-		if rApp.UserState == model.StateIgnored || scanner.IsFilteredNoiseEntry(rApp.DisplayName, rApp.ExeName) {
+	for _, owners := range claims {
+		if len(owners) <= 1 {
 			continue
 		}
-		lApp, ok := matchLocal(rApp)
-		if !ok {
-			rCopy := rApp
-			items = append(items, model.DiffItem{
-				AppID:         rApp.AppID,
-				DisplayName:   rApp.DisplayName,
-				Status:        model.DiffMissingOnLocal,
-				RemoteVersion: rApp.Version,
-				RemoteApp:     &rCopy,
-			})
-			res.MissingCount++
-			continue
+		bestStrength, bestCount := 0, 0
+		for _, owner := range owners {
+			strength := matches[owner].strength
+			if strength > bestStrength {
+				bestStrength, bestCount = strength, 0
+			}
+			if strength == bestStrength {
+				bestCount++
+			}
 		}
-
-		remoteMatchedLocal[lApp.AppID] = true
-		if ck := scanner.CanonicalAppKey(lApp.DisplayName); ck != "" {
-			remoteMatchedLocal["canon:"+ck] = true
-		}
-		rCopy, lCopy := rApp, lApp
-		if compareVersion(rApp.Version, lApp.Version) > 0 {
-			items = append(items, model.DiffItem{
-				AppID:         rApp.AppID,
-				DisplayName:   rApp.DisplayName,
-				Status:        model.DiffOutdatedLocal,
-				LocalVersion:  lApp.Version,
-				RemoteVersion: rApp.Version,
-				LocalApp:      &lCopy,
-				RemoteApp:     &rCopy,
-			})
-			res.OutdatedCount++
-		} else {
-			items = append(items, model.DiffItem{
-				AppID:         rApp.AppID,
-				DisplayName:   rApp.DisplayName,
-				Status:        model.DiffSynced,
-				LocalVersion:  lApp.Version,
-				RemoteVersion: rApp.Version,
-				LocalApp:      &lCopy,
-				RemoteApp:     &rCopy,
-			})
-			res.SyncedCount++
+		for _, owner := range owners {
+			matches[owner].conflict = bestCount != 1 || matches[owner].strength != bestStrength
 		}
 	}
 
-	hasAnyActuallyUsed := false
-	for _, a := range local.Apps {
-		if a.ActuallyUsed {
-			hasAnyActuallyUsed = true
-			break
-		}
-	}
-	for i := range local.Apps {
-		lApp := local.Apps[i]
-		ck := scanner.CanonicalAppKey(lApp.DisplayName)
-		// 「本机独有」在真实扫描清单中仅展示真正在用的软件；而匹配远端软件时始终拿全部本机已装软件比对，杜绝 Tailscale 等后台软件被误判为「本机缺失」
-		if (hasAnyActuallyUsed && !lApp.ActuallyUsed) || lApp.UserState == model.StateIgnored || remoteMatchedLocal[lApp.AppID] || (ck != "" && remoteMatchedLocal["canon:"+ck]) {
+	matched := make(map[int]bool)
+	for i, app := range remote.Apps {
+		m := matches[i]
+		if m.localIndex == -2 {
 			continue
 		}
-		lCopy := lApp
-		items = append(items, model.DiffItem{
-			AppID:        lApp.AppID,
-			DisplayName:  lApp.DisplayName,
-			Status:       model.DiffLocalOnly,
-			LocalVersion: lApp.Version,
-			LocalApp:     &lCopy,
+		item := model.DiffItem{AppID: app.AppID, DisplayName: app.DisplayName, RemoteVersion: app.Version, RemoteApp: &app}
+		switch {
+		case strings.TrimSpace(app.AppID) == "":
+			item.Status = model.DiffAmbiguous
+			item.InstallBlockedReason = "对方清单缺少软件标识"
+			result.AmbiguousCount++
+		case m.conflict || remoteIDs[newIdentityKeys(app).id] > 1:
+			item.Status = model.DiffAmbiguous
+			item.InstallBlockedReason = "存在多条候选或来源身份冲突，请先核对软件"
+			result.AmbiguousCount++
+			for _, candidate := range m.candidates {
+				matched[candidate] = true
+			}
+		case m.localIndex < 0:
+			if _, ok := CompareAppVersions(app.Version, app.Version); !ok {
+				item.Status = model.DiffVersionUnknown
+				result.VersionUnknownCount++
+			} else {
+				item.Status = model.DiffMissingOnLocal
+				result.MissingCount++
+			}
+		default:
+			matched[m.localIndex] = true
+			localApp := local.Apps[m.localIndex]
+			item.LocalApp = &localApp
+			item.LocalVersion = localApp.Version
+			order, comparable := CompareAppVersions(localApp.Version, app.Version)
+			switch {
+			case !comparable:
+				item.Status = model.DiffVersionUnknown
+				result.VersionUnknownCount++
+			case order < 0:
+				item.Status = model.DiffOutdatedLocal
+				result.OutdatedCount++
+			case order > 0:
+				item.Status = model.DiffLocalNewer
+				result.LocalNewerCount++
+			default:
+				item.Status = model.DiffSynced
+				result.SyncedCount++
+			}
+			if localApp.UserState == model.StateIgnored {
+				item.InstallBlockedReason = "本机已忽略该软件"
+			} else if localApp.CustomLocked {
+				item.InstallBlockedReason = "本机软件已锁定自定义来源"
+			} else if item.Status == model.DiffOutdatedLocal && m.strength < 3 {
+				item.InstallBlockedReason = "仅按名称或文件名识别，请从本机软件详情核对更新"
+			}
+		}
+		if app.CustomLocked && item.InstallBlockedReason == "" {
+			item.InstallBlockedReason = "对方的软件已锁定自定义来源"
+		}
+		if item.Status == model.DiffVersionUnknown && item.InstallBlockedReason == "" {
+			item.InstallBlockedReason = "版本无法确认"
+		}
+		result.Items = append(result.Items, item)
+	}
+	for i, app := range local.Apps {
+		if matched[i] || app.UserState == model.StateIgnored || app.LocationUnavailable || (hasUsedApps && !app.ActuallyUsed) {
+			continue
+		}
+		result.Items = append(result.Items, model.DiffItem{
+			AppID: app.AppID, DisplayName: app.DisplayName, Status: model.DiffLocalOnly,
+			LocalVersion: app.Version, LocalApp: &app,
 		})
-		res.LocalOnlyCount++
+		result.LocalOnlyCount++
 	}
-
-	// 按优先级排序：待安装 -> 可更新 -> 本机独有 -> 已同步
 	order := map[model.DiffStatus]int{
-		model.DiffMissingOnLocal: 0,
-		model.DiffOutdatedLocal:  1,
-		model.DiffLocalOnly:      2,
-		model.DiffSynced:         3,
+		model.DiffMissingOnLocal: 0, model.DiffOutdatedLocal: 1, model.DiffAmbiguous: 2,
+		model.DiffVersionUnknown: 3, model.DiffLocalNewer: 4, model.DiffLocalOnly: 5, model.DiffSynced: 6,
 	}
-	sort.Slice(items, func(i, j int) bool {
-		if order[items[i].Status] != order[items[j].Status] {
-			return order[items[i].Status] < order[items[j].Status]
+	sort.SliceStable(result.Items, func(i, j int) bool {
+		a, b := result.Items[i], result.Items[j]
+		if a.Status != b.Status {
+			return order[a.Status] < order[b.Status]
 		}
-		return strings.ToLower(items[i].DisplayName) < strings.ToLower(items[j].DisplayName)
+		return strings.ToLower(a.DisplayName) < strings.ToLower(b.DisplayName)
 	})
-
-	res.Items = items
-	return res
+	return result
 }
 
-func normalizeKey(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0x4e00 && r <= 0x9fff) {
-			b.WriteRune(r)
-		}
+type identityKeys struct {
+	id, repo, winget, packageID, publisher, name, exe string
+}
+
+func newIdentityKeys(app model.AppEntry) identityKeys {
+	key := identityKeys{
+		id: fold(app.AppID), repo: fold(app.Source.GitHubRepo), winget: fold(app.Source.WingetID),
+		packageID: fold(app.Source.MSIXFamily), publisher: fold(app.Publisher),
+		name: scanner.CanonicalAppKey(app.DisplayName), exe: nonGenericExeKey(app.ExeName),
 	}
-	return b.String()
+	if strings.HasPrefix(app.Source.ResolvedBy, "ai:") || strings.HasPrefix(app.Source.ResolvedBy, "ai_") {
+		if strings.HasPrefix(key.id, "gh.") || key.id == key.winget {
+			key.id = ""
+		}
+		key.repo, key.winget = "", ""
+	}
+	return key
+}
+
+func SameStrongIdentity(a, b model.AppEntry) bool {
+	strength, conflict := newIdentityKeys(a).match(newIdentityKeys(b))
+	return strength >= 3 && !conflict
+}
+
+func fold(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+func (a identityKeys) match(b identityKeys) (strength int, conflict bool) {
+	same := func(key, other string) bool { return key != "" && key == other }
+	different := func(key, other string) bool { return key != "" && other != "" && key != other }
+	conflict = different(a.repo, b.repo) || different(a.winget, b.winget) || different(a.packageID, b.packageID)
+	switch {
+	case same(a.repo, b.repo) || same(a.winget, b.winget) || same(a.packageID, b.packageID):
+		return 4, conflict
+	case same(a.id, b.id):
+		if strings.HasPrefix(a.id, "app.") || strings.HasPrefix(a.id, "portable.") {
+			return 2, conflict || different(a.publisher, b.publisher)
+		}
+		return 3, conflict || different(a.publisher, b.publisher)
+	case same(a.name, b.name):
+		return 2, conflict || (different(a.publisher, b.publisher) && !same(a.exe, b.exe))
+	case same(a.exe, b.exe):
+		return 1, conflict || different(a.publisher, b.publisher)
+	default:
+		return 0, false
+	}
 }
 
 var genericExeNames = map[string]bool{
-	"app.exe":      true,
-	"main.exe":     true,
-	"client.exe":   true,
-	"launcher.exe": true,
-	"start.exe":    true,
-	"run.exe":      true,
-	"index.exe":    true,
-	"electron.exe": true,
+	"app.exe": true, "main.exe": true, "client.exe": true, "launcher.exe": true,
+	"start.exe": true, "run.exe": true, "index.exe": true, "electron.exe": true,
 }
 
-func uniqueExeKey(exeName string) string {
-	low := strings.ToLower(strings.TrimSpace(exeName))
-	if low == "" || genericExeNames[low] {
+func nonGenericExeKey(exeName string) string {
+	low := fold(exeName)
+	if genericExeNames[low] {
 		return ""
 	}
 	return low
 }
 
-// compareVersion 轻量语义化版本号比较（兼容逗号分隔格式如 "1, 4, 25, 306"）：a > b 返回 1，a < b 返回 -1，相等返回 0
-func compareVersion(a, b string) int {
-	a = strings.TrimPrefix(strings.TrimPrefix(scanner.NormalizeVersion(a), "v"), "V")
-	b = strings.TrimPrefix(strings.TrimPrefix(scanner.NormalizeVersion(b), "v"), "V")
-	if a == "" || b == "" || a == b {
-		return 0
+var versionPattern = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)*)(?:-([0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*))?(?:\+[0-9A-Za-z]+(?:[.\-][0-9A-Za-z]+)*)?$`)
+
+// CompareAppVersions compares numeric and semantic versions. Unknown labels never imply equality.
+func CompareAppVersions(a, b string) (int, bool) {
+	parse := func(value string) []string {
+		return versionPattern.FindStringSubmatch(strings.TrimLeft(scanner.NormalizeVersion(value), "vV"))
 	}
-	pa := strings.FieldsFunc(a, func(r rune) bool { return r == '.' || r == '-' || r == '_' || r == ',' || r == ' ' })
-	pb := strings.FieldsFunc(b, func(r rune) bool { return r == '.' || r == '-' || r == '_' || r == ',' || r == ' ' })
-	n := len(pa)
-	if len(pb) > n {
-		n = len(pb)
+	pa, pb := parse(a), parse(b)
+	if pa == nil || pb == nil {
+		return 0, false
 	}
-	for i := 0; i < n; i++ {
-		var sa, sb string
-		if i < len(pa) {
-			sa = pa[i]
+	compareNumeric := func(a, b string) int {
+		a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+		if len(a) != len(b) {
+			return cmp.Compare(len(a), len(b))
 		}
-		if i < len(pb) {
-			sb = pb[i]
+		return strings.Compare(a, b)
+	}
+	digits := func(value string) bool {
+		return strings.Trim(value, "0123456789") == ""
+	}
+	numbersA, numbersB := strings.Split(pa[1], "."), strings.Split(pb[1], ".")
+	for i := 0; i < max(len(numbersA), len(numbersB)); i++ {
+		x, y := "", ""
+		if i < len(numbersA) {
+			x = numbersA[i]
 		}
-		na, ea := strconv.Atoi(sa)
-		nb, eb := strconv.Atoi(sb)
-		if ea == nil && eb == nil {
-			if na > nb {
-				return 1
-			}
-			if na < nb {
-				return -1
-			}
-		} else if sa != sb {
-			if sa > sb {
-				return 1
-			}
-			return -1
+		if i < len(numbersB) {
+			y = numbersB[i]
+		}
+		if comparison := compareNumeric(x, y); comparison != 0 {
+			return comparison, true
 		}
 	}
-	return 0
+	if pa[2] == "" || pb[2] == "" {
+		return strings.Compare(pb[2], pa[2]), true
+	}
+	// SemVer compares a number numerically and ranks it below a nonnumeric component.
+	preA, preB := strings.Split(pa[2], "."), strings.Split(pb[2], ".")
+	for i := 0; i < min(len(preA), len(preB)); i++ {
+		x, y := preA[i], preB[i]
+		var comparison int
+		switch {
+		case digits(x) && digits(y):
+			comparison = compareNumeric(x, y)
+		case digits(x):
+			comparison = -1
+		case digits(y):
+			comparison = 1
+		default:
+			comparison = strings.Compare(x, y)
+		}
+		if comparison != 0 {
+			return comparison, true
+		}
+	}
+	return cmp.Compare(len(preA), len(preB)), true
 }
 
 // CreateDemoRemoteManifest 在尚未连接第二台电脑时，生成一份示例远程机器清单用于本地体验对比界面

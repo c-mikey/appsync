@@ -338,7 +338,7 @@ func (e *Engine) DismissEvent(id string) WatcherStatus {
 	defer e.mu.Unlock()
 	for i := range e.events {
 		if e.events[i].ID == id {
-			e.events[i].Status = "dismissed"
+			e.events = append(e.events[:i], e.events[i+1:]...)
 			break
 		}
 	}
@@ -363,10 +363,10 @@ func (e *Engine) FindCapturedSourceForApp(appName, rawDir string) (string, strin
 	defer e.mu.RUnlock()
 	lowName := strings.ToLower(strings.TrimSpace(appName))
 	for _, ev := range e.events {
-		if ev.SourceURL == "" {
+		if ev.Status == "dismissed" || ev.Kind == EventCloudLinkCaptured || ev.SourceURL == "" || ev.ShareCode != "" || ParseCloudShareFromText(ev.SourceURL) != nil {
 			continue
 		}
-		if lowName != "" && strings.Contains(strings.ToLower(ev.AppName+" "+ev.FileName), lowName) {
+		if lowName != "" && strings.EqualFold(strings.TrimSpace(ev.AppName), lowName) {
 			return ev.SourceURL, ev.ShareCode
 		}
 	}
@@ -384,7 +384,7 @@ func (e *Engine) loadEvents() {
 func (e *Engine) saveEventsLocked() {
 	_ = os.MkdirAll(filepath.Dir(e.eventsFile), 0o755)
 	if data, err := json.MarshalIndent(e.events, "", "  "); err == nil {
-		_ = os.WriteFile(e.eventsFile, data, 0o644)
+		_ = os.WriteFile(e.eventsFile, data, 0o600)
 	}
 }
 
@@ -462,40 +462,11 @@ func BuildManualRecord(insp *InspectExeResult, customName string) ManualEnrollRe
 	return ManualEnrollRecord{Entry: entry, Meta: meta}
 }
 
-func LoadManualRecords(dataDir string) []ManualEnrollRecord {
-	raw, err := os.ReadFile(filepath.Join(dataDir, "manual-apps.json"))
-	if err != nil {
-		return nil
-	}
-	var list []ManualEnrollRecord
-	_ = json.Unmarshal(raw, &list)
-	return list
+func IsContextMenuInstalled() bool { return false }
+func InstallContextMenu(_ string) error {
+	return errors.New("macOS 请直接点击「选择应用 (.app)」手动收录")
 }
-
-func SaveManualRecord(dataDir string, rec ManualEnrollRecord) error {
-	list := LoadManualRecords(dataDir)
-	updated := false
-	for i := range list {
-		if list[i].Entry.AppID == rec.Entry.AppID {
-			list[i] = rec
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		list = append(list, rec)
-	}
-	_ = os.MkdirAll(dataDir, 0o755)
-	data, err := json.MarshalIndent(list, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dataDir, "manual-apps.json"), data, 0o644)
-}
-
-func IsContextMenuInstalled() bool       { return false }
-func InstallContextMenu(_ string) error  { return errors.New("macOS 请直接点击「选择应用 (.app)」手动收录") }
-func UninstallContextMenu() error        { return nil }
+func UninstallContextMenu() error { return nil }
 
 func readWhereFrom(ctx context.Context, p string) string {
 	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)

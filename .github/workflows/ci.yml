@@ -30,6 +30,7 @@ jobs:
         working-directory: src/frontend
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Run Go unit tests
@@ -41,7 +42,7 @@ jobs:
         run: go build -ldflags "-s -w -H windowsgui" -o ../bin/appsync.exe .
 
   build-and-test-macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -63,6 +64,7 @@ jobs:
         working-directory: src/frontend
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Run Go tests on macOS

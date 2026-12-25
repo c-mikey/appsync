@@ -1,0 +1,207 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/appsync-project/appsync/internal/config"
+	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/scanner"
+	"github.com/appsync-project/appsync/internal/watcher"
+)
+
+func (s *AppService) defaultPortableRoot() string {
+	return filepath.Join(s.store.DataDir(), "portable-apps")
+}
+
+func (s *AppService) portableRoots(configured []string) []string {
+	roots := append([]string(nil), configured...)
+	managed := s.defaultPortableRoot()
+	for _, root := range roots {
+		if localPathKey(root) == localPathKey(managed) {
+			return roots
+		}
+	}
+	return append(roots, managed)
+}
+
+func (s *AppService) installRoot(cfg *config.AppConfig) string {
+	if len(cfg.PortableDirs) != 0 {
+		return cfg.PortableDirs[0]
+	}
+	return s.defaultPortableRoot()
+}
+
+func (s *AppService) ScanLocalApps() (*model.ScanResult, error) {
+	return s.scanLocalApps(context.Background())
+}
+
+func (s *AppService) scanLocalApps(ctx context.Context) (*model.ScanResult, error) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg, err := s.store.Load()
+	if err != nil {
+		return nil, err
+	}
+	res, meta := scanner.ScanLocalMachineWithMeta(ctx, cfg.MachineID, cfg.MachineName, s.portableRoots(cfg.PortableDirs))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	overrides, err := s.loadOverrides()
+	if err != nil {
+		return nil, err
+	}
+	manual, err := watcher.ReadManualRecords(s.store.DataDir())
+	if err != nil {
+		return nil, err
+	}
+	mergeManualRecords(&res, meta, manual, overrides)
+	s.lastScan, s.localMeta = &res, meta
+	return &res, nil
+}
+
+func localPathKey(path string) string {
+	if path == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	path = filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+func entryAvailable(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	if runtime.GOOS == "darwin" && strings.EqualFold(filepath.Ext(path), ".app") {
+		return info.IsDir()
+	}
+	return info.Mode().IsRegular()
+}
+
+func applyOverride(app *model.AppEntry, ov AppOverride) {
+	app.CustomLocked = ov.CustomLocked
+	if ov.BackupAsset != nil {
+		app.BackupAsset = ov.BackupAsset
+	}
+	if ov.Source == nil {
+		return
+	}
+	app.Source = *ov.Source
+	if ov.SourceStatus != "" {
+		app.SourceStatus = ov.SourceStatus
+	}
+	if ov.PedigreeTier != "" {
+		app.PedigreeTier = ov.PedigreeTier
+	}
+}
+
+func hasSource(source model.SourceInfo) bool {
+	return source.WingetID != "" || source.GitHubRepo != "" || source.HomepageURL != "" || source.DownloadPageURL != "" || source.MSIXFamily != ""
+}
+
+func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppMeta, manual []watcher.ManualEnrollRecord, overrides map[string]AppOverride) {
+	byPath := make(map[string]int)
+	byID := make(map[string]bool)
+	apps := res.Manifest.Apps
+	for i, app := range apps {
+		local := meta[app.AppID]
+		path := localPathKey(local.RawExePath)
+		byID[app.AppID] = true
+		if path != "" {
+			byPath[path] = i
+			if runtime.GOOS == "darwin" && local.RawInstallDir != "" {
+				byPath[localPathKey(local.RawInstallDir)] = i
+			}
+		}
+	}
+	for _, record := range manual {
+		app, local := record.Entry, record.Meta
+		path := localPathKey(local.RawExePath)
+		if existing, ok := byPath[path]; ok {
+			auto := &apps[existing]
+			auto.ActuallyUsed = true
+			if !hasSource(auto.Source) && hasSource(app.Source) {
+				auto.Source, auto.SourceStatus, auto.PedigreeTier = app.Source, app.SourceStatus, app.PedigreeTier
+			}
+			if ov, hasOverride := overrides[app.AppID]; hasOverride && app.AppID != auto.AppID {
+				applyOverride(auto, ov)
+			}
+			continue
+		}
+		app.LocationUnavailable = !entryAvailable(local.RawExePath)
+		app.ActuallyUsed = !app.LocationUnavailable
+		local.Manual = true
+		if !app.LocationUnavailable && scanner.LooksLikeInstalledApp(local.RawExePath) {
+			app.InstallKind, local.InstallKind = model.InstallKindInstaller, model.InstallKindInstaller
+		}
+		if ov, ok := overrides[app.AppID]; ok {
+			applyOverride(&app, ov)
+		}
+		base := app.AppID
+		for n := 1; byID[app.AppID]; n++ {
+			app.AppID = fmt.Sprintf("%s.manual-%d", base, n)
+		}
+		byID[app.AppID] = true
+		apps = append(apps, app)
+		if !app.LocationUnavailable {
+			local.AppID = app.AppID
+			meta[app.AppID] = local
+			byPath[path] = len(apps) - 1
+		}
+	}
+	for i := range apps {
+		app := &apps[i]
+		path := localPathKey(meta[app.AppID].RawExePath)
+		if ov, ok := overrides[app.AppID]; ok {
+			applyOverride(app, ov)
+		} else if ov, ok := overrides["exe:"+path]; path != "" && ok {
+			applyOverride(app, ov)
+		}
+	}
+	res.Manifest.Apps = apps
+	recomputeSummary(res)
+}
+
+func recomputeSummary(scan *model.ScanResult) {
+	summary := model.ScanSummary{ScannedAt: scan.Summary.ScannedAt, DurationMs: scan.Summary.DurationMs}
+	for _, app := range scan.Manifest.Apps {
+		if app.LocationUnavailable {
+			continue
+		}
+		summary.TotalFound++
+		if !app.ActuallyUsed {
+			continue
+		}
+		summary.ActuallyUsed++
+		if app.InstallKind == model.InstallKindPortable {
+			summary.PortableCount++
+		} else {
+			summary.RegistryCount++
+		}
+		switch app.PedigreeTier {
+		case model.Tier1Exact:
+			summary.Tier1ExactCount++
+		case model.Tier2Clues:
+			summary.Tier2CluesCount++
+		default:
+			summary.Tier3Count++
+		}
+	}
+	scan.Summary = summary
+}

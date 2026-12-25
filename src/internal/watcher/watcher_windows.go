@@ -24,10 +24,10 @@ import (
 type EventKind string
 
 const (
-	EventDownloadDetected  EventKind = "download_detected"  // 下载目录落新安装包/压缩包
-	EventPortableExtracted EventKind = "portable_extracted" // 绿色目录新解压出文件夹（关联下载源）
-	EventRegistryInstalled EventKind = "registry_installed" // 卸载注册表新增已装软件
-	EventManualEnrolled    EventKind = "manual_enrolled"    // 用户手动/右键收录的绿色软件
+	EventDownloadDetected  EventKind = "download_detected"   // 下载目录落新安装包/压缩包
+	EventPortableExtracted EventKind = "portable_extracted"  // 绿色目录新解压出文件夹（关联下载源）
+	EventRegistryInstalled EventKind = "registry_installed"  // 卸载注册表新增已装软件
+	EventManualEnrolled    EventKind = "manual_enrolled"     // 用户手动/右键收录的绿色软件
 	EventCloudLinkCaptured EventKind = "cloud_link_captured" // 剪贴板定向捕获到网盘分享链接+提取码
 )
 
@@ -91,8 +91,8 @@ type Engine struct {
 	seenPortDirs        map[string]bool
 	seenRegApps         map[string]string
 	recentDls           []recentDownloadMemo
-	recentCloudLinks    []CloudShareLink
-	lastClipURL         string
+
+	lastClipURL string
 }
 
 func NewEngine(dataDir string) *Engine {
@@ -231,7 +231,7 @@ func (e *Engine) DismissEvent(id string) WatcherStatus {
 	defer e.mu.Unlock()
 	for i := range e.events {
 		if e.events[i].ID == id {
-			e.events[i].Status = "dismissed"
+			e.events = append(e.events[:i], e.events[i+1:]...)
 			break
 		}
 	}
@@ -259,13 +259,13 @@ func (e *Engine) FindCapturedSourceForApp(appName, rawInstallDir string) (string
 	nameNorm := normSimple(appName)
 	dirLow := strings.ToLower(strings.TrimRight(filepath.Clean(rawInstallDir), `\/`))
 	for _, ev := range e.events {
-		if ev.SourceURL == "" {
+		if ev.Status == "dismissed" || ev.Kind == EventCloudLinkCaptured || ev.SourceURL == "" || ev.ShareCode != "" || ParseCloudShareFromText(ev.SourceURL) != nil {
 			continue
 		}
-		if dirLow != "" && ev.RawPath != "" && strings.EqualFold(filepath.Clean(ev.RawPath), dirLow) {
+		if rawInstallDir != "" && dirLow != "" && ev.RawPath != "" && strings.EqualFold(filepath.Clean(ev.RawPath), dirLow) {
 			return ev.SourceURL, ev.ShareCode
 		}
-		if nameNorm != "" && len(nameNorm) >= 3 && strings.Contains(normSimple(ev.AppName+" "+ev.FileName), nameNorm) {
+		if nameNorm != "" && len(nameNorm) >= 3 && normSimple(ev.AppName) == nameNorm {
 			return ev.SourceURL, ev.ShareCode
 		}
 	}
@@ -334,14 +334,6 @@ func (e *Engine) pollOnce() {
 	}
 	e.recentDls = kept
 
-	keptCloud := e.recentCloudLinks[:0]
-	for _, cl := range e.recentCloudLinks {
-		if now.Sub(cl.CapturedAt) <= 30*time.Minute {
-			keptCloud = append(keptCloud, cl)
-		}
-	}
-	e.recentCloudLinks = keptCloud
-
 	changed := false
 
 	// 0. 可选：定向捕获剪贴板中的主流网盘分享链接+提取码（严格白名单，绝不存储其他任何剪贴板内容）
@@ -349,7 +341,7 @@ func (e *Engine) pollOnce() {
 		clipText := ReadClipboardTextSafely(context.Background())
 		if cl := ParseCloudShareFromText(clipText); cl != nil && cl.URL != e.lastClipURL {
 			e.lastClipURL = cl.URL
-			e.recentCloudLinks = append(e.recentCloudLinks, *cl)
+			// 剪贴板事件仅供用户手动查阅，不作为任何下载的来源。
 			label := strings.ToUpper(cl.Provider) + " 网盘分享链接"
 			e.events = append([]CapturedEvent{{
 				ID:           fmt.Sprintf("ev_%d", time.Now().UnixNano()),
@@ -392,20 +384,13 @@ func (e *Engine) pollOnce() {
 			e.seenDownloads[lowKey] = true
 			srcURL := scanner.ReadZoneIdentifierURL(fullPath)
 			shareCode := ""
-			// 若文件缺失 ADS，依次尝试 Edge/Chrome 下载历史 tab_url 与最近 30 分钟网盘链接池补救
+			// 若文件缺失 ADS，依次尝试 Edge/Chrome 下载历史 tab_url 补救
 			if srcURL == "" {
 				if histURL := LookupBrowserDownloadOrigin(context.Background(), name); histURL != "" {
 					srcURL = histURL
 					if cl := ParseCloudShareFromText(histURL); cl != nil {
 						shareCode = cl.ShareCode
 					}
-				}
-			}
-			if srcURL == "" && len(e.recentCloudLinks) > 0 {
-				latest := e.recentCloudLinks[len(e.recentCloudLinks)-1]
-				if now.Sub(latest.CapturedAt) <= 15*time.Minute {
-					srcURL = latest.URL
-					shareCode = latest.ShareCode
 				}
 			}
 			domain := extractDomain(srcURL)
@@ -515,13 +500,7 @@ func matchRecentDownload(memos []recentDownloadMemo, targetNorm string) (string,
 	for i := len(memos) - 1; i >= 0; i-- {
 		m := memos[i]
 		if targetNorm != "" && m.StemNorm != "" &&
-			(strings.Contains(m.StemNorm, targetNorm) || strings.Contains(targetNorm, m.StemNorm)) {
-			return m.SourceURL, m.ShareCode, m.Domain, m.FileName
-		}
-	}
-	for i := len(memos) - 1; i >= 0; i-- {
-		m := memos[i]
-		if m.SourceURL != "" && time.Since(m.SeenAt) <= 5*time.Minute {
+			len(targetNorm) >= 3 && (targetNorm == m.StemNorm || (strings.HasPrefix(m.StemNorm, targetNorm) && m.StemNorm[len(targetNorm)] >= '0' && m.StemNorm[len(targetNorm)] <= '9')) {
 			return m.SourceURL, m.ShareCode, m.Domain, m.FileName
 		}
 	}
@@ -613,7 +592,7 @@ func (e *Engine) loadEvents() {
 func (e *Engine) saveEventsLocked() {
 	_ = os.MkdirAll(filepath.Dir(e.eventsFile), 0o755)
 	if data, err := json.MarshalIndent(e.events, "", "  "); err == nil {
-		_ = os.WriteFile(e.eventsFile, data, 0o644)
+		_ = os.WriteFile(e.eventsFile, data, 0o600)
 	}
 }
 

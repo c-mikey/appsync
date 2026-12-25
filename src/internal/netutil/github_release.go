@@ -19,6 +19,7 @@ type GitHubAsset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Size               int64  `json:"size"`
+	Digest             string `json:"digest"`
 }
 
 // GitHubRelease 表示解析得到的 GitHub 最新正式版信息
@@ -29,6 +30,7 @@ type GitHubRelease struct {
 }
 
 var expandedAssetHrefRe = regexp.MustCompile(`href="(/[^"]+/releases/download/[^"]+)"`)
+var githubRepoRe = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
 
 // ResolveGitHubLatestRelease 解析任意 GitHub 仓库的最新正式版及全部附件列表：
 // 1. 优先尝试 api.github.com（若携带 Token 或未限流，信息最全）；
@@ -36,7 +38,7 @@ var expandedAssetHrefRe = regexp.MustCompile(`href="(/[^"]+/releases/download/[^
 // 3. 全程自动在「系统代理 → 直连」双通道之间回退。
 func ResolveGitHubLatestRelease(ctx context.Context, repo, ghToken string) (*GitHubRelease, error) {
 	repo = strings.Trim(strings.TrimSpace(repo), "/")
-	if !strings.Contains(repo, "/") {
+	if !githubRepoRe.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") {
 		return nil, fmt.Errorf("无效的 GitHub 仓库格式: %q", repo)
 	}
 
@@ -72,7 +74,32 @@ func ResolveGitHubLatestRelease(ctx context.Context, repo, ghToken string) (*Git
 }
 
 func resolveViaGitHubAPI(ctx context.Context, client *http.Client, repo, ghToken string) (*GitHubRelease, error) {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
+	return resolveViaGitHubAPIPath(ctx, client, repo, ghToken, "latest")
+}
+
+// ResolveGitHubTaggedRelease resolves a previously confirmed tag without
+// substituting the repository's current latest release.
+func ResolveGitHubTaggedRelease(ctx context.Context, repo, ghToken, tag string) (*GitHubRelease, error) {
+	repo = strings.TrimSpace(repo)
+	if !githubRepoRe.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") || tag == "" || strings.ContainsAny(tag, "/\\?#") {
+		return nil, errors.New("无效的 GitHub 仓库或版本标签")
+	}
+	var lastErr error
+	for _, candidate := range AttemptClients(12 * time.Second) {
+		release, err := resolveViaGitHubAPIPath(ctx, candidate.Client, repo, ghToken, "tags/"+url.PathEscape(tag))
+		if err == nil {
+			return release, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func resolveViaGitHubAPIPath(ctx context.Context, client *http.Client, repo, ghToken, releasePath string) (*GitHubRelease, error) {
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/%s", repo, releasePath)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
@@ -130,16 +157,23 @@ func resolveViaExpandedAssets(ctx context.Context, baseClient *http.Client, repo
 	// 处理仓库改名后的最终 owner/repo 路径
 	finalRepo := repo
 	if u, uErr := url.Parse(loc); uErr == nil {
+		if u.Host != "" && !strings.EqualFold(u.Host, "github.com") {
+			return nil, errors.New("GitHub Release 重定向地址无效")
+		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 		if len(parts) >= 4 && parts[2] == "releases" && parts[3] == "tag" {
 			finalRepo = parts[0] + "/" + parts[1]
 		}
 	}
-	tag := strings.TrimSpace(loc[strings.Index(loc, "/releases/tag/")+len("/releases/tag/"):])
-	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
-		tag = tag[:q]
+	if !githubRepoRe.MatchString(finalRepo) {
+		return nil, errors.New("GitHub Release 仓库路径无效")
 	}
-	if tag == "" {
+	escapedTag := strings.TrimSpace(loc[strings.Index(loc, "/releases/tag/")+len("/releases/tag/"):])
+	if q := strings.IndexAny(escapedTag, "?#"); q >= 0 {
+		escapedTag = escapedTag[:q]
+	}
+	tag, err := url.PathUnescape(escapedTag)
+	if err != nil || tag == "" {
 		return nil, errors.New("Release tag 为空")
 	}
 
@@ -172,7 +206,7 @@ func resolveViaExpandedAssets(ctx context.Context, baseClient *http.Client, repo
 			continue
 		}
 		href := strings.TrimSpace(m[1])
-		if seen[href] {
+		if !strings.HasPrefix(href, "/"+finalRepo+"/releases/download/") || seen[href] {
 			continue
 		}
 		seen[href] = true

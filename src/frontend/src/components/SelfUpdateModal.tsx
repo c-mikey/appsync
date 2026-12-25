@@ -39,7 +39,7 @@ export function SelfUpdateModal({
     stage === "applying" ||
     stage === "restarting";
   const allowClose = stage !== "downloading" && stage !== "verifying" && stage !== "applying";
-  const hasUpdate = Boolean(info?.hasUpdate);
+  const hasUpdate = stage !== "error" && Boolean(info?.hasUpdate);
   const sizeMB =
     info?.assetSize && info.assetSize > 0
       ? `${(info.assetSize / (1024 * 1024)).toFixed(1)} MB`
@@ -131,7 +131,7 @@ export function SelfUpdateModal({
                 />
               </div>
               <p className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                校验通过后会自动原地替换 appsync.exe 并重新打开，无需手动覆盖。
+                校验通过后将尝试原地替换并重新打开 AppSync。
               </p>
             </div>
           ) : hasUpdate && info ? (
@@ -142,8 +142,7 @@ export function SelfUpdateModal({
               >
                 <ShieldCheck className="h-4 w-4 shrink-0" />
                 <span>
-                  官方 GitHub Release 直链下载 · 自动校验 PE 文件头
-                  {info.expectedSha256 ? "与 SHA-256 哈希" : ""}
+                  从 GitHub 发布页下载，核对本平台安装包的 SHA-256
                 </span>
               </div>
 
@@ -177,7 +176,7 @@ export function SelfUpdateModal({
                 color: "var(--ink-secondary)",
               }}
             >
-              如果当前网络暂时无法直连 GitHub，可以开启代理后点击「重新检查」，或直接点左下角「GitHub 发布页」用浏览器下载最新安装包。
+              请根据上方原因重试。若本平台安装包或摘要尚未发布，请稍后检查或查看 GitHub 发布页。
             </div>
           ) : (
             <div

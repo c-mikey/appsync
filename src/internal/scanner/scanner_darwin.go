@@ -5,6 +5,8 @@ package scanner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,8 @@ import (
 
 // LocalAppMeta 仅存于本机内存的卸载元数据（绝不同步至 GitHub 清单）
 type LocalAppMeta struct {
+	Manual               bool              `json:"manual,omitempty"`
+	ExeVersion           string            `json:"exeVersion,omitempty"`
 	AppID                string            `json:"appId"`
 	DisplayName          string            `json:"displayName"`
 	Publisher            string            `json:"publisher"`
@@ -78,8 +82,17 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			seenBundle[lowPath] = true
 
 			entry, meta := inspectMacAppBundle(ctx, appPath, caskByAppName, now)
-			if entry.DisplayName == "" {
+			if entry.DisplayName == "" || meta.RawExePath == "" {
 				continue
+			}
+			if _, exists := metaMap[entry.AppID]; exists {
+				if meta.MSIXFamily != "" {
+					continue
+				}
+				hash := fnv.New64a()
+				_, _ = hash.Write([]byte(appPath))
+				entry.AppID = fmt.Sprintf("%s.variant-%x", entry.AppID, hash.Sum64())
+				meta.AppID = entry.AppID
 			}
 			entries = append(entries, entry)
 			metaMap[entry.AppID] = meta
@@ -126,6 +139,8 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	}
 	return model.ScanResult{Summary: summary, Manifest: manifest}, metaMap
 }
+
+func LooksLikeInstalledApp(string) bool { return true }
 
 func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[string]string, now string) (model.AppEntry, LocalAppMeta) {
 	plistPath := filepath.Join(appPath, "Contents", "Info.plist")
@@ -317,6 +332,7 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByAppName map[
 		InstallKind:   kind,
 		RawInstallDir: appPath,
 		RawExePath:    rawExe,
+		ExeVersion:    version,
 		MSIXFamily:    bundleID,
 	}
 	return entry, meta

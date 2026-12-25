@@ -83,6 +83,8 @@ export function QuickLookSheet({
         shareCode: shareCodeInput.trim(),
       });
       setEditingSource(false);
+    } catch {
+      // Parent displays the backend error. Keep edits for retry.
     } finally {
       setSavingSource(false);
     }
@@ -144,7 +146,8 @@ export function QuickLookSheet({
         </div>
 
         {/* Update Callout if available */}
-        {updateInfo?.hasUpdate && !app.customLocked && (
+        {app.locationUnavailable && <p className="my-3 text-xs" style={{color: "var(--warn)"}}>原程序位置已失效，请重新收录有效位置。此条目不参与安装、备份或卸载。</p>}
+        {updateInfo?.hasUpdate && !app.customLocked && !app.locationUnavailable && (
           <div
             className="mt-4 flex items-center justify-between rounded-[14px] px-3.5 py-2.5 text-xs"
             style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
@@ -158,7 +161,7 @@ export function QuickLookSheet({
               className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold text-white"
               style={{ background: "var(--accent)" }}
             >
-              立即升级
+              核对升级
             </button>
           </div>
         )}
@@ -189,7 +192,7 @@ export function QuickLookSheet({
                 <input
                   value={ghInput}
                   onChange={(e) => setGhInput(e.target.value)}
-                  placeholder="GitHub 仓库（如 joeseesun/sip，支持一键直装）"
+                  placeholder="GitHub 仓库（如 joeseesun/sip）"
                   className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
                   style={{
                     background: "var(--bg-surface)",
@@ -240,7 +243,7 @@ export function QuickLookSheet({
                     style={{ background: "var(--accent)" }}
                   >
                     {savingSource ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
-                    永久保存来源
+                    保存来源
                   </button>
                 </div>
               </form>
@@ -338,7 +341,7 @@ export function QuickLookSheet({
         <div className="mt-4 grid grid-cols-2 gap-2">
           <button
             onClick={() => onIdentify(app)}
-            disabled={identifying}
+            disabled={identifying || app.customLocked || app.locationUnavailable}
             className="apple-press inline-flex items-center justify-center gap-1.5 rounded-[12px] px-3 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
             style={{ background: "var(--accent)" }}
           >
@@ -362,19 +365,21 @@ export function QuickLookSheet({
         <div className="mt-2 flex items-center gap-2">
           <button
             onClick={() => onBackup(app)}
-            disabled={backingUp}
-            className="apple-press inline-flex flex-1 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-medium"
+            disabled={backingUp || app.installKind !== "portable" || app.locationUnavailable}
+            title="仅支持已确认独立目录的便携软件"
+            className="apple-press inline-flex flex-1 disabled:opacity-40 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-medium"
             style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
           >
             {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
             {app.backupAsset ? "更新私有兜底包" : "备份私有兜底包"}
           </button>
           <button
+            disabled={app.locationUnavailable}
             onClick={() => {
               onClose();
               onUninstall(app);
             }}
-            className="apple-press inline-flex flex-1 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-semibold"
+            className="apple-press inline-flex flex-1 disabled:opacity-40 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-semibold"
             style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
           >
             <Trash2 className="h-3.5 w-3.5" />

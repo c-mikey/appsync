@@ -106,52 +106,6 @@ export class IncomingPeerEvent {
 }
 
 /**
- * PairedPeerInfo 已成功配对的对方电脑连接信息（用于后续直接流式拉取绿色软件 ZIP）
- */
-export class PairedPeerInfo {
-    "machineId": string;
-    "machineName": string;
-
-    /**
-     * 局域网/Tailscale 可直连时有值
-     */
-    "baseUrl"?: string;
-    "authToken"?: string;
-
-    /**
-     * lan_direct | public_relay
-     */
-    "mode": string;
-    "pairedAt": string;
-
-    /** Creates a new PairedPeerInfo instance. */
-    constructor($$source: Partial<PairedPeerInfo> = {}) {
-        if (!("machineId" in $$source)) {
-            this["machineId"] = "";
-        }
-        if (!("machineName" in $$source)) {
-            this["machineName"] = "";
-        }
-        if (!("mode" in $$source)) {
-            this["mode"] = "";
-        }
-        if (!("pairedAt" in $$source)) {
-            this["pairedAt"] = "";
-        }
-
-        Object.assign(this, $$source);
-    }
-
-    /**
-     * Creates a new PairedPeerInfo instance from a string or object.
-     */
-    static createFrom($$source: any = {}): PairedPeerInfo {
-        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
-        return new PairedPeerInfo($$parsedSource as Partial<PairedPeerInfo>);
-    }
-}
-
-/**
  * ShareStatus 本机共享与配对状态
  */
 export class ShareStatus {
@@ -171,6 +125,8 @@ export class ShareStatus {
     "publicPairCode": string;
     "publicRelayUrl": string;
     "publicReadyAt"?: string;
+    "publicState": string;
+    "publicExpiresAt"?: string;
 
     /**
      * 是否正在后台等待对方输入配对码并自动完成双向连接
@@ -205,6 +161,9 @@ export class ShareStatus {
         if (!("publicRelayUrl" in $$source)) {
             this["publicRelayUrl"] = "";
         }
+        if (!("publicState" in $$source)) {
+            this["publicState"] = "";
+        }
         if (!("waitingForPeer" in $$source)) {
             this["waitingForPeer"] = false;
         }
@@ -217,13 +176,13 @@ export class ShareStatus {
      */
     static createFrom($$source: any = {}): ShareStatus {
         const $$createField2_0 = $$createType0;
-        const $$createField9_0 = $$createType2;
+        const $$createField11_0 = $$createType2;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("lanIps" in $$parsedSource) {
             $$parsedSource["lanIps"] = $$createField2_0($$parsedSource["lanIps"]);
         }
         if ("lastIncomingPeer" in $$parsedSource) {
-            $$parsedSource["lastIncomingPeer"] = $$createField9_0($$parsedSource["lastIncomingPeer"]);
+            $$parsedSource["lastIncomingPeer"] = $$createField11_0($$parsedSource["lastIncomingPeer"]);
         }
         return new ShareStatus($$parsedSource as Partial<ShareStatus>);
     }

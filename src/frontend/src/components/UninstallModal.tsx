@@ -89,6 +89,11 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
     setStage("uninstalling");
     try {
       const res = await api.runStandardUninstall(app.appId);
+      if (!res.success || res.skipped) {
+        setErrorMsg(res.message || "卸载未完成，已停止后续清理");
+        setStage("plan");
+        return;
+      }
       await runScanOnly(res.message);
     } catch (e: unknown) {
       setErrorMsg(`执行卸载程序出错: ${String(e)}`);
@@ -100,7 +105,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
     if (!scanResult) return;
     const chosen = scanResult.items.filter((it) => selected[it.id]);
     if (chosen.length === 0) {
-      onCompleted(`已完成 ${app.displayName} 卸载，未清理额外残留`);
+      onCompleted(`未选择清理项目`);
       return;
     }
     setStage("cleaning");
@@ -147,7 +152,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                 深度卸载与清理 · {app.displayName}
               </h3>
               <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                两步式安全清理：标准卸载 → 深度残留扫描 → 回收站与 .reg 备份可回滚清理
+                先卸载，再核对需要清理的项目
               </p>
             </div>
           </div>
@@ -203,10 +208,10 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                     </span>
                     <div className="mt-0.5 font-medium" style={{ color: "var(--ink-primary)" }}>
                       {plan.installKind === "installer"
-                        ? "标准安装版（含官方卸载器）"
+                        ? "安装版"
                         : plan.installKind === "msix"
                         ? "Windows MSIX / Store 应用"
-                        : "绿色免安装版（无卸载器）"}
+                        : "应用程序 / 便携版"}
                     </div>
                   </div>
                   <div>
@@ -250,15 +255,14 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
               >
                 <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--ok)" }}>
                   <ShieldCheck className="h-4 w-4" />
-                  安全可反悔保障（防误删）
+                  清理前请核对文件位置
                 </div>
                 <ul
                   className="mt-1.5 list-disc space-y-1 pl-5 text-[11px]"
                   style={{ color: "var(--ink-secondary)" }}
                 >
-                  <li>所有清理的文件和目录都会移入 Windows 回收站，误删可随时还原；</li>
-                  <li>所有清理的注册表项都会先自动导出 .reg 备份到本地 .localdata/uninstall-backups/；</li>
-                  <li>硬编码拦截系统目录、Program Files 及绿色软件根目录，绝不误伤其他软件。</li>
+                  <li>文件将移入回收站或废纸篓。请保留仍需使用的配置与文档。</li>
+                  <li>清理 Windows 注册表前会导出并检查备份，备份未通过时保留原项。</li>
                 </ul>
               </div>
             </div>
@@ -415,7 +419,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Loader2 className="mb-3 h-8 w-8 animate-spin" style={{ color: "var(--danger)" }} />
               <p className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-                正在安全清理选中残留...
+                正在清理选中项目...
               </p>
               <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
                 文件移入回收站，注册表先导出 .reg 备份后删除
@@ -492,7 +496,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
           {stage === "plan" && plan && (
             <>
               <button
-                onClick={() => runScanOnly("已跳过标准卸载程序，直接进入深度残留/强制清理扫描")}
+                onClick={() => runScanOnly("已跳过标准卸载。请确认程序已移除，勿删除仍在使用的文件。")}
                 className="text-xs font-medium hover:underline"
                 style={{ color: "var(--warn)" }}
               >
@@ -568,12 +572,12 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
           {stage === "done" && (
             <>
               <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
-                文件已移入回收站，可随时还原
+                请核对上方每一项的操作结果
               </span>
               <button
                 onClick={() =>
                   onCompleted(
-                    `已完成 ${app.displayName} 深度清理（清理 ${cleanResult?.deletedCount ?? 0} 项残留）`
+                    `${app.displayName} 清理结束，已清理 ${cleanResult?.deletedCount ?? 0} 项，失败 ${cleanResult?.failedCount ?? 0} 项`
                   )
                 }
                 className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold text-white"

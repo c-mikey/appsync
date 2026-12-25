@@ -159,13 +159,13 @@ type HealthStatus struct {
 
 // ConnectionTestResult 真实发送握手请求后的连通性测试结果（给用户明确反馈）
 type ConnectionTestResult struct {
-	Success    bool         `json:"success"`
-	Kind       ProviderKind `json:"kind"`
-	Name       string       `json:"name"`
-	LatencyMs  int64        `json:"latencyMs"`
-	Reply      string       `json:"reply,omitempty"`
-	Message    string       `json:"message"`
-	TestedAt   string       `json:"testedAt"`
+	Success   bool         `json:"success"`
+	Kind      ProviderKind `json:"kind"`
+	Name      string       `json:"name"`
+	LatencyMs int64        `json:"latencyMs"`
+	Reply     string       `json:"reply,omitempty"`
+	Message   string       `json:"message"`
+	TestedAt  string       `json:"testedAt"`
 }
 
 // IdentifyRequest 交给 AI 引擎进行“来源考古”的结构化输入（已脱敏）
@@ -191,6 +191,7 @@ const (
 
 // IdentifyResult AI 引擎返回的结构化来源建议
 type IdentifyResult struct {
+	Adopted         bool        `json:"adopted"`
 	WingetID        string      `json:"wingetId,omitempty"`
 	GitHubRepo      string      `json:"githubRepo,omitempty"`
 	HomepageURL     string      `json:"homepageUrl,omitempty"`
@@ -236,10 +237,7 @@ func EvaluateSafety(res *IdentifyResult) SafetyLevel {
 	if res.Confidence < 0.5 {
 		return SafetyRed
 	}
-	if res.WingetID != "" || res.GitHubRepo != "" {
-		return SafetyGreen
-	}
-	if res.HomepageURL != "" || res.DownloadPageURL != "" {
+	if res.WingetID != "" || res.GitHubRepo != "" || res.HomepageURL != "" || res.DownloadPageURL != "" {
 		return SafetyYellow
 	}
 	return SafetyRed

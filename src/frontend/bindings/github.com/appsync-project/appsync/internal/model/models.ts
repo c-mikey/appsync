@@ -40,6 +40,8 @@ export class AppEntry {
      * 锁定为自定义/非官方来源，不自动检查或用官版覆盖
      */
     "customLocked"?: boolean;
+    "locationUnavailable"?: boolean;
+    "portableShareAvailable"?: boolean;
     "userState": UserState;
     "lastSeenAt": string;
 
@@ -115,6 +117,7 @@ export class AppEntry {
  * BackupAsset 指向同一私有仓库 GitHub Releases Assets 的兜底包
  */
 export class BackupAsset {
+    "version"?: string;
     "releaseTag": string;
     "assetName": string;
     "assetId"?: number;
@@ -164,6 +167,9 @@ export class DiffItem {
     "remoteVersion"?: string;
     "remoteApp"?: AppEntry | null;
     "localApp"?: AppEntry | null;
+    "installBlockedReason"?: string;
+    "installTargetPath"?: string;
+    "installChannel"?: string;
 
     /** Creates a new DiffItem instance. */
     constructor($$source: Partial<DiffItem> = {}) {
@@ -210,6 +216,12 @@ export class DiffResult {
     "outdatedCount": number;
     "localOnlyCount": number;
     "syncedCount": number;
+    "localNewerCount": number;
+    "versionUnknownCount": number;
+    "ambiguousCount": number;
+    "freshness": string;
+    "remoteUpdatedAt": string;
+    "refreshError"?: string;
     "items": DiffItem[];
 
     /** Creates a new DiffResult instance. */
@@ -241,6 +253,21 @@ export class DiffResult {
         if (!("syncedCount" in $$source)) {
             this["syncedCount"] = 0;
         }
+        if (!("localNewerCount" in $$source)) {
+            this["localNewerCount"] = 0;
+        }
+        if (!("versionUnknownCount" in $$source)) {
+            this["versionUnknownCount"] = 0;
+        }
+        if (!("ambiguousCount" in $$source)) {
+            this["ambiguousCount"] = 0;
+        }
+        if (!("freshness" in $$source)) {
+            this["freshness"] = "";
+        }
+        if (!("remoteUpdatedAt" in $$source)) {
+            this["remoteUpdatedAt"] = "";
+        }
         if (!("items" in $$source)) {
             this["items"] = [];
         }
@@ -252,10 +279,10 @@ export class DiffResult {
      * Creates a new DiffResult instance from a string or object.
      */
     static createFrom($$source: any = {}): DiffResult {
-        const $$createField9_0 = $$createType8;
+        const $$createField15_0 = $$createType8;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("items" in $$parsedSource) {
-            $$parsedSource["items"] = $$createField9_0($$parsedSource["items"]);
+            $$parsedSource["items"] = $$createField15_0($$parsedSource["items"]);
         }
         return new DiffResult($$parsedSource as Partial<DiffResult>);
     }
@@ -289,6 +316,9 @@ export enum DiffStatus {
      * 两机一致
      */
     DiffSynced = "synced",
+    DiffLocalNewer = "local_newer",
+    DiffVersionUnknown = "version_unknown",
+    DiffAmbiguous = "ambiguous",
 };
 
 /**

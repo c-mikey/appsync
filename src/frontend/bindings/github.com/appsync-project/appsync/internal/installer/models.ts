@@ -5,12 +5,9 @@
 // @ts-ignore: Unused imports
 import { Create as $Create } from "@wailsio/runtime";
 
-/**
- * InstallBatchState 一批同步安装任务的整体进度
- */
 export class InstallBatchState {
     "running": boolean;
-    "startedAt"?: string;
+    "startedAt": string;
     "finishedAt"?: string;
     "total": number;
     "completed": number;
@@ -22,6 +19,9 @@ export class InstallBatchState {
     constructor($$source: Partial<InstallBatchState> = {}) {
         if (!("running" in $$source)) {
             this["running"] = false;
+        }
+        if (!("startedAt" in $$source)) {
+            this["startedAt"] = "";
         }
         if (!("total" in $$source)) {
             this["total"] = 0;
@@ -55,23 +55,17 @@ export class InstallBatchState {
     }
 }
 
-/**
- * InstallTask 单个软件的安装进度快照
- */
 export class InstallTask {
     "appId": string;
     "displayName": string;
     "status": TaskStatus;
-
-    /**
-     * winget | github_release | lan_peer | official_web
-     */
-    "channel": string;
+    "channel"?: string;
     "progress": number;
     "message": string;
+    "targetPath"?: string;
     "sha256"?: string;
     "signer"?: string;
-    "targetPath"?: string;
+    "expectedVersion"?: string;
 
     /** Creates a new InstallTask instance. */
     constructor($$source: Partial<InstallTask> = {}) {
@@ -83,9 +77,6 @@ export class InstallTask {
         }
         if (!("status" in $$source)) {
             this["status"] = TaskStatus.$zero;
-        }
-        if (!("channel" in $$source)) {
-            this["channel"] = "";
         }
         if (!("progress" in $$source)) {
             this["progress"] = 0;
@@ -106,9 +97,6 @@ export class InstallTask {
     }
 }
 
-/**
- * TaskStatus 单个安装任务实时状态
- */
 export enum TaskStatus {
     /**
      * The Go zero value for the underlying type of the enum.
@@ -122,8 +110,9 @@ export enum TaskStatus {
     StatusInstalling = "installing",
     StatusDone = "done",
     StatusOpenedBrowser = "opened_browser",
-    StatusCancelled = "cancelled",
+    StatusUnverified = "unverified",
     StatusFailed = "failed",
+    StatusCancelled = "cancelled",
 };
 
 // Private type creation functions

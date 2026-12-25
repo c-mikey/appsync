@@ -100,7 +100,7 @@ export function SettingsSheet(p: Props) {
               偏好设置
             </h2>
             <p className="text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-              零服务器架构 · 所有凭据经本机硬件加密（DPAPI / macOS 硬件密钥）保存，绝不同步云端
+              配对、云仓和 AI 查源使用不同的服务，请按需开启
             </p>
           </div>
           <button
@@ -554,7 +554,7 @@ export function SettingsSheet(p: Props) {
             <div className="grid grid-cols-3 gap-2.5 pt-1">
               <ToggleTile
                 title="网盘链接/提取码记忆"
-                sub="仅匹配网盘链接，隐私安全"
+                sub="默认关闭。开启后从剪贴板记录到本地，不自动关联软件"
                 checked={p.formCloudClip}
                 onChange={p.setFormCloudClip}
               />

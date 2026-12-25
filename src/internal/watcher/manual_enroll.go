@@ -29,15 +29,15 @@ type ManualEnrollRecord struct {
 
 // InspectExeResult 手动选中或右键收录某 .exe 时自动提取出的身世预览（绝不让用户手贴网址）
 type InspectExeResult struct {
-	RawExePath    string          `json:"rawExePath"`
-	DisplayPath   string          `json:"displayPath"`
-	SuggestedName string          `json:"suggestedName"`
-	Version       string          `json:"version"`
-	Publisher     string          `json:"publisher"`
-	Signer        string          `json:"signer"`
-	ExactSignals  []string        `json:"exactSignals"`
+	RawExePath    string           `json:"rawExePath"`
+	DisplayPath   string           `json:"displayPath"`
+	SuggestedName string           `json:"suggestedName"`
+	Version       string           `json:"version"`
+	Publisher     string           `json:"publisher"`
+	Signer        string           `json:"signer"`
+	ExactSignals  []string         `json:"exactSignals"`
 	Source        model.SourceInfo `json:"source"`
-	AlreadyKnown  bool            `json:"alreadyKnown"`
+	AlreadyKnown  bool             `json:"alreadyKnown"`
 }
 
 // PickExeDialog 调用 Windows 原生文件选择框让用户点选要收录的绿色软件 .exe
@@ -67,8 +67,8 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 // InspectExeForEnroll 自动提取任意 .exe 的 PE / Go / Electron / 离线签名 / Zone.Identifier 身世信息
 func InspectExeForEnroll(ctx context.Context, exePath string) (*InspectExeResult, error) {
 	exePath = strings.TrimSpace(strings.Trim(exePath, `"`))
-	if exePath == "" {
-		return nil, errors.New("未选择可执行文件")
+	if !filepath.IsAbs(exePath) || strings.HasPrefix(exePath, `\\`) || !strings.EqualFold(filepath.Ext(exePath), ".exe") {
+		return nil, errors.New("请选择本地 .exe 程序文件")
 	}
 	st, err := os.Stat(exePath)
 	if err != nil || st.IsDir() {
@@ -187,40 +187,6 @@ func BuildManualRecord(insp *InspectExeResult, customName string) ManualEnrollRe
 		RawExePath:    insp.RawExePath,
 	}
 	return ManualEnrollRecord{Entry: entry, Meta: meta}
-}
-
-// LoadManualRecords 读取本地持久化的手动收录列表
-func LoadManualRecords(dataDir string) []ManualEnrollRecord {
-	p := filepath.Join(dataDir, "manual-apps.json")
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return nil
-	}
-	var list []ManualEnrollRecord
-	_ = json.Unmarshal(raw, &list)
-	return list
-}
-
-// SaveManualRecord 新增或覆盖保存一条手动收录记录
-func SaveManualRecord(dataDir string, rec ManualEnrollRecord) error {
-	list := LoadManualRecords(dataDir)
-	updated := false
-	for i := range list {
-		if list[i].Entry.AppID == rec.Entry.AppID {
-			list[i] = rec
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		list = append(list, rec)
-	}
-	_ = os.MkdirAll(dataDir, 0o755)
-	data, err := json.MarshalIndent(list, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dataDir, "manual-apps.json"), data, 0o644)
 }
 
 // --- Windows 资源管理器右键菜单「收录到 AppSync 清单」（纯 HKCU，免管理员权限！） ---

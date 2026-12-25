@@ -158,7 +158,7 @@ export function WatcherEnrollPanel({
                 后台来源记账
               </div>
               <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                {status?.running ? "自动记录下载与网盘提取码" : "已暂停"}
+                {status?.running ? (status.enableCloudLinkClip ? "下载记录与网盘记忆已开启" : "记录下载 · 网盘记忆已关闭") : "已暂停"}
               </div>
             </div>
           </div>
@@ -256,7 +256,7 @@ export function WatcherEnrollPanel({
                 正在静默守候新下载与新装软件
               </div>
               <p className="mx-auto mt-1 max-w-md text-xs" style={{ color: "var(--ink-muted)" }}>
-                之后你在浏览器下载安装包、复制网盘链接与提取码，或解压绿色软件时，来源都会自动记在这里。
+                开启记账后可在这里查看捕获的下载记录。网盘链接记忆需在设置中单独开启。
               </p>
             </div>
           )}
@@ -395,6 +395,7 @@ function EventRow({
         </div>
       </div>
       <button
+        title="删除本地记录" aria-label="删除本地记录"
         onClick={() => onDismiss(ev.id)}
         className="rounded-full p-1 transition hover:opacity-80"
         style={{ color: "var(--ink-muted)" }}

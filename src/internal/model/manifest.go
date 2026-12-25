@@ -43,7 +43,7 @@ const (
 
 // SourceInfo 软件安装/更新来源元数据
 type SourceInfo struct {
-	Kind            string  `json:"kind"`                      // winget | github_release | official_web | msix | release_backup | cloud_share | unknown
+	Kind            string  `json:"kind"` // winget | github_release | official_web | msix | release_backup | cloud_share | unknown
 	WingetID        string  `json:"wingetId,omitempty"`
 	GitHubRepo      string  `json:"githubRepo,omitempty"`
 	MSIXFamily      string  `json:"msixFamily,omitempty"`
@@ -57,6 +57,7 @@ type SourceInfo struct {
 
 // BackupAsset 指向同一私有仓库 GitHub Releases Assets 的兜底包
 type BackupAsset struct {
+	Version    string `json:"version,omitempty"`
 	ReleaseTag string `json:"releaseTag"`
 	AssetName  string `json:"assetName"`
 	AssetID    int64  `json:"assetId,omitempty"`
@@ -75,27 +76,29 @@ type UsageSignals struct {
 
 // AppEntry 单个软件的标准化清单条目
 type AppEntry struct {
-	AppID           string       `json:"appId"`
-	DisplayName     string       `json:"displayName"`
-	Version         string       `json:"version,omitempty"`
-	Publisher       string       `json:"publisher,omitempty"`
-	PEProductName   string       `json:"peProductName,omitempty"`
-	SignerSubject   string       `json:"signerSubject,omitempty"`
-	InstallKind     InstallKind  `json:"installKind"`
-	DiscoverySource string       `json:"discoverySource"` // registry | shortcut | muicache | portable_dir
-	ActuallyUsed    bool         `json:"actuallyUsed"`
-	Usage           UsageSignals `json:"usage"`
-	InstallPath     string       `json:"installPath,omitempty"` // 脱敏后的路径（含 %USERPROFILE% 等）
-	ExeName         string       `json:"exeName,omitempty"`
-	PedigreeTier    PedigreeTier `json:"pedigreeTier"`
-	SourceStatus    SourceStatus `json:"sourceStatus"`
-	ExactSignals    []string     `json:"exactSignals,omitempty"`
-	ClueSignals     []string     `json:"clueSignals,omitempty"`
-	Source          SourceInfo   `json:"source"`
-	BackupAsset     *BackupAsset `json:"backupAsset,omitempty"`
-	CustomLocked    bool         `json:"customLocked,omitempty"` // 锁定为自定义/非官方来源，不自动检查或用官版覆盖
-	UserState       UserState    `json:"userState"`
-	LastSeenAt      string       `json:"lastSeenAt"`
+	AppID                  string       `json:"appId"`
+	DisplayName            string       `json:"displayName"`
+	Version                string       `json:"version,omitempty"`
+	Publisher              string       `json:"publisher,omitempty"`
+	PEProductName          string       `json:"peProductName,omitempty"`
+	SignerSubject          string       `json:"signerSubject,omitempty"`
+	InstallKind            InstallKind  `json:"installKind"`
+	DiscoverySource        string       `json:"discoverySource"` // registry | shortcut | muicache | portable_dir
+	ActuallyUsed           bool         `json:"actuallyUsed"`
+	Usage                  UsageSignals `json:"usage"`
+	InstallPath            string       `json:"installPath,omitempty"` // 脱敏后的路径（含 %USERPROFILE% 等）
+	ExeName                string       `json:"exeName,omitempty"`
+	PedigreeTier           PedigreeTier `json:"pedigreeTier"`
+	SourceStatus           SourceStatus `json:"sourceStatus"`
+	ExactSignals           []string     `json:"exactSignals,omitempty"`
+	ClueSignals            []string     `json:"clueSignals,omitempty"`
+	Source                 SourceInfo   `json:"source"`
+	BackupAsset            *BackupAsset `json:"backupAsset,omitempty"`
+	CustomLocked           bool         `json:"customLocked,omitempty"` // 锁定为自定义/非官方来源，不自动检查或用官版覆盖
+	LocationUnavailable    bool         `json:"locationUnavailable,omitempty"`
+	PortableShareAvailable bool         `json:"portableShareAvailable,omitempty"`
+	UserState              UserState    `json:"userState"`
+	LastSeenAt             string       `json:"lastSeenAt"`
 }
 
 // MachineManifest 单台设备的软件清单（对应 machines/<machineId>.json）
@@ -136,31 +139,43 @@ const (
 	DiffOutdatedLocal  DiffStatus = "outdated_local"   // 两机都有、对方版本更新
 	DiffLocalOnly      DiffStatus = "local_only"       // 本机有、对方无
 	DiffSynced         DiffStatus = "synced"           // 两机一致
+	DiffLocalNewer     DiffStatus = "local_newer"
+	DiffVersionUnknown DiffStatus = "version_unknown"
+	DiffAmbiguous      DiffStatus = "ambiguous"
 )
 
 // DiffItem 单条双机对比差异
 type DiffItem struct {
-	AppID         string     `json:"appId"`
-	DisplayName   string     `json:"displayName"`
-	Status        DiffStatus `json:"status"`
-	LocalVersion  string     `json:"localVersion,omitempty"`
-	RemoteVersion string     `json:"remoteVersion,omitempty"`
-	RemoteApp     *AppEntry  `json:"remoteApp,omitempty"`
-	LocalApp      *AppEntry  `json:"localApp,omitempty"`
+	AppID                string     `json:"appId"`
+	DisplayName          string     `json:"displayName"`
+	Status               DiffStatus `json:"status"`
+	LocalVersion         string     `json:"localVersion,omitempty"`
+	RemoteVersion        string     `json:"remoteVersion,omitempty"`
+	RemoteApp            *AppEntry  `json:"remoteApp,omitempty"`
+	LocalApp             *AppEntry  `json:"localApp,omitempty"`
+	InstallBlockedReason string     `json:"installBlockedReason,omitempty"`
+	InstallTargetPath    string     `json:"installTargetPath,omitempty"`
+	InstallChannel       string     `json:"installChannel,omitempty"`
 }
 
 // DiffResult 两台机器清单对比结果
 type DiffResult struct {
-	LocalMachineID    string     `json:"localMachineId"`
-	LocalMachineName  string     `json:"localMachineName"`
-	RemoteMachineID   string     `json:"remoteMachineId"`
-	RemoteMachineName string     `json:"remoteMachineName"`
-	ComparedAt        string     `json:"comparedAt"`
-	MissingCount      int        `json:"missingCount"`
-	OutdatedCount     int        `json:"outdatedCount"`
-	LocalOnlyCount    int        `json:"localOnlyCount"`
-	SyncedCount       int        `json:"syncedCount"`
-	Items             []DiffItem `json:"items"`
+	LocalMachineID      string     `json:"localMachineId"`
+	LocalMachineName    string     `json:"localMachineName"`
+	RemoteMachineID     string     `json:"remoteMachineId"`
+	RemoteMachineName   string     `json:"remoteMachineName"`
+	ComparedAt          string     `json:"comparedAt"`
+	MissingCount        int        `json:"missingCount"`
+	OutdatedCount       int        `json:"outdatedCount"`
+	LocalOnlyCount      int        `json:"localOnlyCount"`
+	SyncedCount         int        `json:"syncedCount"`
+	LocalNewerCount     int        `json:"localNewerCount"`
+	VersionUnknownCount int        `json:"versionUnknownCount"`
+	AmbiguousCount      int        `json:"ambiguousCount"`
+	Freshness           string     `json:"freshness"`
+	RemoteUpdatedAt     string     `json:"remoteUpdatedAt"`
+	RefreshError        string     `json:"refreshError,omitempty"`
+	Items               []DiffItem `json:"items"`
 }
 
 // NowRFC3339 统一时间戳格式

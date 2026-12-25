@@ -24,10 +24,13 @@ func TestLegacyConfigDefaultsMinimizeToTray(t *testing.T) {
 	if !cfg.MinimizeToTrayOnClose {
 		t.Fatalf("expected legacy config to default MinimizeToTrayOnClose=true")
 	}
-	if !cfg.EnableCloudLinkClip {
-		t.Fatalf("expected legacy config to default EnableCloudLinkClip=true")
+	if cfg.EnableCloudLinkClip {
+		t.Fatalf("expected legacy config to default EnableCloudLinkClip=false")
 	}
 
+	if err := store.SetWatcherPaused(true); err != nil {
+		t.Fatal(err)
+	}
 	// 验证用户显式关闭后应保持 false
 	if _, err := store.Update(SaveConfigRequest{
 		MachineName:           "OldPC",
@@ -39,6 +42,9 @@ func TestLegacyConfigDefaultsMinimizeToTray(t *testing.T) {
 	cfg2, err := store.Load()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !cfg2.WatcherPaused {
+		t.Fatal("watcher pause lost")
 	}
 	if cfg2.MinimizeToTrayOnClose {
 		t.Fatalf("expected explicit MinimizeToTrayOnClose=false to persist")

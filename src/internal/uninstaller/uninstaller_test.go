@@ -3,11 +3,38 @@
 package uninstaller
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
+	"unicode/utf16"
 )
 
+func TestVerifyRegExport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "backup.reg")
+	key := "HKCU\\Software\\Example"
+	data := utf16.Encode([]rune("\ufeffWindows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\Example]\r\n"))
+	write := func(n int) {
+		b := make([]byte, n*2)
+		for i, r := range data[:n] {
+			binary.LittleEndian.PutUint16(b[2*i:], r)
+		}
+		if err := os.WriteFile(path, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(20)
+	if verifyRegExport(path, key) == nil {
+		t.Fatal("incomplete data accepted")
+	}
+	write(len(data))
+	if err := verifyRegExport(path, key); err != nil {
+		t.Fatal(err)
+	}
+	if verifyRegExport(path, key+"Else") == nil {
+		t.Fatal("wrong registry backup accepted")
+	}
+}
 func TestProtectedPathsGuardrail(t *testing.T) {
 	protected := buildProtectedRoots([]string{`E:\Software`, `D:\Tools`})
 

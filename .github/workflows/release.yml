@@ -32,6 +32,7 @@ jobs:
         working-directory: src/frontend
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Run tests
@@ -53,7 +54,7 @@ jobs:
           path: dist/AppSync-${{ github.ref_name }}-windows-amd64.exe
 
   build-macos:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -75,6 +76,7 @@ jobs:
         working-directory: src/frontend
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Run Go tests
@@ -144,6 +146,7 @@ jobs:
           EOF
 
             codesign --force --deep --sign - "${BUNDLE_ROOT}/AppSync.app"
+            codesign --verify --deep --strict "${BUNDLE_ROOT}/AppSync.app"
 
             ZIP_NAME="AppSync-${TAG}-darwin-${ARCH}.zip"
             DMG_NAME="AppSync-${TAG}-darwin-${ARCH}.dmg"
@@ -165,9 +168,11 @@ jobs:
 
   publish-release:
     needs: [build-windows, build-macos]
-    if: ${{ !cancelled() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download all built artifacts
         uses: actions/download-artifact@v4
         with:
@@ -177,19 +182,29 @@ jobs:
       - name: Generate unified SHA256SUMS.txt & Release Body
         run: |
           cd dist
+          set -euo pipefail
+          prefix="AppSync-${{ github.ref_name }}"
+          for package in "$prefix-windows-amd64.exe" "$prefix"-darwin-{amd64,arm64}.{zip,dmg}; do
+            test -s "$package"
+          done
           sha256sum AppSync-* | tee SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
 
           cat > ../release_body.md <<'HEADER'
           ## AppSync ${{ github.ref_name }} (Windows & macOS)
 
-          零服务器、不收账号密码的跨设备软件清单同步工具，现已同时支持 **Windows 10/11 (x64)** 与 **macOS (Apple Silicon M1-M4 / Intel)**。
-
-          ### 下载说明
-          - **Windows (x64)**：`AppSync-${{ github.ref_name }}-windows-amd64.exe`（单文件绿色版，双击即用）
-          - **macOS Apple Silicon (M1 / M2 / M3 / M4)**：`AppSync-${{ github.ref_name }}-darwin-arm64.dmg`（或 `.zip`）
-          - **macOS Intel**：`AppSync-${{ github.ref_name }}-darwin-amd64.dmg`（或 `.zip`）
-
-          > **macOS 首次打开提示**：因当前未接入付费 Apple Developer 公证证书，若 macOS 提示“无法验证开发者”，在「系统设置 → 隐私与安全性」点击 **仍要打开**，或终端执行 `xattr -cr /Applications/AppSync.app` 即可。
+          ### 本次更新
+          HEADER
+          awk -v ver="${GITHUB_REF_NAME#v}" '
+            /^## / { includeVersion = ($2 == "[" ver "]"); next }
+            includeVersion { print }
+          ' ../CHANGELOG.md >> ../release_body.md
+          cat >> ../release_body.md <<'HEADER'
+          ### 使用说明
+          - Windows x64 下载 `windows-amd64.exe`。替换旧版时请先从托盘退出，保留原数据目录。
+          - macOS Apple Silicon 选择 `darwin-arm64.dmg`，Intel 选择 `darwin-amd64.dmg`。ZIP 供更新使用。应用使用临时签名，未通过 Apple 公证。
+          - 建议双方升级到同一版本。局域网双向刷新需双方开启共享，重启后需重新开启。公网配对通过 ntfy.sh 交换加密快照。
+          - 便携软件备份仅包含符合条件的程序文件。请另行备份配置和个人数据。安装结果以本机复扫为准。
 
           ### SHA-256 校验值（由 CI 自动计算，与 SHA256SUMS.txt 完全一致）
           ```text
@@ -202,7 +217,8 @@ jobs:
         with:
           name: AppSync ${{ github.ref_name }}
           body_path: release_body.md
-          generate_release_notes: true
+          fail_on_unmatched_files: true
+          make_latest: true
           files: |
             dist/AppSync-*
             dist/SHA256SUMS.txt

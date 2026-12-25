@@ -11,6 +11,20 @@ import (
 	"testing"
 )
 
+func TestIncompleteReleaseDoesNotOfferUpdate(t *testing.T) {
+	for _, digest := range []string{"", "not-a-hash"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"tag_name":"v0.4.0","assets":[{"name":"AppSync-v0.4.0-windows-amd64.exe","browser_download_url":"https://example.org/x","digest":"sha256:%s"}]}`, digest)
+		}))
+		m := NewManager()
+		m.apiBase = srv.URL
+		info, err := m.Check(context.Background(), "")
+		srv.Close()
+		if err == nil || info.HasUpdate || m.last != nil {
+			t.Fatal("offered unverified update")
+		}
+	}
+}
 func TestCompareSemVer(t *testing.T) {
 	cases := []struct {
 		a, b string
@@ -90,6 +104,11 @@ func TestCheckFallsBackToWebRedirectOnRateLimit403(t *testing.T) {
 		case "/c-mikey/appsync/releases/latest":
 			w.Header().Set("Location", srv.URL+"/c-mikey/appsync/releases/tag/v0.2.0")
 			w.WriteHeader(http.StatusFound)
+		case "/c-mikey/appsync/releases/download/v0.2.0/AppSync-v0.2.0-windows-amd64.exe":
+			if r.Method != http.MethodHead {
+				t.Errorf("unexpected download request")
+			}
+			w.Header().Set("Content-Length", "123")
 		case "/c-mikey/appsync/releases/download/v0.2.0/SHA256SUMS.txt":
 			fmt.Fprintf(w, "%s  AppSync-v0.2.0-windows-amd64.exe\n", wantHash)
 		default:
@@ -115,6 +134,15 @@ func TestCheckFallsBackToWebRedirectOnRateLimit403(t *testing.T) {
 	wantDL := srv.URL + "/c-mikey/appsync/releases/download/v0.2.0/AppSync-v0.2.0-windows-amd64.exe"
 	if info.DownloadURL != wantDL {
 		t.Fatalf("expected download URL %s, got %s", wantDL, info.DownloadURL)
+	}
+}
+
+func TestWebReleaseRequiresAvailableAsset(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	info := SelfUpdateInfo{HasUpdate: true, LatestVersion: "0.4.0", AssetName: releaseAssetName("v0.4.0"), DownloadURL: srv.URL, ExpectedSHA256: "f5ef30b96ba6883afb32352d67b0186dbf95d41699e1faa6b7b66cccea9d4dcc"}
+	if err := checkAssetURL(context.Background(), srv.Client(), info); err != errAssetPending {
+		t.Fatalf("missing asset did not block update: %v", err)
 	}
 }
 
@@ -150,7 +178,7 @@ func TestCheckFallsBackToDirectWhenProxyDead(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/repos/c-mikey/appsync/releases/latest" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"tag_name":"v0.2.4","name":"AppSync v0.2.4","html_url":"https://github.com/c-mikey/appsync/releases/tag/v0.2.4","assets":[]}`))
+			_, _ = w.Write([]byte(`{"tag_name":"v0.2.4","name":"AppSync v0.2.4","html_url":"https://github.com/c-mikey/appsync/releases/tag/v0.2.4","assets":[{"name":"AppSync-v0.2.4-windows-amd64.exe","browser_download_url":"https://example.org/file.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}`))
 			return
 		}
 		http.NotFound(w, r)

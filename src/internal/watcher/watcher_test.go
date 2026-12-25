@@ -25,6 +25,21 @@ func TestArchiveToPortableCorrelation(t *testing.T) {
 	}
 }
 
+func TestNoAssociationByTimeOrClipboard(t *testing.T) {
+	_, _, _, linked := matchRecentDownload([]recentDownloadMemo{{FileName: "other.zip", StemNorm: "other", SourceURL: "https://example.org", SeenAt: time.Now()}}, "myapp")
+	if linked != "" {
+		t.Fatal("associated unrelated recent download")
+	}
+	e := NewEngine(t.TempDir())
+	e.RecordEvent(CapturedEvent{Kind: EventCloudLinkCaptured, ID: "a", AppName: "myapp", SourceURL: "https://pan.baidu.com/s/link", ShareCode: "test"})
+	if url, _ := e.FindCapturedSourceForApp("myapp", ""); url != "" {
+		t.Fatal("clipboard linked automatically")
+	}
+	e.DismissEvent("a")
+	if len(e.events) != 0 {
+		t.Fatal("dismissed event retained")
+	}
+}
 func TestCloudShareParser(t *testing.T) {
 	cases := []struct {
 		text     string

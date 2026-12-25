@@ -5,6 +5,7 @@ package uninstaller
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
@@ -60,10 +62,10 @@ type UninstallPlan struct {
 
 // StandardUninstallResult 第一步标准卸载执行结果
 type StandardUninstallResult struct {
-	Success   bool   `json:"success"`
-	Message   string `json:"message"`
-	Skipped   bool   `json:"skipped"`
-	ExitCode  int    `json:"exitCode"`
+	Success  bool   `json:"success"`
+	Message  string `json:"message"`
+	Skipped  bool   `json:"skipped"`
+	ExitCode int    `json:"exitCode"`
 }
 
 // LeftoverScanResult 第二步深度残留扫描结果
@@ -246,11 +248,16 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, userPortableR
 		}
 		seenPath[k] = true
 		it.ID = fmt.Sprintf("lo_%d", len(items)+1)
+		it.PreSelected = false // 清理是用户逐项选择的独立操作
 		items = append(items, it)
 	}
 
 	// 1. 原安装目录（或绿色版软件本体目录）
-	if meta.RawInstallDir != "" && IsSafeDeletablePath(meta.RawInstallDir, protected) {
+	if meta.Manual && meta.RawExePath != "" && IsSafeDeletablePath(meta.RawExePath, protected) {
+		if st, err := os.Lstat(meta.RawExePath); err == nil && st.Mode().IsRegular() {
+			addItem(LeftoverItem{Kind: LeftoverFile, Path: meta.RawExePath, SizeBytes: st.Size(), Confidence: "medium", Reason: "手动收录的主程序，仅清理此文件"})
+		}
+	} else if !meta.Manual && meta.RawInstallDir != "" && IsSafeDeletablePath(meta.RawInstallDir, protected) {
 		if st, err := os.Stat(meta.RawInstallDir); err == nil && st.IsDir() {
 			reason := "卸载后仍残留的原安装目录"
 			if meta.InstallKind == model.InstallKindPortable {
@@ -341,7 +348,11 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, userPortableR
 	}
 
 	// 3. 关联的桌面 / 开始菜单 / 任务栏 .lnk 快捷方式
-	for _, lnk := range findMatchingShortcuts(ctx, meta.RawInstallDir, meta.RawExePath, appTokens) {
+	shortcutDir := meta.RawInstallDir
+	if meta.Manual {
+		shortcutDir = ""
+	}
+	for _, lnk := range findMatchingShortcuts(ctx, shortcutDir, meta.RawExePath, appTokens) {
 		var sz int64
 		if st, err := os.Stat(lnk); err == nil {
 			sz = st.Size()
@@ -511,29 +522,37 @@ func CleanLeftovers(ctx context.Context, backupRootDir, appName string, items []
 		if safeApp == "" {
 			safeApp = "app"
 		}
-		backupDir := filepath.Join(backupRootDir, ts+"_"+safeApp)
-		_ = os.MkdirAll(backupDir, 0o755)
-		res.RegBackupDir = backupDir
+		dirErr := os.MkdirAll(backupRootDir, 0700)
+		var backupDir string
+		if dirErr == nil {
+			backupDir, dirErr = os.MkdirTemp(backupRootDir, ts+"_"+safeApp+"-*")
+		}
 
 		for idx, it := range regItems {
 			// 自动导出备份
 			regFile := filepath.Join(backupDir, fmt.Sprintf("backup_%02d.reg", idx+1))
-			_ = runHidden(ctx, "reg", "export", it.Path, regFile, "/y")
+			backupErr := dirErr
+			if backupErr == nil {
+				if !IsSafeDeletableRegKey(it.Path) || (it.Kind == LeftoverRegValue && it.ValueName == "") {
+					backupErr = errors.New("不允许清理该注册表项")
+				} else {
+					backupErr = runHidden(ctx, "reg", "export", it.Path, regFile, "/y")
+					if backupErr == nil {
+						backupErr = verifyRegExport(regFile, it.Path)
+					}
+				}
+			}
+			if backupErr != nil {
+				res.FailedCount++
+				res.Details = append(res.Details, CleanItemResult{Path: it.Path, Message: "未能验证备份，保留原注册表项：" + backupErr.Error()})
+				continue
+			}
+			res.RegBackupDir = backupDir
 
 			var err error
 			if it.Kind == LeftoverRegValue && it.ValueName != "" {
 				err = runHidden(ctx, "reg", "delete", it.Path, "/v", it.ValueName, "/f")
 			} else {
-				// 安全校验：禁止删除顶级 Software 键
-				if !IsSafeDeletableRegKey(it.Path) {
-					res.FailedCount++
-					res.Details = append(res.Details, CleanItemResult{
-						Path:    it.Path,
-						Success: false,
-						Message: "被安全护栏拦截：禁止删除顶级注册表分支",
-					})
-					continue
-				}
 				err = runHidden(ctx, "reg", "delete", it.Path, "/f")
 			}
 
@@ -559,6 +578,34 @@ func CleanLeftovers(ctx context.Context, backupRootDir, appName string, items []
 }
 
 // --- 五重安全护栏核心校验函数 ---
+
+func verifyRegExport(path, key string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data := make([]byte, 8192)
+	n, err := f.Read(data)
+	if err != nil {
+		return err
+	}
+	if n < 4 || data[0] != 0xff || data[1] != 0xfe {
+		return errors.New("注册表导出文件无效")
+	}
+	units := make([]uint16, 0, n/2)
+	for i := 2; i+1 < n; i += 2 {
+		units = append(units, binary.LittleEndian.Uint16(data[i:i+2]))
+	}
+	text := strings.ToLower(string(utf16.Decode(units)))
+	key = strings.ToLower(key)
+	key = strings.Replace(key, "hkcu\\", "hkey_current_user\\", 1)
+	key = strings.Replace(key, "hklm\\", "hkey_local_machine\\", 1)
+	if !strings.HasPrefix(text, "windows registry editor version 5.00") || !strings.Contains(text, "\n["+key+"]") {
+		return errors.New("备份中缺少目标注册表项")
+	}
+	return nil
+}
 
 func buildProtectedRoots(userPortableRoots []string) []string {
 	raw := []string{
@@ -592,7 +639,7 @@ func buildProtectedRoots(userPortableRoots []string) []string {
 
 // IsSafeDeletablePath 硬性路径安全校验（防御任何误删系统目录或根目录的可能）
 func IsSafeDeletablePath(target string, protectedRoots []string) bool {
-	if strings.TrimSpace(target) == "" {
+	if strings.TrimSpace(target) == "" || !filepath.IsAbs(target) {
 		return false
 	}
 	cleaned := filepath.Clean(target)
