@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'none'">
+<style>
+  #root { display: grid; place-items: center; background: linear-gradient(125deg, #aecff6, #dce8f7 52%, #a8e7db); }
+  html.dark #root { background: linear-gradient(125deg, #395885, #192942 55%, #206562); }
+  #root > div { width: 880px; height: 600px; box-shadow: 0 14px 28px -9px #05142955; }
+  * { transition: none !important; animation: none !important; }
+</style>
+<div id="root"></div>
+<script>
+  const missing = location.search === "?missing";
+  localStorage.setItem("appsync_theme", missing ? "dark" : "light");
+  localStorage.setItem("appsync_guide_seen", "1");
+  const timer = setInterval(() => {
+    const buttons = Array.from(document.querySelectorAll("button"));
+    const tab = buttons.find(b => b.textContent.startsWith(missing ? "差异清单" : "本机软件"));
+    if (!tab || !document.body.innerText.includes("工作电脑")) return;
+    tab.click();
+    if (missing) {
+      const choices = document.querySelectorAll('input[type="checkbox"]');
+      if (choices.length !== 4) return;
+      for (const choice of [choices[0], choices[2]]) if (!choice.checked) choice.click();
+      if (!document.body.innerText.includes("安装所选 (2)")) return;
+    } else if (!document.body.innerText.includes("核对更新 1.16.2")) return;
+    clearInterval(timer);
+    document.documentElement.dataset.capture = "ready";
+  }, 100);
+</script>
+<script type="module" src="../src/main.tsx"></script>
+</html>

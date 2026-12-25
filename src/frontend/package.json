@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "docs:render": "node scripts/screenshots.mjs --render",
+    "docs:check": "node scripts/screenshots.mjs",
     "test": "node --experimental-strip-types --test tests/workflow.test.mjs",
     "preview": "vite preview"
   },

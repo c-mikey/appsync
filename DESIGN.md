@@ -3,8 +3,7 @@
 > Guided by [`pbakaus/impeccable`](https://github.com/pbakaus/impeccable) anti-AI-slop principles and Apple Human Interface Guidelines (Clarity · Deference · Depth).
 
 ## 1. First-Principles Mental Model
-AppSync is **not** a 5-tab enterprise admin panel.  
-In the user's mind, it is **two computers sharing a living shelf of software** — with invisible intelligence and effortless safety underneath.
+Keep two tasks separate. Which shared apps are missing here? What needs attention on this computer? Installed apps stay in the local inventory regardless of version.
 
 ## 2. Anti-AI-Slop Guardrails (Hard Bans)
 - **NO** 3-column generic SaaS dashboard skeleton.
@@ -13,29 +12,25 @@ In the user's mind, it is **two computers sharing a living shelf of software** �
 - **NO** status-chip soup (max 1 quiet semantic indicator per row; move secondary metadata into the Quick Look sheet).
 - **NO** nested cards inside cards with heavy borders.
 
-## 3. Spatial Architecture (Three Signature Elements)
-1. **Top Continuity Bridge Bar**: Centered translucent pill connecting `[ 本机 ] ⇄ [ 目标电脑 ▾ ]`, top-right live AI dot, theme switch, and settings trigger.
-2. **Airy Main Stage + Quick Look Popover**:
-   - Single unified segmented view (`双机同步` · `我的软件` · `动态记账`);
-   - List/Grid toggle for `我的软件` with real `.exe` squircle icons;
-   - Clicking any app opens a centered macOS **Quick Look** frosted glass card housing full provenance, cloud share link & extraction code copy, custom-source lock, private vault backup, and Geek deep uninstall.
-   - Installing or upgrading morphs the inline button into an Apple-style circular progress ring.
-3. **Bottom VisionOS Universal Glass Ornament**:
-   - Floating frosted-glass capsule at the bottom center;
-   - Unified omnibox: search apps (`Ctrl+K`), paste a pairing code (`8492-jade-fox` / `APPSYNC-LAN:...`) to pair instantly, or drop/pick an `.exe` to enroll — paired with quiet `配对码` and `同步` pills.
+## 3. Navigation and actions
+- **Window header** — AppSync brand and conditional client update button, device selector, help, appearance and settings. Device menus open above the list toolbar.
+- **Pinned toolbar** — Two views, `差异清单` and `本机软件`, share a search field. Ctrl/Cmd+K focuses search. Pasting a pairing code opens the pairing flow.
+- **差异清单** — Show the selected device, snapshot status and missing apps. Keep pairing, refresh and batch installation in the toolbar. Label each row with its available action. Confirm the installation method before starting. Distinguish a manual download from a verified installation.
+- **本机软件** — Keep filters, refresh and list/grid controls with the inventory. Put update review next to the installed version. Open details to inspect installation evidence, correct a download source or begin uninstalling. Manual enrollment and history are under 更多.
+- **Release imagery** — Use the [captured views](./README_EN.md) with sample data. The HTML mockups in `docs/` are historical explorations. See [capture instructions](./CONTRIBUTING.md).
 
 ## 4. Color Tokens (Dual Theme: Crisp Apple Light Default + Restrained Carbon Dark)
 - **Light Mode (Default)**:
   - Canvas: `#F5F5F7`
   - Elevated Surface: `#FFFFFF`
-  - Hairline Divider: `rgba(0, 0, 0, 0.06)`
+  - Hairline Divider: `rgba(0, 0, 0, 0.075)`
   - Primary Ink: `#1D1D1F` / Secondary Ink: `#6E6E73` / Muted: `#86868B`
   - Primary Action Accent: `#0071E3` (Apple Blue)
-  - Semantic Dots Only: Success `#34C759`, Warning/Update `#FF9500`, Destructive `#FF3B30`
+  - Semantic colors: Success `#248A3D`, Warning/Update `#B25000`, Destructive `#D70015`
 - **Dark Mode**:
   - Canvas: `#111113`
   - Elevated Surface: `#1C1C1F`
-  - Hairline Divider: `rgba(255, 255, 255, 0.08)`
+  - Hairline Divider: `rgba(255, 255, 255, 0.085)`
   - Primary Ink: `#F5F5F7` / Secondary Ink: `#A1A1A6` / Muted: `#6E6E73`
   - Primary Action Accent: `#0A84FF`
 

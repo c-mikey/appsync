@@ -20,6 +20,10 @@ jobs:
           cache: "npm"
           cache-dependency-path: src/frontend/package-lock.json
 
+      - name: Check README screenshots and release links
+        working-directory: src/frontend
+        run: npm run docs:check
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
