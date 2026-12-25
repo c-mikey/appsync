@@ -11,6 +11,13 @@ import (
 )
 
 func TestWindowsDiscoveryUsesPortableEvidence(t *testing.T) {
+	// Model a regular software directory, not the system's excluded Temp tree.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMP", cwd)
+	t.Setenv("TEMP", cwd)
 	root := t.TempDir()
 	configured, managed := filepath.Join(root, "Software"), filepath.Join(root, "portable-apps")
 	artifact := filepath.Join(configured, "A安装包", "v2aky_windows_4.1.8.exe")
@@ -45,6 +52,23 @@ func TestWindowsDiscoveryUsesPortableEvidence(t *testing.T) {
 	}
 	if app := byPath[windowsPathKey(unknown)]; app.DiscoverySource != "shortcut" || !app.FromDirectory {
 		t.Fatalf("discovery lost shortcut or directory evidence: %+v", app)
+	}
+}
+
+func TestManagedInventoryUnderDownloads(t *testing.T) {
+	for _, parent := range []string{"Downloads", "Temp"} {
+		base := filepath.Join(t.TempDir(), parent)
+		managed := filepath.Join(base, "AppSync", "data", "portable-apps")
+		app := filepath.Join(managed, "Sip", "Sip.exe")
+		loose := filepath.Join(base, "loose.exe")
+		for _, path := range []string{app, loose, filepath.Join(managed, "Temp", "unpacked.exe"), filepath.Join(managed, "A安装包", "other.exe")} {
+			writeDiscoveryFixture(t, path, "fixture")
+		}
+		writeDiscoveryFixture(t, filepath.Join(filepath.Dir(app), ".appsync-portable.json"), `{"entry":"Sip.exe"}`)
+		got, _ := windowsCandidates(nil, nil, nil, map[string]bool{loose: true}, []string{base}, []string{managed})
+		if len(got) != 1 || got[0].ExePath != app || got[0].InstallKind != model.InstallKindPortable {
+			t.Fatalf("unexpected inventory under %s: %+v", parent, got)
+		}
 	}
 }
 

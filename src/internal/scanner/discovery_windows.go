@@ -176,14 +176,24 @@ func isNonAppDirectory(path string) bool {
 	if isSystemPath(path) {
 		return true
 	}
-	for _, segment := range strings.Split(windowsPathKey(path), `\`) {
+	// The portable client may itself be running from Downloads. Its dedicated
+	// data directory is distinct from loose downloads and temporary installers.
+	key := windowsPathKey(path) + `\`
+	managedAt := strings.LastIndex(key, `\data\portable-apps\`)
+	offset := 0
+	for _, segment := range strings.Split(key, `\`) {
 		if strings.HasPrefix(segment, ".appsync-stage-") {
 			return true
 		}
 		switch normalizeKey(segment) {
-		case "temp", "downloads", "packagecache", "installer", "installers", "setupfiles", "installationmedia", "安装包", "a安装包", "软件安装包":
+		case "temp", "downloads":
+			if offset > managedAt {
+				return true
+			}
+		case "packagecache", "installer", "installers", "setupfiles", "installationmedia", "安装包", "a安装包", "软件安装包":
 			return true
 		}
+		offset += len(segment) + 1
 	}
 	return false
 }
