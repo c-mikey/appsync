@@ -549,9 +549,9 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 		return
 	}
 
-	// 4. 分离式延迟拉起新版 AppSync
-	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在自动重启...", info.LatestVersion))
-	if err := scheduleDetachedRelaunch(exePath); err != nil {
+	// 4. 分离式等待旧进程完全退出后再拉起新版 AppSync（传入旧 PID，确保旧窗口彻底关闭、单实例锁彻底释放后再打开新版，绝不出现新旧双窗口并存）
+	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启...", info.LatestVersion))
+	if err := scheduleDetachedRelaunch(exePath, os.Getpid()); err != nil {
 		cmd := exec.Command(exePath)
 		cmd.Dir = filepath.Dir(exePath)
 		if err2 := cmd.Start(); err2 != nil {
@@ -559,9 +559,12 @@ func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReady
 			return
 		}
 	}
-	time.Sleep(450 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 	if onReadyToQuit != nil {
-		onReadyToQuit()
+		go onReadyToQuit()
+		// 兜底硬退出：防止 Wails/WebView2 退出消息在托盘或弹窗阻塞导致旧窗口僵死不关
+		time.Sleep(1200 * time.Millisecond)
+		os.Exit(0)
 	} else {
 		os.Exit(0)
 	}
@@ -646,10 +649,14 @@ func (m *Manager) downloadUpdateFile(ctx context.Context, client *http.Client, i
 	return downloaded, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func scheduleDetachedRelaunch(exePath string) error {
+func scheduleDetachedRelaunch(exePath string, oldPID int) error {
 	safeExe := strings.ReplaceAll(exePath, "'", "''")
 	safeDir := strings.ReplaceAll(filepath.Dir(exePath), "'", "''")
-	ps := fmt.Sprintf("Start-Sleep -Milliseconds 1100; Start-Process -FilePath '%s' -WorkingDirectory '%s'", safeExe, safeDir)
+	// 轮询等待旧进程彻底退出（最多 8 秒），确保旧窗口、托盘图标与单实例互斥锁完全释放后再拉起新版
+	ps := fmt.Sprintf(
+		"$deadline=(Get-Date).AddSeconds(8); while((Get-Date) -lt $deadline){ if(-not (Get-Process -Id %d -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 150 }; Start-Sleep -Milliseconds 200; Start-Process -FilePath '%s' -WorkingDirectory '%s'",
+		oldPID, safeExe, safeDir,
+	)
 	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,

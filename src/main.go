@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/appsync-project/appsync/internal/config"
 	"github.com/appsync-project/appsync/internal/selfupdate"
@@ -89,7 +90,13 @@ func main() {
 	var realQuit atomic.Bool
 	service.RegisterQuitHandler(appSvc, func() {
 		realQuit.Store(true)
+		mainWindow.Hide()
+		mainWindow.Close()
 		app.Quit()
+		go func() {
+			time.Sleep(1000 * time.Millisecond)
+			os.Exit(0)
+		}()
 	})
 	mainWindow.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if !realQuit.Load() && appSvc.ShouldMinimizeToTray() {

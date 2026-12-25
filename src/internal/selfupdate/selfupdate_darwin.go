@@ -551,11 +551,13 @@ func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQ
 		return
 	}
 
-	m.setStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在重新打开...", info.LatestVersion))
-	_ = exec.Command("/bin/sh", "-c", `sleep 1; open -n "$1"`, "_", appBundle).Start()
-	time.Sleep(450 * time.Millisecond)
+	m.setStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启...", info.LatestVersion))
+	_ = exec.Command("/bin/sh", "-c", `pid="$1"; app="$2"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.15; i=$((i+1)); done; sleep 0.2; open -n "$app"`, "_", strconv.Itoa(os.Getpid()), appBundle).Start()
+	time.Sleep(250 * time.Millisecond)
 	if onReadyToQuit != nil {
-		onReadyToQuit()
+		go onReadyToQuit()
+		time.Sleep(1200 * time.Millisecond)
+		os.Exit(0)
 	} else {
 		os.Exit(0)
 	}
