@@ -20,5 +20,13 @@
 
 1. 对照实际操作更新中英文 README。配对、安装、更新或卸载行为变化时，同时核对架构、设计、路线图、安全说明和发布页使用说明。将本次变化写入 `CHANGELOG.md`，标题格式为 `## [版本号] - YYYY-MM-DD`，版本号不带 v。
 2. 首页版本徽章读取 GitHub 正式发布记录，下载链接始终指向 `releases/latest`。不要将 AppSync 版本号写进截图或首页正文。
-3. 两个主视图有改动时，在 `src/frontend` 执行 `npm ci` 和 `npm run docs:render`。使用 Windows 上的 Chrome 或 Edge（可设 `CHROME_PATH`），脚本用示例数据渲染实际前端，临时文件位于仓库内的 `.toolchain/docs-render`。检查选中数量、更新提示、截断和隐私，再一起提交 `docs/assets` 下的两张图和校验文件。
+3. 主视图或图标提取逻辑有改动时，按下方步骤重新采集。核对图标、版本、数量、图注与隐私，再一起提交 `docs/assets` 下的两张图和校验文件。
 4. 执行 `npm run docs:check`。CI 和发布流程都会检查截图、相关代码指纹和双语首页链接，打标签时还检查对应的变更记录。文案是否符合实际功能仍需人工核对。
+
+### 从实际扫描结果生成配图
+
+在安装了 Go、Node.js 和 Chrome 或 Edge 的 Windows 上运行。可用 `CHROME_PATH` 指定浏览器。
+
+1. 在仓库内的 `.toolchain/docs-render/portable-apps/` 准备可公开展示的便携程序，每款独立一个子目录。当前配图使用 Everything、Notepad++、Rufus、SumatraPDF 和 TCPView。请从各自官方渠道取得并核验签名，目录内不要放个人资料、快捷方式或链接。
+2. 在 `src/frontend` 执行 `npm ci` 和 `npm run docs:render`。脚本通过 Go 测试覆盖文件启动两个隔离实例，仅监听本机回环地址，关闭广播和后台收录。两端都进行真实扫描，交换前只保留指定 Windows 应用和测试目录中的软件。只有 B 包含额外的便携软件。
+3. 前端回放本次扫描、配对和对比结果。图标缺失、未加载或与记录不符时，停止生成并排查原因。不要手工填图标、改识别结果或虚构更新提示。临时清单、包和图标缓存均不提交。截图验证范围到勾选为止。

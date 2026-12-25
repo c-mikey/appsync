@@ -111,6 +111,7 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			URLInfo:              app.URLInfo,
 			InstallLocation:      app.InstallLocation,
 			ExePath:              exePath,
+			DisplayIcon:          app.DisplayIcon,
 			UninstallString:      app.UninstallString,
 			QuietUninstallString: app.QuietUninstallString,
 			RegKeyPath:           app.RegKeyPath,
@@ -128,6 +129,8 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			InstallKind:     model.InstallKindMSIX,
 			DiscoverySource: "msix",
 			MSIXFamily:      app.Family,
+			StartID:         app.StartID,
+			DisplayIcon:     app.Logo,
 			MSIXSignature:   app.SignatureKind,
 			UserAssistRuns:  app.UserAssistRuns,
 		})

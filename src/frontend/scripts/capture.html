@@ -10,20 +10,32 @@
 </style>
 <div id="root"></div>
 <script>
-  const missing = location.search === "?missing";
-  localStorage.setItem("appsync_theme", missing ? "dark" : "light");
+  localStorage.setItem("appsync_theme", location.search === "?missing" ? "dark" : "light");
   localStorage.setItem("appsync_guide_seen", "1");
+</script>
+<script type="module">
+  import snapshot from "appsync-capture";
+  const missing = location.search === "?missing";
+  const rows = missing ? snapshot.diff.items : snapshot.scan.manifest.apps;
   const timer = setInterval(() => {
     const buttons = Array.from(document.querySelectorAll("button"));
     const tab = buttons.find(b => b.textContent.startsWith(missing ? "差异清单" : "本机软件"));
-    if (!tab || !document.body.innerText.includes("工作电脑")) return;
+    if (!tab || !document.body.innerText.includes(snapshot.diff.remoteMachineName)) return;
     tab.click();
     if (missing) {
       const choices = document.querySelectorAll('input[type="checkbox"]');
-      if (choices.length !== 4) return;
-      for (const choice of [choices[0], choices[2]]) if (!choice.checked) choice.click();
+      if (choices.length < 2) return;
+      for (const choice of [choices[0], choices[1]]) if (!choice.checked) choice.click();
       if (!document.body.innerText.includes("安装所选 (2)")) return;
-    } else if (!document.body.innerText.includes("核对更新 1.16.2")) return;
+    } else if (!document.body.innerText.includes("刷新列表")) return;
+    const images = [...document.querySelectorAll("main img")];
+    if ([...document.querySelectorAll("main .truncate")].some(el => el.scrollWidth > el.clientWidth)) return;
+    if (!rows.length || rows.length !== images.length || !rows.every((row, i) => {
+      const img = images[i];
+      return img.alt === row.displayName && img.src === snapshot.icons[row.appId] &&
+        img.complete && img.naturalWidth >= 40 &&
+        img.getBoundingClientRect().bottom <= img.closest("main").getBoundingClientRect().bottom;
+    })) return;
     clearInterval(timer);
     document.documentElement.dataset.capture = "ready";
   }, 100);

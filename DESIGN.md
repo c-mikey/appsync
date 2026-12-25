@@ -17,7 +17,7 @@ Keep two tasks separate. Which shared apps are missing here? What needs attentio
 - **Pinned toolbar** — Two views, `差异清单` and `本机软件`, share a search field. Ctrl/Cmd+K focuses search. Pasting a pairing code opens the pairing flow.
 - **差异清单** — Show the selected device, snapshot status and missing apps. Keep pairing, refresh and batch installation in the toolbar. Label each row with its available action. Confirm the installation method before starting. Distinguish a manual download from a verified installation.
 - **本机软件** — Keep filters, refresh and list/grid controls with the inventory. Put update review next to the installed version. Open details to inspect installation evidence, correct a download source or begin uninstalling. Manual enrollment and history are under 更多.
-- **Release imagery** — Use the [captured views](./README_EN.md) with sample data. The HTML mockups in `docs/` are historical explorations. See [capture instructions](./CONTRIBUTING.md).
+- **Release imagery** — Use the [captured views](./README_EN.md) from real scans and a loopback exchange. Keep missing icons visible during diagnosis. Never substitute artwork or invented update offers. The HTML mockups in `docs/` are historical explorations. See [capture instructions](./CONTRIBUTING.md).
 
 ## 4. Color Tokens (Dual Theme: Crisp Apple Light Default + Restrained Carbon Dark)
 - **Light Mode (Default)**:

@@ -22,9 +22,9 @@
 
 </div>
 
-<img src="./docs/assets/missing.png" alt="差异清单中有五款本机未安装的软件，已勾选 Everything 和 ShareX" width="100%" />
+<img src="./docs/assets/missing.png" alt="差异清单列出五款便携软件，已勾选 Everything 和 Notepad++" width="100%" />
 
-*Windows 界面示例。工作电脑分享了 8 款软件，个人电脑已有 3 款，所以只列出剩下的 5 款。*
+*主分支实测。两个隔离的 AppSync 实例在同一台 Windows 电脑上通过回环连接配对。测试范围内，B 分享了 11 款软件，A 已有 6 款，差异清单只列出其余 5 款。图中尚未执行安装。*
 
 ## 从「差异清单」选装软件
 
@@ -34,9 +34,9 @@
 
 点击软件名称，可以分别查看原安装渠道、AppSync 核实过的安装记录和当前可用的下载来源。原渠道没有证据时显示「未记录」。
 
-<img src="./docs/assets/local.png" alt="本机软件列表中，Obsidian 的已安装版本旁显示核对更新按钮" width="100%" />
+<img src="./docs/assets/local.png" alt="本机软件列表展示六款 Windows 打包应用的图标、发布者和版本" width="100%" />
 
-*示例数据。Obsidian 已安装，有新版时可以直接在这一行核对更新。*
+*两张图均由当前前端回放实测结果生成。这里展示 A 扫描到的 6 款 Windows 应用。图标取自本机应用包或 Windows 开始菜单，差异清单的图标由 B 随清单传来。*
 
 - **更新**支持有可靠来源的 GitHub 项目和 Windows 上的 WinGet 软件。自定义版本可以锁定。AppSync 自身的更新在「设置」里检查。
 - **卸载**从软件详情进入。Windows 上如有可清理的残留，需逐项勾选。重要数据请先备份。

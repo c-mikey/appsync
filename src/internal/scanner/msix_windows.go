@@ -17,6 +17,8 @@ import (
 
 type msixPackage struct {
 	Name           string
+	StartID        string
+	Logo           string
 	Version        string
 	Publisher      string
 	Family         string
@@ -37,6 +39,7 @@ type msixPackageRecord struct {
 	DisplayName          string
 	PublisherDisplayName string
 	InstallLocation      string
+	Logos                map[string]string
 	SignatureKind        string
 	Status               string
 	Framework            bool
@@ -72,8 +75,17 @@ $packages = @(
   Get-AppxPackage -PackageTypeFilter Main | Sort-Object { [version]$_.Version } -Descending | ForEach-Object {
     if ($launchableFamilies.ContainsKey($_.PackageFamilyName)) {
       $properties = $null
+      $logos = @{}
       if (!$_.NonRemovable -and $_.SignatureKind -ne 'System') {
-        try { $properties = (Get-AppxPackageManifest -Package $_.PackageFullName).Package.Properties } catch {}
+        try {
+          $package = (Get-AppxPackageManifest -Package $_.PackageFullName).Package
+          $properties = $package.Properties
+          foreach ($app in $package.Applications.Application) {
+            if ($app.Id -and $app.VisualElements.Square44x44Logo) {
+              $logos[$app.Id.ToLowerInvariant()] = [string]$app.VisualElements.Square44x44Logo
+            }
+          }
+        } catch {}
       }
       [PSCustomObject]@{
         Name = $_.Name
@@ -83,6 +95,7 @@ $packages = @(
         DisplayName = [string]$properties.DisplayName
         PublisherDisplayName = [string]$properties.PublisherDisplayName
         InstallLocation = $_.InstallLocation
+        Logos = $logos
         SignatureKind = [string]$_.SignatureKind
         Status = [string]$_.Status
         Framework = $_.IsFramework
@@ -146,9 +159,16 @@ func (inventory msixInventory) launchablePackages(windowsDir string, userAssistR
 			continue
 		}
 		seen[family] = true
-		name, runs := packageStartNameAndRuns(pkg, startApps, userAssistRuns)
+		name, startID, runs := packageStartNameAndRuns(pkg, startApps, userAssistRuns)
+		_, appKey := parseMSIXAppID(startID)
+		var logo string
+		if rel := pkg.Logos[appKey]; filepath.IsLocal(rel) && strings.EqualFold(filepath.Ext(rel), ".png") {
+			logo = filepath.Join(pkg.InstallLocation, rel)
+		}
 		result = append(result, msixPackage{
+			Logo:           logo,
 			Name:           name,
+			StartID:        startID,
 			Version:        pkg.Version,
 			Publisher:      firstNonEmpty(msixDisplayText(pkg.PublisherDisplayName), extractSignerCN(pkg.Publisher)),
 			Family:         pkg.Family,
@@ -176,7 +196,7 @@ func (pkg msixPackageRecord) isUserApp(family, windowsDir string) bool {
 	return true
 }
 
-func packageStartNameAndRuns(pkg msixPackageRecord, apps []msixStartApp, userAssistRuns map[string]int) (string, int) {
+func packageStartNameAndRuns(pkg msixPackageRecord, apps []msixStartApp, userAssistRuns map[string]int) (string, string, int) {
 	manifestName := msixDisplayText(pkg.DisplayName)
 	var name, selectedID string
 	priority, runs := 0, 0
@@ -195,11 +215,11 @@ func packageStartNameAndRuns(pkg msixPackageRecord, apps []msixStartApp, userAss
 		case appKey == "app" || strings.EqualFold(appKey, pkg.Name):
 			startPriority = 2
 		}
-		if startPriority > priority || (startPriority == priority && id < selectedID) {
-			name, selectedID, priority = startName, id, startPriority
+		if startPriority > priority || (startPriority == priority && id < strings.ToLower(selectedID)) {
+			name, selectedID, priority = startName, strings.TrimSpace(app.AppID), startPriority
 		}
 	}
-	return firstNonEmpty(name, manifestName, pkg.Name), runs
+	return firstNonEmpty(name, manifestName, pkg.Name), selectedID, runs
 }
 
 func msixDisplayText(value string) string {

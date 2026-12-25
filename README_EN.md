@@ -24,7 +24,7 @@
 
 <img src="./docs/assets/missing.png" alt="Two of the five missing apps selected for installation in AppSync" width="100%" />
 
-*Sample data in the Windows interface. The other computer shared eight apps. Three are already installed, so only five appear here.*
+*Main branch test on Windows. Two isolated AppSync instances paired over loopback on one computer. Within the test scope, B shared 11 apps and A already had six. Five remain for selection. No installation has started.*
 
 ## Choose what to install
 
@@ -34,9 +34,9 @@
 
 **Local apps (本机软件)** lists installed software. Open an app to see its original installation channel, any verified AppSync installation record and the available download source. An unknown original channel stays unrecorded.
 
-<img src="./docs/assets/local.png" alt="Local apps with an Obsidian update available for review" width="100%" />
+<img src="./docs/assets/local.png" alt="Six Windows packaged apps with their icons, publishers and installed versions" width="100%" />
 
-*Sample data. The update appears next to the installed version of Obsidian.*
+*Both images replay recorded scan and pairing results in the current frontend. A found six Windows apps in the test scope. Their icons come from installed packages or the Start menu. The missing apps received their icons from B.*
 
 - **Updates** come from supported GitHub releases and, on Windows, WinGet. Lock a custom version to exclude it from updates. Check for AppSync itself in Settings.
 - **Uninstall** from the app details. On Windows, review any leftover files before selecting what to remove. Back up important data first.

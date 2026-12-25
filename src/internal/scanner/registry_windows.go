@@ -14,6 +14,7 @@ import (
 )
 
 type rawRegApp struct {
+	DisplayIcon          string
 	Name                 string
 	Version              string
 	Publisher            string
@@ -185,6 +186,7 @@ func scanUninstallRegistry() []rawRegApp {
 			}
 
 			apps = append(apps, rawRegApp{
+				DisplayIcon:          displayIcon,
 				Name:                 displayName,
 				Version:              version,
 				Publisher:            publisher,

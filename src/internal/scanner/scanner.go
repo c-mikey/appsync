@@ -18,6 +18,9 @@ import (
 
 // LocalAppMeta 仅存于本机内存的卸载元数据（绝不同步至 GitHub 清单）
 type LocalAppMeta struct {
+	DisplayIcon          string            `json:"-"`
+	StartID              string            `json:"-"`
+	PackageVersion       string            `json:"-"`
 	Manual               bool              `json:"manual,omitempty"`
 	ExeVersion           string            `json:"exeVersion,omitempty"`
 	AppID                string            `json:"appId"`
@@ -33,6 +36,8 @@ type LocalAppMeta struct {
 }
 
 type candidateApp struct {
+	DisplayIcon          string
+	StartID              string
 	Name                 string
 	Version              string
 	Publisher            string
@@ -208,6 +213,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		}
 
 		meta := LocalAppMeta{
+			DisplayIcon: c.DisplayIcon, StartID: c.StartID, PackageVersion: c.Version,
 			AppID: appID, DisplayName: displayName, Publisher: strings.TrimSpace(publisher),
 			InstallKind: c.InstallKind, RawInstallDir: installPath, RawExePath: c.ExePath, ExeVersion: NormalizeVersion(pe.ProductVersion),
 			UninstallString: c.UninstallString, QuietUninstallString: c.QuietUninstallString,
@@ -237,6 +243,9 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			winnerMeta, otherMeta = meta, prevMeta
 		}
 		winner.AppID, winnerMeta.AppID = dedupKey, dedupKey
+		if winnerMeta.DisplayIcon == "" {
+			winnerMeta.DisplayIcon = otherMeta.DisplayIcon
+		}
 		if winnerMeta.RawExePath == "" {
 			winnerMeta.RawExePath = otherMeta.RawExePath
 			winnerMeta.ExeVersion = otherMeta.ExeVersion

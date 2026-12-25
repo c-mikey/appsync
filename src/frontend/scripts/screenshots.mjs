@@ -13,7 +13,11 @@ const manifest = assets + "/screenshots.json";
 const inputs = [
   "src/main.tsx", "src/App.tsx", "src/components/AppIcon.tsx", "src/workflow.ts",
   "src/index.css", "src/assets/appicon.png", "vite.config.ts", "package-lock.json",
-  "scripts/sample.js", "scripts/capture.html", "scripts/screenshots.mjs",
+  "scripts/capture-api.js", "scripts/capture.html", "scripts/screenshots.mjs",
+  "../internal/scanner/icons_common.go", "../internal/scanner/icons_windows.go",
+  "../internal/scanner/msix_windows.go", "../internal/scanner/discovery_windows.go",
+  "../internal/scanner/registry_windows.go", "../internal/scanner/scanner.go",
+  "../../docs/capture/inventory_test.go", "../../docs/capture/loopback.go",
 ];
 
 function hash(paths) {
@@ -25,19 +29,36 @@ function hash(paths) {
   return digest.digest("hex");
 }
 
+function captureInventory() {
+  assert.equal(process.platform, "win32", "These screenshots require the Windows scanner");
+  assert(existsSync(resolve(work, "portable-apps")), "Prepare the portable apps described in CONTRIBUTING.md");
+  const overlay = resolve(work, "capture-overlay.json");
+  // Test-only files never become part of the installed app. Bind both peers to loopback.
+  writeFileSync(overlay, JSON.stringify({ Replace: {
+    [resolve("../internal/service/capture_test.go")]: resolve("../../docs/capture/inventory_test.go"),
+    [resolve("../internal/peer/capture_loopback.go")]: resolve("../../docs/capture/loopback.go"),
+  } }));
+  rmSync(resolve(work, "capture.json"), { force: true });
+  execFileSync("go", ["test", "-overlay", overlay, "./internal/service", "-run", "^TestCaptureInventory$", "-v", "-count=1"], {
+    cwd: resolve(".."), windowsHide: true, stdio: "inherit",
+    env: { ...process.env, CAPTURE_ROOT: work, TEMP: work, TMP: work },
+  });
+}
+
 async function render() {
   const { build } = await import("vite");
   const browser = [process.env.CHROME_PATH,
     "C:/Program Files/Google/Chrome/Application/chrome.exe",
     "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/chromium",
   ].find(path => path && existsSync(path));
   assert(browser, "Set CHROME_PATH to Chrome or Edge");
   mkdirSync(work, { recursive: true });
-  const fixture = resolve("scripts/sample.js");
+  captureInventory();
+  const fixture = resolve("scripts/capture-api.js");
   await build({
     base: "./",
     resolve: { alias: [
+      { find: "appsync-capture", replacement: resolve(work, "capture.json") },
       { find: /^\.\.?\/api$/, replacement: fixture },
       { find: "@wailsio/runtime", replacement: fixture },
     ] },
@@ -52,13 +73,12 @@ async function render() {
       "--allow-file-access-from-files", "--hide-scrollbars", "--window-size=960,680",
       "--force-device-scale-factor=2", "--virtual-time-budget=5000",
       "--user-data-dir=" + resolve(work, "profile"), url.href + "?" + page];
-    const capture = flag => execFileSync(browser, [flag, ...args], {
-      encoding: "utf8", windowsHide: true, timeout: 30000, stdio: ["ignore", "pipe", "pipe"],
-    });
-    assert.match(capture("--dump-dom").slice(0, 300), /data-capture="ready"/, page + " view did not load");
     const output = resolve(work, page + ".png");
     rmSync(output, { force: true });
-    capture("--screenshot=" + output);
+    const dom = execFileSync(browser, ["--dump-dom", "--screenshot=" + output, ...args], {
+      encoding: "utf8", windowsHide: true, timeout: 30000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.match(dom.slice(0, 300), /data-capture="ready"/, page + " view missing, truncated or missing scanned icons");
     const png = readFileSync(output);
     assert.equal(png.readUInt32BE(16), 1920);
     assert.equal(png.readUInt32BE(20), 1360);

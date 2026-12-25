@@ -9,6 +9,7 @@ func TestMSIXInventoryUsesRegisteredFamilyAndStartApps(t *testing.T) {
 	installed := msixPackageRecord{
 		Name: "Example.Editor", Family: family, Version: "2.10.0.0", Status: "Ok",
 		InstallLocation: `D:\WindowsApps\Example.Editor_2.10.0.0_x64__abcdefghijklm`,
+		Logos:           map[string]string{"app": `Assets\Editor.png`, "ahelper": `Assets\Helper.png`},
 		SignatureKind:   "Developer", DisplayName: "ms-resource:AppName", PublisherDisplayName: "示例公司",
 	}
 	older := installed
@@ -30,9 +31,14 @@ func TestMSIXInventoryUsesRegisteredFamilyAndStartApps(t *testing.T) {
 		"example.editor_zyxwvutsrqpon!app":     20,
 	}
 	got := inventory.launchablePackages(`C:\Windows`, runs)
-	want := msixPackage{Name: "示例编辑器", Family: family, Version: "2.10.0.0", Publisher: "示例公司", SignatureKind: "Developer", UserAssistRuns: 5}
+	want := msixPackage{Name: "示例编辑器", StartID: family + "!App", Family: family, Version: "2.10.0.0", Publisher: "示例公司", SignatureKind: "Developer", UserAssistRuns: 5,
+		Logo: installed.InstallLocation + `\Assets\Editor.png`}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("expected %+v, got %+v", want, got)
+	}
+	installed.Logos["app"] = `..\another-package\icon.png`
+	if inventory.launchablePackages(`C:\Windows`, runs)[0].Logo != "" {
+		t.Fatal("package icon must stay inside the matched installation")
 	}
 }
 

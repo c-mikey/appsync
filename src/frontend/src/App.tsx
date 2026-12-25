@@ -1701,7 +1701,8 @@ export default function App() {
                           )}
 
                           <span
-                            className="w-20 truncate text-right font-mono text-[11.5px]"
+                            className="w-[18ch] truncate text-right font-mono text-[11.5px]"
+                            title={app.version}
                             style={{ color: "var(--ink-muted)" }}
                           >
                             {app.version || "—"}
