@@ -165,6 +165,7 @@ jobs:
 
   publish-release:
     needs: [build-windows, build-macos]
+    if: ${{ !cancelled() && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all built artifacts
