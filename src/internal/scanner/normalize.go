@@ -128,3 +128,18 @@ func IsMachineUpdaterURL(raw string) bool {
 	}
 	return false
 }
+
+var crossPlatformUninstallerNameRe = regexp.MustCompile(`(?i)^(卸载|移除|删除|修复|uninstall\s+|remove\s+|repair\s+)|(卸载程序|仅用做移除|仅用于移除|driver\s*package\s*installer|\bdpinst\b)`)
+
+// IsFilteredNoiseEntry 跨平台判断某条目是否为卸载控件、驱动安装器或 AppSync 自身（用于在对比旧版远端快照时过滤脏条目）
+func IsFilteredNoiseEntry(displayName, exeName string) bool {
+	name := strings.TrimSpace(displayName)
+	exe := strings.ToLower(strings.TrimSpace(exeName))
+	if strings.EqualFold(name, "appsync") || exe == "appsync.exe" {
+		return true
+	}
+	if exe == "uninst.exe" || exe == "uninstall.exe" || strings.HasPrefix(exe, "unins0") || strings.HasPrefix(exe, "dpinst") {
+		return true
+	}
+	return crossPlatformUninstallerNameRe.MatchString(name)
+}

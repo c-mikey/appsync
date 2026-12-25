@@ -88,15 +88,24 @@ func main() {
 	mainWindow := app.Window.NewWithOptions(winOpts)
 
 	var realQuit atomic.Bool
+	// 原生系统托盘（使用定制 AppSync 专属高清图标，适配浅/深色任务栏与悬停提示）
+	tray := app.SystemTray.New()
+	tray.SetIcon(trayIconPNG)
+	tray.SetDarkModeIcon(trayIconPNG)
+	tray.SetLabel("AppSync")
+	tray.SetTooltip("AppSync · 后台同步运行中（点击打开主界面）")
+
 	service.RegisterQuitHandler(appSvc, func() {
 		realQuit.Store(true)
 		mainWindow.Hide()
-		mainWindow.Close()
-		app.Quit()
+		tray.Destroy()
 		go func() {
-			time.Sleep(1000 * time.Millisecond)
-			os.Exit(0)
+			mainWindow.Close()
+			app.Quit()
 		}()
+		// 无论 WebView2/Wails 事件循环是否阻塞，350ms 后强制结束旧进程，彻底杜绝旧窗口僵死不关
+		time.Sleep(350 * time.Millisecond)
+		os.Exit(0)
 	})
 	mainWindow.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if !realQuit.Load() && appSvc.ShouldMinimizeToTray() {
@@ -105,12 +114,6 @@ func main() {
 		}
 	})
 
-	// 原生系统托盘（使用定制 AppSync 专属高清图标，适配浅/深色任务栏与悬停提示）
-	tray := app.SystemTray.New()
-	tray.SetIcon(trayIconPNG)
-	tray.SetDarkModeIcon(trayIconPNG)
-	tray.SetLabel("AppSync")
-	tray.SetTooltip("AppSync · 后台同步运行中（点击打开主界面）")
 	showMain := func() {
 		mainWindow.Show()
 		mainWindow.Focus()

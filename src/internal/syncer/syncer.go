@@ -175,7 +175,7 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 
 	for i := range remote.Apps {
 		rApp := remote.Apps[i]
-		if rApp.UserState == model.StateIgnored {
+		if rApp.UserState == model.StateIgnored || scanner.IsFilteredNoiseEntry(rApp.DisplayName, rApp.ExeName) {
 			continue
 		}
 		lApp, ok := matchLocal(rApp)
@@ -222,10 +222,18 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 		}
 	}
 
+	hasAnyActuallyUsed := false
+	for _, a := range local.Apps {
+		if a.ActuallyUsed {
+			hasAnyActuallyUsed = true
+			break
+		}
+	}
 	for i := range local.Apps {
 		lApp := local.Apps[i]
 		ck := scanner.CanonicalAppKey(lApp.DisplayName)
-		if lApp.UserState == model.StateIgnored || remoteMatchedLocal[lApp.AppID] || (ck != "" && remoteMatchedLocal["canon:"+ck]) {
+		// 「本机独有」在真实扫描清单中仅展示真正在用的软件；而匹配远端软件时始终拿全部本机已装软件比对，杜绝 Tailscale 等后台软件被误判为「本机缺失」
+		if (hasAnyActuallyUsed && !lApp.ActuallyUsed) || lApp.UserState == model.StateIgnored || remoteMatchedLocal[lApp.AppID] || (ck != "" && remoteMatchedLocal["canon:"+ck]) {
 			continue
 		}
 		lCopy := lApp

@@ -108,8 +108,15 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	}
 
 	shortcutExeSet := make(map[string]bool, len(shortcuts))
+	shortcutByCanon := make(map[string]string, len(shortcuts))
 	for _, sc := range shortcuts {
-		shortcutExeSet[strings.ToLower(sc.TargetPath)] = true
+		lowTgt := strings.ToLower(sc.TargetPath)
+		shortcutExeSet[lowTgt] = true
+		if ck := CanonicalAppKey(sc.ShortcutName); ck != "" && sc.TargetPath != "" {
+			if _, exists := shortcutByCanon[ck]; !exists {
+				shortcutByCanon[ck] = sc.TargetPath
+			}
+		}
 	}
 
 	portableByDir := make(map[string]candidateApp)
@@ -172,13 +179,28 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 
 	candidates := make([]candidateApp, 0, len(regApps)+len(portableByDir))
 	for _, ra := range regApps {
+		exePath := ra.ExePath
+		installLoc := ra.InstallLocation
+		// 修复 WiX Burn 安装包（如 Tailscale / Python / Node.js）：注册表 DisplayIcon 指向 Package Cache 里的 setup.exe 且 InstallLocation 为空，
+		// 用开始菜单/桌面同名快捷方式纠正回真实主程序 exe 与真实安装目录！
+		if ck := CanonicalAppKey(ra.Name); ck != "" {
+			if scExe, ok := shortcutByCanon[ck]; ok && scExe != "" {
+				exeLowTmp := strings.ToLower(exePath)
+				if exePath == "" || strings.Contains(exeLowTmp, `\package cache\`) || strings.Contains(exeLowTmp, `\installer\`) {
+					exePath = scExe
+					if installLoc == "" {
+						installLoc = filepath.Dir(scExe)
+					}
+				}
+			}
+		}
 		candidates = append(candidates, candidateApp{
 			Name:                 ra.Name,
 			Version:              ra.Version,
 			Publisher:            ra.Publisher,
 			URLInfo:              ra.URLInfo,
-			InstallLocation:      ra.InstallLocation,
-			ExePath:              ra.ExePath,
+			InstallLocation:      installLoc,
+			ExePath:              exePath,
 			UninstallString:      ra.UninstallString,
 			QuietUninstallString: ra.QuietUninstallString,
 			RegKeyPath:           ra.RegKeyPath,
@@ -222,8 +244,13 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			continue
 		}
 
-		// 使用痕迹判断
+		// 使用痕迹判断（含按规范化名命中开始菜单/桌面快捷方式，确保 Tailscale 等托盘/服务类软件被正确计入常用）
 		hasShortcut := exeLow != "" && shortcutExeSet[exeLow]
+		if !hasShortcut {
+			if ck := CanonicalAppKey(c.Name); ck != "" && shortcutByCanon[ck] != "" {
+				hasShortcut = true
+			}
+		}
 		if !hasShortcut && c.InstallLocation != "" {
 			iloc := strings.ToLower(strings.TrimRight(c.InstallLocation, `\/`)) + `\`
 			for scExe := range shortcutExeSet {

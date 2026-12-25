@@ -13,7 +13,7 @@ var knownOfficialSources = map[string]knownSourceSpec{
 	"nodejs":            {WingetID: "OpenJS.NodeJS.LTS", HomepageURL: "https://nodejs.org/"},
 	"node":              {WingetID: "OpenJS.NodeJS.LTS", HomepageURL: "https://nodejs.org/"},
 	"winrar":            {WingetID: "RARLab.WinRAR", HomepageURL: "https://www.win-rar.com/"},
-	"tailscale":         {WingetID: "Tailscale.Tailscale", GitHubRepo: "tailscale/tailscale", HomepageURL: "https://tailscale.com/download"},
+	"tailscale":         {WingetID: "Tailscale.Tailscale", HomepageURL: "https://tailscale.com/download/windows"},
 	"git":               {WingetID: "Git.Git", GitHubRepo: "git-for-windows/git", HomepageURL: "https://git-scm.com/"},
 	"visualstudiocode":  {WingetID: "Microsoft.VisualStudioCode", HomepageURL: "https://code.visualstudio.com/"},
 	"vscode":            {WingetID: "Microsoft.VisualStudioCode", HomepageURL: "https://code.visualstudio.com/"},

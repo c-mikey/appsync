@@ -38,6 +38,7 @@ export function SelfUpdateModal({
     stage === "verifying" ||
     stage === "applying" ||
     stage === "restarting";
+  const allowClose = stage !== "downloading" && stage !== "verifying" && stage !== "applying";
   const hasUpdate = Boolean(info?.hasUpdate);
   const sizeMB =
     info?.assetSize && info.assetSize > 0
@@ -80,7 +81,7 @@ export function SelfUpdateModal({
               </p>
             </div>
           </div>
-          {!busy && (
+          {allowClose && (
             <button
               onClick={onClose}
               className="apple-press rounded-full p-1.5"

@@ -769,16 +769,9 @@ func (s *AppService) CompareWithMachine(remoteMachineID string) (*model.DiffResu
 			}
 		}
 	}
-	// 只对比本机「真用过」的软件
-	localFiltered := scan.Manifest
-	used := make([]model.AppEntry, 0, len(scan.Manifest.Apps))
-	for _, a := range scan.Manifest.Apps {
-		if a.ActuallyUsed {
-			used = append(used, a)
-		}
-	}
-	localFiltered.Apps = used
-	diff := syncer.CompareManifests(localFiltered, *remote)
+	// 关键：对比「远端软件是否在本机缺失」必须拿本机【全部已装软件】比对（包含 Tailscale / Node.js 等后台服务或命令行工具），
+	// 绝不能提前过滤掉 ActuallyUsed==false 的本机已装软件，否则会把本机明明已装的软件误判成「本机缺失」！
+	diff := syncer.CompareManifests(scan.Manifest, *remote)
 	return &diff, nil
 }
 
