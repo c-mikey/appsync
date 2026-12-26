@@ -113,6 +113,7 @@ export interface MachineManifest {
 export interface ScanResult {
   summary: ScanSummary;
   manifest: MachineManifest;
+  sharedAppIds: string[];
 }
 
 export interface PublicConfig {
@@ -250,6 +251,9 @@ export interface LeftoverItem {
 export interface UninstallPlan {
   appId: string;
   displayName: string;
+  confirmationId?: string;
+  version?: string;
+  installScope?: string;
   installKind: InstallKind;
   hasUninstaller: boolean;
   quietUninstaller?: boolean;
@@ -380,6 +384,8 @@ export interface InstallReviewItem {
   tag: string;
   prerelease?: boolean;
   manualUrl?: string;
+  alternative?: string;
+  downloadUrl?: string;
   file: string;
   digest: string;
   target: string;
@@ -396,6 +402,7 @@ export interface InstallReview {
 
 export interface InstallTask {
   appId: string;
+  verifiedAppId?: string;
   displayName: string;
   status: InstallTaskStatus;
   channel: string;
@@ -453,6 +460,7 @@ export interface WatcherStatus {
 }
 
 export interface UpdateInfo {
+  failed?: boolean;
   appId: string;
   displayName: string;
   currentVersion: string;

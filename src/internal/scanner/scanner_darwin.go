@@ -270,12 +270,21 @@ func readMacInfoPlist(plistPath string) map[string]any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, "plutil", "-convert", "json", "-o", "-", plistPath).Output()
+	raw, err := exec.CommandContext(ctx, "/usr/bin/plutil", "-convert", "json", "-o", "-", plistPath).Output()
 	if err != nil {
 		return out
 	}
 	_ = json.Unmarshal(raw, &out)
 	return out
+}
+
+// Verify the current bundle, even if an older scan used the same path.
+func MatchesMacBundle(meta LocalAppMeta) bool {
+	p := readMacInfoPlist(filepath.Join(meta.RawInstallDir, "Contents", "Info.plist"))
+	exe := firstString(p, "CFBundleExecutable")
+	return meta.MSIXFamily != "" && firstString(p, "CFBundleIdentifier") == meta.MSIXFamily &&
+		exe != "" && exe == filepath.Base(meta.RawExePath) &&
+		firstString(p, "CFBundleShortVersionString", "CFBundleVersion") == meta.ExeVersion
 }
 
 func firstString(m map[string]any, keys ...string) string {

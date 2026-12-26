@@ -4,6 +4,7 @@ package uninstaller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
+	"golang.org/x/sys/unix"
 )
 
 type LeftoverKind string
@@ -35,17 +37,7 @@ type LeftoverItem struct {
 	Confidence  string       `json:"confidence"`
 	Reason      string       `json:"reason"`
 	PreSelected bool         `json:"preSelected"`
-}
-
-type UninstallPlan struct {
-	AppID           string            `json:"appId"`
-	DisplayName     string            `json:"displayName"`
-	InstallKind     model.InstallKind `json:"installKind"`
-	HasUninstaller  bool              `json:"hasUninstaller"`
-	UninstallCmd    string            `json:"uninstallCmd,omitempty"`
-	InstallDir      string            `json:"installDir,omitempty"`
-	MSIXFamily      string            `json:"msixFamily,omitempty"`
-	RecommendedFlow string            `json:"recommendedFlow"`
+	snapshot    targetSnapshot
 }
 
 type StandardUninstallResult struct {
@@ -79,15 +71,15 @@ type CleanResult struct {
 	Details      []CleanItemResult `json:"details"`
 }
 
-func BuildPlan(meta scanner.LocalAppMeta) UninstallPlan {
+func BuildPlan(meta scanner.LocalAppMeta, roots ...string) UninstallPlan {
 	plan := UninstallPlan{
 		AppID:           meta.AppID,
 		DisplayName:     meta.DisplayName,
 		InstallKind:     meta.InstallKind,
 		RecommendedFlow: "unavailable",
 	}
-	if CanScanLeftovers(meta) {
-		plan.HasUninstaller = meta.RawInstallDir != ""
+	if validMacBundle(meta, roots) {
+		plan.HasUninstaller = true
 		plan.InstallDir, plan.MSIXFamily = meta.RawInstallDir, meta.MSIXFamily
 		plan.RecommendedFlow = "standard_then_scan"
 	}
@@ -95,27 +87,54 @@ func BuildPlan(meta scanner.LocalAppMeta) UninstallPlan {
 }
 
 func CanScanLeftovers(meta scanner.LocalAppMeta) bool {
+	if meta.Manual {
+		return false
+	}
 	switch meta.InstallKind {
-	case model.InstallKindInstaller, model.InstallKindPortable, model.InstallKindMSIX, model.InstallKindPkgManager:
+	case model.InstallKindInstaller, model.InstallKindPortable, model.InstallKindMSIX:
 		return true
 	}
 	return false
 }
 
-// RunStandardUninstall 在 macOS 上将 .app 主程序安全移入废纸篓（随时可从废纸篓放回）
-func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) StandardUninstallResult {
-	if !CanScanLeftovers(meta) {
-		return StandardUninstallResult{Message: "尚未确认软件的安装方式，无法执行卸载"}
+type UninstallTarget struct {
+	bundle, entry os.FileInfo
+}
+
+func SameUninstallMetadata(a, b scanner.LocalAppMeta) bool { return a.ExeVersion == b.ExeVersion }
+
+func CaptureUninstallTarget(_ context.Context, meta scanner.LocalAppMeta, plan *UninstallPlan, roots ...string) (UninstallTarget, error) {
+	if !validMacBundle(meta, roots) {
+		return UninstallTarget{}, errChangedInstallation
 	}
-	appPath := strings.TrimSpace(meta.RawInstallDir)
-	if appPath == "" {
-		return StandardUninstallResult{Success: true, Skipped: true, Message: "未找到主程序路径，已直接进入残留扫描"}
+	bundle, bundleErr := plainMacItem(meta.RawInstallDir)
+	entry, entryErr := plainMacItem(meta.RawExePath)
+	if bundleErr != nil || entryErr != nil {
+		return UninstallTarget{}, errChangedInstallation
 	}
-	if !strings.HasSuffix(strings.ToLower(filepath.Clean(appPath)), ".app") {
+	plan.Version = meta.ExeVersion
+	return UninstallTarget{bundle: bundle, entry: entry}, nil
+}
+
+func (UninstallTarget) MatchesPortable(scanner.LocalAppMeta, string, []string) bool { return false }
+
+// RunStandardUninstall moves the confirmed bundle to the macOS Trash.
+func (target UninstallTarget) RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta, roots ...string) StandardUninstallResult {
+	if !validMacBundle(meta, roots) {
 		return StandardUninstallResult{Message: "未能确认应用程序包路径，操作已停止"}
 	}
-	if err := moveToMacTrash(ctx, appPath); err != nil {
+	if err := checkMacBundleStopped(ctx, meta); err != nil {
+		return StandardUninstallResult{ExitCode: 1, Message: err.Error()}
+	}
+	current, err := CaptureUninstallTarget(ctx, meta, &UninstallPlan{}, roots...)
+	if err != nil || !os.SameFile(target.bundle, current.bundle) || !sameExecutable(target.entry, current.entry) {
+		return StandardUninstallResult{Message: errChangedInstallation.Error()}
+	}
+	if err := moveToMacTrash(ctx, meta.RawInstallDir); err != nil {
 		return StandardUninstallResult{Success: false, ExitCode: 1, Message: "移入废纸篓失败：" + err.Error()}
+	}
+	if err := VerifyRemoved(meta); err != nil {
+		return StandardUninstallResult{ExitCode: 1, Message: err.Error()}
 	}
 	return StandardUninstallResult{
 		Success: true,
@@ -123,13 +142,94 @@ func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) Standa
 	}
 }
 
+func checkMacBundleStopped(ctx context.Context, meta scanner.LocalAppMeta) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "/bin/ps", "-axww", "-o", "comm=").Output()
+	if err != nil {
+		return errors.New("无法复核应用是否已经退出")
+	}
+	bundlePrefix := strings.ToLower(meta.RawInstallDir) + "/"
+	for _, line := range strings.Split(string(output), "\n") {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), bundlePrefix) {
+			return errors.New("请退出应用及其辅助程序后重试")
+		}
+	}
+	return nil
+}
+
+func macBundlePath(meta scanner.LocalAppMeta) bool {
+	return CanScanLeftovers(meta) && filepath.IsAbs(meta.RawInstallDir) && filepath.Clean(meta.RawInstallDir) == meta.RawInstallDir &&
+		strings.EqualFold(filepath.Ext(meta.RawInstallDir), ".app") &&
+		filepath.Base(meta.RawExePath) != "." && filepath.Dir(meta.RawExePath) == filepath.Join(meta.RawInstallDir, "Contents", "MacOS")
+}
+
+func validMacBundle(meta scanner.LocalAppMeta, roots []string) bool {
+	if !macBundlePath(meta) || strings.EqualFold(filepath.Base(meta.RawInstallDir), "AppSync.app") {
+		return false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	parent := filepath.Dir(meta.RawInstallDir)
+	for _, systemDir := range []string{"/System", "/Library", "/usr", "/bin", "/sbin", "/etc", "/var", "/dev", "/private/etc"} {
+		if strings.EqualFold(parent, systemDir) || strings.HasPrefix(strings.ToLower(parent), strings.ToLower(systemDir)+"/") {
+			return false
+		}
+	}
+	if parent == "/" || parent == home || strings.HasPrefix(parent, filepath.Join(home, ".Trash")+"/") || parent == filepath.Join(home, ".Trash") {
+		return false
+	}
+	app, appErr := plainMacItem(meta.RawInstallDir)
+	exe, exeErr := plainMacItem(meta.RawExePath)
+	plist, plistErr := plainMacItem(filepath.Join(meta.RawInstallDir, "Contents", "Info.plist"))
+	if appErr != nil || !app.IsDir() || exeErr != nil || !exe.Mode().IsRegular() ||
+		plistErr != nil || !plist.Mode().IsRegular() || !scanner.MatchesMacBundle(meta) {
+		return false
+	}
+	if running, err := os.Executable(); err == nil && strings.HasPrefix(strings.ToLower(running), strings.ToLower(meta.RawInstallDir)+"/") {
+		return false
+	}
+	for _, root := range append([]string{"/Applications", filepath.Join(home, "Applications")}, roots...) {
+		if filepath.IsAbs(root) && parent == filepath.Clean(root) {
+			return true
+		}
+	}
+	return false
+}
+
+func VerifyRemoved(meta scanner.LocalAppMeta) error {
+	if !macBundlePath(meta) {
+		return errors.New("无法确认原应用程序包路径")
+	}
+	if _, err := os.Lstat(meta.RawInstallDir); !os.IsNotExist(err) {
+		return errors.New("应用程序包仍存在或无法复核，请检查后重试")
+	}
+	return nil
+}
+
+// macOS portable applications use the standard bundle removal flow.
+func ManagedPortableDir(scanner.LocalAppMeta, string, []string) string { return "" }
+
+func ScanManagedPortable(meta scanner.LocalAppMeta, _ string, _ []string) LeftoverScanResult {
+	return LeftoverScanResult{AppID: meta.AppID, DisplayName: meta.DisplayName, Items: []LeftoverItem{}}
+}
+
+func VerifyPortableReady(scanner.LocalAppMeta, string, []string) error {
+	return errors.New("请先将应用程序包移入废纸篓")
+}
+
 // ScanLeftovers 深度检索 ~/Library 下的 Application Support、Caches、Preferences、Logs、Containers 等残留
 func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) LeftoverScanResult {
-	if !CanScanLeftovers(meta) {
+	if VerifyRemoved(meta) != nil {
 		return LeftoverScanResult{AppID: meta.AppID, DisplayName: meta.DisplayName, ScannedAt: model.NowRFC3339(), Items: []LeftoverItem{}}
 	}
 	start := time.Now()
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return LeftoverScanResult{AppID: meta.AppID, DisplayName: meta.DisplayName, ScannedAt: model.NowRFC3339(), Items: []LeftoverItem{}}
+	}
 	lib := filepath.Join(home, "Library")
 
 	bundleID := strings.ToLower(strings.TrimSpace(meta.MSIXFamily))
@@ -148,7 +248,7 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 		{filepath.Join(lib, "LaunchAgents"), "开机自启配置"},
 	}
 
-	var items []LeftoverItem
+	items := make([]LeftoverItem, 0)
 	var totalBytes int64
 	seq := 0
 
@@ -161,18 +261,22 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 			nameLow := strings.ToLower(e.Name())
 			matched := false
 			conf := "medium"
-			if bundleID != "" && len(bundleID) >= 6 && strings.Contains(nameLow, bundleID) {
+			if bundleID != "" && len(bundleID) >= 6 && (nameLow == bundleID || nameLow == bundleID+".plist" || nameLow == bundleID+".savedstate") {
 				matched = true
 				conf = "high"
-			} else if len(appToken) >= 4 && (nameLow == appToken || nameLow == appToken+".plist" || strings.HasPrefix(nameLow, appToken+".")) {
+			} else if len(appToken) >= 4 && (nameLow == appToken || nameLow == appToken+".plist") {
 				matched = true
-				conf = "high"
 			}
 			if !matched {
 				continue
 			}
 			full := filepath.Join(base.dir, e.Name())
-			if !isSafeMacDeleteTarget(full, home) {
+			info, err := plainMacItem(full)
+			if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) || !isSafeMacDeleteTarget(full, home) {
+				continue
+			}
+			snapshot, ok := fileTargetSnapshot(full, info)
+			if !ok {
 				continue
 			}
 			sz := calcPathSize(full)
@@ -189,6 +293,7 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 				Confidence:  conf,
 				Reason:      base.reason,
 				PreSelected: false,
+				snapshot:    snapshot,
 			})
 			totalBytes += sz
 		}
@@ -206,16 +311,25 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 }
 
 // CleanLeftovers 将选中的 macOS 残留项安全移入 ~/.Trash（绝不执行不可逆 rm -rf）
-func CleanLeftovers(ctx context.Context, backupRoot, appName string, items []LeftoverItem, _ []string) CleanResult {
+func CleanLeftovers(ctx context.Context, backupRoot, appName string, items []LeftoverItem, _ []string, verify func(LeftoverItem) error) CleanResult {
 	home, _ := os.UserHomeDir()
 	res := CleanResult{}
 	for _, it := range items {
-		if !isSafeMacDeleteTarget(it.Path, home) {
+		err := verify(it)
+		if err == nil {
+			info, infoErr := plainMacItem(it.Path)
+			if infoErr != nil || !isSafeMacDeleteTarget(it.Path, home) {
+				err = errChangedTarget
+			} else if snapshot, ok := fileTargetSnapshot(it.Path, info); !ok || !it.snapshot.matches(snapshot) {
+				err = errChangedTarget
+			}
+		}
+		if err != nil {
 			res.FailedCount++
 			res.Details = append(res.Details, CleanItemResult{
 				Path:    it.Path,
 				Success: false,
-				Message: "已被安全护栏拦截（系统关键目录不可删除）",
+				Message: err.Error(),
 			})
 			continue
 		}
@@ -240,44 +354,70 @@ func CleanLeftovers(ctx context.Context, backupRoot, appName string, items []Lef
 }
 
 func isSafeMacDeleteTarget(p, home string) bool {
-	clean := filepath.Clean(strings.TrimSpace(p))
-	if clean == "" || clean == "/" || clean == home {
+	if home == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return false
 	}
-	for _, forbidden := range []string{"/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/Library/Apple", "/Applications"} {
-		if strings.EqualFold(clean, forbidden) {
-			return false
+	for _, subdir := range []string{"Application Support", "Caches", "Preferences", "Logs", "Saved Application State", "Containers", "LaunchAgents"} {
+		if filepath.Dir(p) == filepath.Join(home, "Library", subdir) {
+			return true
 		}
 	}
-	if strings.HasPrefix(clean, "/System/") || strings.HasPrefix(clean, "/usr/") {
-		return false
+	return false
+}
+
+func plainMacItem(path string) (os.FileInfo, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, errChangedTarget
 	}
-	return strings.HasPrefix(clean, filepath.Join(home, "Library")+string(filepath.Separator)) ||
-		(strings.HasPrefix(clean, "/Applications/") && strings.HasSuffix(strings.ToLower(clean), ".app")) ||
-		(strings.HasPrefix(clean, filepath.Join(home, "Applications")+"/") && strings.HasSuffix(strings.ToLower(clean), ".app"))
+	if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path {
+		return nil, errChangedTarget
+	}
+	info, err := os.Lstat(path)
+	if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
+		return nil, errChangedTarget
+	}
+	return info, nil
 }
 
 func moveToMacTrash(ctx context.Context, targetPath string) error {
-	if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-		return nil
+	before, err := plainMacItem(targetPath)
+	if err != nil {
+		return err
 	}
+	const script = `on run argv
+  set targetPath to item 1 of argv
+  tell application "Finder" to delete (POSIX file targetPath as alias)
+end run`
 	// 优先调用 Finder AppleScript 移入废纸篓（支持 Finder 一键「放回原处」）
-	escaped := strings.ReplaceAll(targetPath, `"`, `\"`)
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "osascript", "-e", fmt.Sprintf(`tell application "Finder" to delete POSIX file "%s"`, escaped))
+	cmd := exec.CommandContext(cctx, "/usr/bin/osascript", "-e", script, targetPath)
 	if err := cmd.Run(); err == nil {
-		return nil
+		if _, err := os.Lstat(targetPath); os.IsNotExist(err) {
+			return nil
+		}
+		return errors.New("无法确认原位置的文件已移除")
 	}
-	// 回退直接重命名到 ~/.Trash
+	if err := cctx.Err(); err != nil {
+		return err
+	}
+	current, err := plainMacItem(targetPath)
+	if err != nil || !os.SameFile(before, current) {
+		return errChangedTarget
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
 	}
 	trashDir := filepath.Join(home, ".Trash")
-	_ = os.MkdirAll(trashDir, 0o700)
-	dest := filepath.Join(trashDir, fmt.Sprintf("%s-%d", filepath.Base(targetPath), time.Now().Unix()))
-	return os.Rename(targetPath, dest)
+	if err := os.Mkdir(trashDir, 0o700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	if trash, err := plainMacItem(trashDir); err != nil || !trash.IsDir() {
+		return errors.New("无法确认废纸篓路径")
+	}
+	dest := filepath.Join(trashDir, fmt.Sprintf("%s-%d", filepath.Base(targetPath), time.Now().UnixNano()))
+	return unix.RenamexNp(targetPath, dest, unix.RENAME_EXCL)
 }
 
 func calcPathSize(p string) int64 {

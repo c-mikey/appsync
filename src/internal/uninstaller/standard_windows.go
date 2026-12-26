@@ -31,9 +31,12 @@ func preferredUninstallCommand(meta scanner.LocalAppMeta) (command string, quiet
 
 // RunStandardUninstall runs the registered uninstaller, waits for its result,
 // then checks the recorded installation before offering post-uninstall cleanup.
-func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) StandardUninstallResult {
+func (target UninstallTarget) RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta, _ ...string) StandardUninstallResult {
+	if meta.Manual {
+		return StandardUninstallResult{ExitCode: -1, Message: "手动添加的入口没有独立卸载方案"}
+	}
 	if meta.InstallKind == model.InstallKindMSIX {
-		return runMSIXUninstall(ctx, meta.MSIXFamily)
+		return runMSIXUninstall(ctx, meta.MSIXFamily, target.msix)
 	}
 	if meta.InstallKind != model.InstallKindInstaller && meta.InstallKind != model.InstallKindPortable {
 		return StandardUninstallResult{ExitCode: -1, Message: "尚未确认软件的安装方式，无法执行卸载"}
@@ -41,25 +44,22 @@ func RunStandardUninstall(ctx context.Context, meta scanner.LocalAppMeta) Standa
 	if !CanScanLeftovers(meta) {
 		return StandardUninstallResult{ExitCode: -1, Message: "此软件的卸载受 Windows 保护"}
 	}
-	raw, quiet := preferredUninstallCommand(meta)
+	raw, _ := preferredUninstallCommand(meta)
 	if raw == "" {
 		return StandardUninstallResult{Skipped: true, ExitCode: -1, Message: "此软件没有登记标准卸载程序"}
-	}
-	if !uninstallRegistrationMatches(meta.RegKeyPath, raw, quiet) {
-		return StandardUninstallResult{ExitCode: -1, Message: "软件的卸载登记已变化或无法读取，请刷新清单后重试"}
 	}
 	systemDir, err := windows.GetSystemDirectory()
 	if err != nil {
 		return StandardUninstallResult{ExitCode: -1, Message: "无法定位 Windows 系统目录"}
 	}
-	exe, args, err := resolveUninstallCommand(raw, meta.RawInstallDir, systemDir)
-	if err != nil {
-		return StandardUninstallResult{ExitCode: -1, Message: err.Error()}
+	current, err := captureWin32Target(meta, systemDir)
+	if err != nil || !target.sameWin32(current) {
+		return StandardUninstallResult{ExitCode: -1, Message: errChangedInstallation.Error()}
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	launch, err := executeRegisteredUninstaller(runCtx, systemDir, exe, args)
+	launch, err := executeRegisteredUninstaller(runCtx, systemDir, target.exe, target.args)
 	if runCtx.Err() != nil {
 		return StandardUninstallResult{ExitCode: -1, Message: "等待卸载程序结束时已中断，程序可能仍在运行，请检查后刷新清单"}
 	}
@@ -213,33 +213,20 @@ func openUninstallRegistration(path string) (registry.Key, error) {
 	return registry.OpenKey(root, name, registry.QUERY_VALUE)
 }
 
-func uninstallRegistrationMatches(path, command string, quiet bool) bool {
-	key, err := openUninstallRegistration(path)
-	if err != nil {
-		return false
-	}
-	defer key.Close()
-	if protectedUninstallRegistration(key) {
-		return false
-	}
-	value := "UninstallString"
-	if quiet {
-		// Refresh first if an interactive option was added since discovery.
-		interactive, _, readErr := key.GetStringValue(value)
-		if (readErr != nil && !errors.Is(readErr, registry.ErrNotExist)) || strings.TrimSpace(interactive) != "" {
-			return false
-		}
-		value = "QuietUninstallString"
-	}
-	current, _, err := key.GetStringValue(value)
-	return err == nil && strings.TrimSpace(current) == command
-}
-
 func protectedUninstallRegistration(key registry.Key) bool {
 	for _, name := range []string{"NoRemove", "SystemComponent"} {
 		if value, _, err := key.GetIntegerValue(name); err == nil && value != 0 {
 			return true
 		}
+	}
+	parent, _, _ := key.GetStringValue("ParentKeyName")
+	if strings.TrimSpace(parent) != "" {
+		return true
+	}
+	releaseType, _, _ := key.GetStringValue("ReleaseType")
+	switch strings.ToLower(strings.TrimSpace(releaseType)) {
+	case "update", "security update", "hotfix":
+		return true
 	}
 	return false
 }

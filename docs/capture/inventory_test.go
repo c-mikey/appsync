@@ -55,8 +55,7 @@ func TestCaptureInventory(t *testing.T) {
 			}
 		}
 		scan.Manifest.Apps = keep
-		scan.Summary.TotalFound = len(keep)
-		scan.Summary.ActuallyUsed = len(usedManifest(scan.Manifest).Apps)
+		recomputeSummary(scan)
 		if len(keep) == 0 {
 			t.Fatal("No applications in the capture scope")
 		}
@@ -72,6 +71,9 @@ func TestCaptureInventory(t *testing.T) {
 	defer b.StopLANShare()
 	got, err := a.ConnectByLANPeer([]string{"127.0.0.1"}, state.Port, state.LANPin)
 	check(err)
+	if got.AppCount != len(b.lastScan.SharedAppIDs) {
+		t.Fatal("The sharing preview differs from the received inventory")
+	}
 	if got.AppCount != got.IconCount {
 		t.Fatalf("received %d icons for %d apps", got.IconCount, got.AppCount)
 	}
@@ -84,7 +86,7 @@ func TestCaptureInventory(t *testing.T) {
 		t.Fatal("Unexpected scan overlap")
 	}
 	for _, it := range diff.Items {
-		if icons[it.AppID] == "" || it.InstallChannel != "lan_peer" || it.InstallBlockedReason != "" {
+		if icons[peerIconKey(got.MachineID, it.AppID)] == "" || it.InstallChannel != "lan_peer" || it.InstallBlockedReason != "" {
 			t.Fatal("Missing peer icon or portable transfer unavailable")
 		}
 	}
@@ -95,9 +97,24 @@ func TestCaptureInventory(t *testing.T) {
 	}
 	t.Logf("loopback: received %d apps and %d icons, %d local apps, %d differences", got.AppCount, got.IconCount, len(scan.Manifest.Apps), diff.MissingCount)
 	publicScan := model.ScanResult{Manifest: syncer.ShareableManifest(scan.Manifest)}
+	publicScan.Summary.ScannedAt = scan.Summary.ScannedAt
+	recomputeSummary(&publicScan)
+	// Only the headless, read-only replay uses these two confirmation screens.
+	// There is no installation or removal method in its API.
+	removal, err := a.GetUninstallPlan(scan.Manifest.Apps[0].AppID)
+	check(err)
+	if removal.RecommendedFlow != "msix_only" {
+		t.Fatal("expected packaged app removal review")
+	}
+	review, err := a.PrepareInstall(got.MachineID, []string{diff.Items[0].AppID}, "")
+	check(err)
+	if len(review.Items) != 1 || review.Items[0].Reason != "" {
+		t.Fatal("missing portable installation review")
+	}
+	review.ID = ""
 	list, err := a.ListSyncedMachines()
 	check(err)
-	data, err := json.Marshal(map[string]any{"scan": publicScan, "diff": diff, "icons": icons, "list": list})
+	data, err := json.Marshal(map[string]any{"scan": publicScan, "diff": diff, "icons": icons, "list": list, "removal": removal, "review": review})
 	check(err)
 	check(os.WriteFile(filepath.Join(output, "capture.json"), data, 0600))
 }

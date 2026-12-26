@@ -13,6 +13,15 @@ export const api = {
     return snapshot.diff;
   },
   getAppIcons: async () => snapshot.icons,
+  getUninstallPlan: async id => {
+    if (id !== snapshot.removal.appId) throw Error("Missing recorded removal plan");
+    return snapshot.removal;
+  },
+  prepareInstall: async (machine, ids) => {
+    if (machine !== snapshot.diff.remoteMachineId || ids.length !== 1 || ids[0] !== snapshot.review.items[0].appId)
+      throw Error("Missing recorded installation review");
+    return snapshot.review;
+  },
   probeAIProviders: async () => [],
   getAPIPresets: async () => [],
   consumePendingEnrollPath: async () => "",

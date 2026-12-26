@@ -2,13 +2,91 @@ package scanner
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 )
+
+const (
+	iconDataPrefix = "data:image/png;base64,"
+	maxIconPNGSize = 2 << 20
+	maxIconSide    = 512
+)
+
+// IsUsableAppIcon validates images loaded from disk or received from a peer.
+func IsUsableAppIcon(dataURL string) bool {
+	raw := decodeIconDataURL(dataURL)
+	return len(raw) > 0 && usableIconPNG(raw)
+}
+
+func decodeIconDataURL(dataURL string) []byte {
+	payload, ok := strings.CutPrefix(dataURL, iconDataPrefix)
+	if !ok || len(payload) > base64.StdEncoding.EncodedLen(maxIconPNGSize) {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func decodeVisibleIconPNG(raw []byte) image.Image {
+	if len(raw) > maxIconPNGSize {
+		return nil
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width > maxIconSide || cfg.Height > maxIconSide {
+		return nil
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	bounds := img.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			if _, _, _, alpha := img.At(x, y).RGBA(); alpha > 0x2000 {
+				return img
+			}
+		}
+	}
+	return nil
+}
+
+func usableIconPNG(raw []byte) bool {
+	img := decodeVisibleIconPNG(raw)
+	return img != nil && !isLegacyGenericIcon(img)
+}
+
+// AppSync 0.5.1 could render the system's generic executable icon as an app icon.
+// Compare exact decoded pixels from the Windows audit at the old cache and
+// transfer sizes, independent of PNG encoding. Visually similar artwork stays valid.
+func isLegacyGenericIcon(img image.Image) bool {
+	bounds := img.Bounds()
+	if bounds.Dx() != bounds.Dy() || (bounds.Dx() != 48 && bounds.Dx() != 96) {
+		return false
+	}
+	pixels := image.NewRGBA(bounds)
+	draw.Draw(pixels, bounds, img, bounds.Min, draw.Src)
+	digest := sha256.Sum256(pixels.Pix)
+	switch hex.EncodeToString(digest[:]) {
+	case "1c10ad3c12b34ffcb96a648a432574f16a8d1afb32bbd80a74786140ffb702b2", // Windows audit, 96 px
+		"a7d4ae48e1d2d40a1026d997e3389de8569026830840ff7b3915a54ae696d477", // Windows audit, 48 px
+		"c9fadf11c8c3a13ba706d7da940c21c70c48e5bc2a79d57e47dc1e54ab3b5147": // Existing peer snapshot, 48 px
+		return true
+	default:
+		return false
+	}
+}
 
 // normalizeAppIconPNG 裁掉图标内部多余的透明边距，并区分两类图标：
 // 1) 满幅圆角/方块图标：100% 铺满 96x96 画布；
@@ -181,30 +259,29 @@ func CompactIconsForTransfer(icons map[string]string, targetSize int, maxIcons i
 		targetSize = 48
 	}
 	out := make(map[string]string, len(icons))
-	count := 0
-	for appID, dataURL := range icons {
-		if maxIcons > 0 && count >= maxIcons {
+	// Leave room for metadata within the peer's 20 MiB decoded payload.
+	// A map's random iteration order must not change the missing icons.
+	remaining := 12 << 20
+	for _, appID := range slices.Sorted(maps.Keys(icons)) {
+		if remaining <= 0 || maxIcons > 0 && len(out) >= maxIcons {
 			break
 		}
-		if compact := resizePNGDataURL(dataURL, targetSize); compact != "" {
+		if compact := resizePNGDataURL(icons[appID], targetSize); compact != "" {
+			cost := len(appID) + len(compact) + 6
+			if cost > remaining {
+				continue
+			}
 			out[appID] = compact
-			count++
+			remaining -= cost
 		}
 	}
 	return out
 }
 
 func resizePNGDataURL(dataURL string, outSize int) string {
-	const prefix = "data:image/png;base64,"
-	if !strings.HasPrefix(dataURL, prefix) {
-		return ""
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, prefix))
-	if err != nil || len(raw) < 32 {
-		return ""
-	}
-	src, err := png.Decode(bytes.NewReader(raw))
-	if err != nil {
+	raw := decodeIconDataURL(dataURL)
+	src := decodeVisibleIconPNG(raw)
+	if src == nil || isLegacyGenericIcon(src) {
 		return ""
 	}
 	b := src.Bounds()
@@ -237,5 +314,5 @@ func resizePNGDataURL(dataURL string, outSize int) string {
 	if buf.Len() >= len(raw) {
 		return dataURL
 	}
-	return prefix + base64.StdEncoding.EncodeToString(buf.Bytes())
+	return iconDataPrefix + base64.StdEncoding.EncodeToString(buf.Bytes())
 }

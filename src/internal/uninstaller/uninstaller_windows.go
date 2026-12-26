@@ -46,19 +46,7 @@ type LeftoverItem struct {
 	Confidence  string       `json:"confidence"`  // high | medium
 	Reason      string       `json:"reason"`      // 命中说明，方便用户复核
 	PreSelected bool         `json:"preSelected"` // Windows 清理项目由用户勾选
-}
-
-// UninstallPlan 前端打开卸载弹窗时展示的概要信息
-type UninstallPlan struct {
-	AppID            string            `json:"appId"`
-	DisplayName      string            `json:"displayName"`
-	InstallKind      model.InstallKind `json:"installKind"`
-	HasUninstaller   bool              `json:"hasUninstaller"`
-	UninstallCmd     string            `json:"uninstallCmd,omitempty"`
-	QuietUninstaller bool              `json:"quietUninstaller,omitempty"`
-	InstallDir       string            `json:"installDir,omitempty"`
-	MSIXFamily       string            `json:"msixFamily,omitempty"`
-	RecommendedFlow  string            `json:"recommendedFlow"`
+	snapshot    targetSnapshot
 }
 
 // StandardUninstallResult 第一步标准卸载执行结果
@@ -114,12 +102,15 @@ var forbiddenGenericTokens = map[string]bool{
 }
 
 // BuildPlan 生成卸载弹窗初始方案
-func BuildPlan(meta scanner.LocalAppMeta) UninstallPlan {
+func BuildPlan(meta scanner.LocalAppMeta, roots ...string) UninstallPlan {
 	plan := UninstallPlan{
 		AppID:           meta.AppID,
 		DisplayName:     meta.DisplayName,
 		InstallKind:     meta.InstallKind,
 		RecommendedFlow: "unavailable",
+	}
+	if meta.Manual {
+		return plan
 	}
 	switch {
 	case meta.InstallKind == model.InstallKindMSIX:
@@ -129,11 +120,15 @@ func BuildPlan(meta scanner.LocalAppMeta) UninstallPlan {
 			plan.RecommendedFlow = "msix_only"
 		}
 	case CanScanLeftovers(meta):
-		plan.UninstallCmd, plan.QuietUninstaller = preferredUninstallCommand(meta)
-		plan.HasUninstaller = plan.UninstallCmd != ""
-		plan.InstallDir = meta.RawInstallDir
-		plan.RecommendedFlow = "standard_then_scan"
-		if !plan.HasUninstaller && meta.InstallKind == model.InstallKindPortable {
+		command, quiet := preferredUninstallCommand(meta)
+		_, _, registered := uninstallRegistrationParts(meta.RegKeyPath)
+		if command != "" && registered {
+			plan.UninstallCmd, plan.QuietUninstaller = command, quiet
+			plan.HasUninstaller = true
+			plan.InstallDir = meta.RawInstallDir
+			plan.RecommendedFlow = "standard_then_scan"
+		} else if len(roots) > 0 && ManagedPortableDir(meta, roots[0], roots) != "" {
+			plan.InstallDir = meta.RawInstallDir
 			plan.RecommendedFlow = "portable_direct_scan"
 		}
 	}
@@ -141,6 +136,9 @@ func BuildPlan(meta scanner.LocalAppMeta) UninstallPlan {
 }
 
 func CanScanLeftovers(meta scanner.LocalAppMeta) bool {
+	if meta.Manual {
+		return false
+	}
 	switch meta.InstallKind {
 	case model.InstallKindInstaller, model.InstallKindPortable:
 		if key, err := openUninstallRegistration(meta.RegKeyPath); err == nil {
@@ -154,7 +152,7 @@ func CanScanLeftovers(meta scanner.LocalAppMeta) bool {
 
 // ScanLeftovers 第二步：Geek Uninstaller 风格深度残留扫描（文件目录 + AppData + 快捷方式 + 注册表）
 func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, userPortableRoots []string) LeftoverScanResult {
-	if !CanScanLeftovers(meta) {
+	if VerifyRemoved(meta) != nil {
 		return LeftoverScanResult{AppID: meta.AppID, DisplayName: meta.DisplayName, ScannedAt: model.NowRFC3339(), Items: []LeftoverItem{}}
 	}
 	start := time.Now()
@@ -167,6 +165,14 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, userPortableR
 		if seenPath[k] {
 			return
 		}
+		if it.Kind == LeftoverDir && hasWindowsExecutable(it.Path) {
+			return
+		}
+		var ok bool
+		it.snapshot, ok = captureCleanupTarget(it, protected)
+		if !ok {
+			return
+		}
 		seenPath[k] = true
 		it.ID = fmt.Sprintf("lo_%d", len(items)+1)
 		it.PreSelected = false // 清理是用户逐项选择的独立操作
@@ -174,16 +180,11 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, userPortableR
 	}
 
 	ownedDir := leftoverInstallDir(meta, protected)
+	if ownedDir != "" && hasWindowsExecutable(ownedDir) {
+		ownedDir = ""
+	}
 	if ownedDir != "" {
-		reason := "与软件名称匹配的安装目录，请核对目录中的内容"
-		if meta.InstallKind == model.InstallKindPortable {
-			reason = "便携软件目录，请核对目录中的内容"
-		}
-		addItem(LeftoverItem{Kind: LeftoverDir, Path: ownedDir, SizeBytes: calcDirSizeSafe(ownedDir, 2500), Confidence: "high", Reason: reason})
-	} else if strings.EqualFold(filepath.Ext(meta.RawExePath), ".exe") {
-		if st, ok := safeExistingItem(meta.RawExePath, LeftoverFile, protected); ok {
-			addItem(LeftoverItem{Kind: LeftoverFile, Path: filepath.Clean(meta.RawExePath), SizeBytes: st.Size(), Confidence: "high", Reason: "检测到的主程序文件"})
-		}
+		addItem(LeftoverItem{Kind: LeftoverDir, Path: ownedDir, SizeBytes: calcDirSizeSafe(ownedDir, 2500), Confidence: "high", Reason: "卸载后留下的安装目录，请核对目录中的内容"})
 	}
 
 	// 2. AppData / LocalAppData / ProgramData 中的精准同名或 <Publisher>\<AppName> 残留目录
@@ -275,18 +276,7 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, userPortableR
 		})
 	}
 
-	// 4. 注册表残留（卸载项 + HKCU/HKLM Software 同名项 + Run 开机自启项）
-	if key, err := openUninstallRegistration(meta.RegKeyPath); err == nil {
-		key.Close()
-		addItem(LeftoverItem{
-			Kind:        LeftoverRegKey,
-			Path:        meta.RegKeyPath,
-			Confidence:  "high",
-			Reason:      "残留的 Windows 卸载注册表登记项",
-			PreSelected: true,
-		})
-	}
-
+	// 4. 注册表残留（HKCU/HKLM Software 同名项 + Run 开机自启项）
 	for _, hive := range []struct {
 		key    registry.Key
 		prefix string
@@ -410,7 +400,7 @@ func startupMatchesApp(command, dir, exe string) bool {
 }
 
 // CleanLeftovers 第三步：安全可回滚清理（文件移入 Windows 回收站，注册表先导出 .reg 备份再删）
-func CleanLeftovers(ctx context.Context, backupRootDir, appName string, items []LeftoverItem, userPortableRoots []string) CleanResult {
+func CleanLeftovers(ctx context.Context, backupRootDir, appName string, items []LeftoverItem, userPortableRoots []string, verify func(LeftoverItem) error) CleanResult {
 	protected := buildProtectedRoots(userPortableRoots)
 	res := CleanResult{Details: make([]CleanItemResult, 0, len(items))}
 
@@ -426,16 +416,7 @@ func CleanLeftovers(ctx context.Context, backupRootDir, appName string, items []
 
 	// 1. 清理文件/目录/快捷方式（全部移入 Windows 回收站，绝不永久粉碎）
 	for _, it := range fileItems {
-		if _, ok := safeExistingItem(it.Path, it.Kind, protected); !ok {
-			res.FailedCount++
-			res.Details = append(res.Details, CleanItemResult{
-				Path:    it.Path,
-				Success: false,
-				Message: "目标已变化、位于受保护位置或经过链接，请重新核对",
-			})
-			continue
-		}
-		if err := moveToRecycleBin(ctx, it.Path); err != nil {
+		if err := moveToRecycleBin(ctx, it.Path, func() error { return verifyCleanupTarget(it, protected, verify) }); err != nil {
 			res.FailedCount++
 			res.Details = append(res.Details, CleanItemResult{
 				Path:    it.Path,
@@ -471,9 +452,8 @@ func CleanLeftovers(ctx context.Context, backupRootDir, appName string, items []
 			regFile := filepath.Join(backupDir, fmt.Sprintf("backup_%02d.reg", idx+1))
 			backupErr := dirErr
 			if backupErr == nil {
-				if !isSafeRegistryItem(it) {
-					backupErr = errors.New("不允许清理该注册表项")
-				} else {
+				backupErr = verifyCleanupTarget(it, protected, verify)
+				if backupErr == nil {
 					backupErr = runHidden(ctx, "reg", "export", it.Path, regFile, "/y")
 					if backupErr == nil {
 						backupErr = verifyRegExport(regFile, it.Path)
@@ -486,6 +466,11 @@ func CleanLeftovers(ctx context.Context, backupRootDir, appName string, items []
 				continue
 			}
 			res.RegBackupDir = backupDir
+			if err := verifyCleanupTarget(it, protected, verify); err != nil {
+				res.FailedCount++
+				res.Details = append(res.Details, CleanItemResult{Path: it.Path, Message: err.Error()})
+				continue
+			}
 
 			var err error
 			if it.Kind == LeftoverRegValue && it.ValueName != "" {

@@ -3,6 +3,7 @@
 package uninstaller
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"os/exec"
@@ -14,6 +15,93 @@ import (
 	"github.com/appsync-project/appsync/internal/scanner"
 	"golang.org/x/sys/windows"
 )
+
+func TestInstalledAndAuxiliaryEntriesHaveNoCleanupPlan(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "Example")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "Example.exe")
+	if err := os.WriteFile(exe, []byte("still installed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta := scanner.LocalAppMeta{InstallKind: model.InstallKindInstaller, DisplayName: "Example", RawInstallDir: dir, RawExePath: exe}
+	if plan := BuildPlan(meta); plan.RecommendedFlow != "unavailable" {
+		t.Fatalf("auxiliary entry without its own registration has an uninstall plan: %+v", plan)
+	}
+	if scan := ScanLeftovers(context.Background(), meta, nil); len(scan.Items) != 0 {
+		t.Fatalf("still installed program has cleanup candidates: %+v", scan.Items)
+	}
+}
+
+func TestManagedPortableCleanupRequiresDedicatedFolder(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "Example")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "Example.exe")
+	if err := os.WriteFile(exe, []byte("portable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta := scanner.LocalAppMeta{InstallKind: model.InstallKindPortable, RawInstallDir: dir, RawExePath: exe}
+	if plan := BuildPlan(meta, root); plan.RecommendedFlow != "portable_direct_scan" {
+		t.Fatalf("AppSync-managed portable app unavailable: %+v", plan)
+	}
+	res := ScanManagedPortable(meta, root, []string{root})
+	if len(res.Items) != 1 || res.Items[0].Path != dir || res.Items[0].PreSelected {
+		t.Fatalf("expected only the managed program directory: %+v", res.Items)
+	}
+	if err := VerifyPortableReady(meta, root, []string{root}); err != nil {
+		t.Fatal(err)
+	}
+	managed := t.TempDir()
+	if got := ManagedPortableDir(meta, managed, []string{root}); got != "" {
+		t.Fatalf("unmarked custom folder authorized: %s", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".appsync-portable.json"), []byte(`{"entry":"Example.exe"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ManagedPortableDir(meta, managed, []string{root}); got != dir {
+		t.Fatalf("dedicated marked folder unavailable: %s", got)
+	}
+	meta.Manual = true
+	if got := ManagedPortableDir(meta, root, []string{root}); got != "" {
+		t.Fatalf("manual shortcut accepted: %s", got)
+	}
+	meta.Manual = false
+	meta.RawInstallDir = root
+	if got := ManagedPortableDir(meta, root, []string{root}); got != "" {
+		t.Fatalf("portable root accepted as a program directory: %s", got)
+	}
+}
+
+func TestCleanupDetectsReplacementAtTheSamePath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Example.exe")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	item := LeftoverItem{ID: "fixture", Path: path, Kind: LeftoverFile}
+	before, ok := captureCleanupTarget(item, nil)
+	if !ok {
+		t.Fatal("original target was not captured")
+	}
+	if err := os.Rename(path, filepath.Join(dir, "original.exe")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := before.file.ModTime()
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	after, ok := captureCleanupTarget(item, nil)
+	if !ok || before.matches(after) {
+		t.Fatal("replacement executable reused the old target identity")
+	}
+}
 
 func TestVerifyRegExport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "backup.reg")

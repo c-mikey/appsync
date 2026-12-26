@@ -25,6 +25,7 @@ interface Props {
 }
 
 export function AppIcon({ name, iconDataUrl, size = "md" }: Props) {
+  const [failedIconUrl, setFailedIconUrl] = React.useState<string>();
   const dims =
     size === "lg"
       ? "h-12 w-12 rounded-[13px] text-base"
@@ -32,7 +33,7 @@ export function AppIcon({ name, iconDataUrl, size = "md" }: Props) {
       ? "h-8 w-8 rounded-[9px] text-xs"
       : "h-10 w-10 rounded-[10px] text-sm";
 
-  if (iconDataUrl) {
+  if (iconDataUrl && iconDataUrl !== failedIconUrl) {
     return (
       <div
         className={`flex shrink-0 items-center justify-center overflow-hidden ${dims}`}
@@ -42,20 +43,23 @@ export function AppIcon({ name, iconDataUrl, size = "md" }: Props) {
         }}
       >
         <img
+          key={iconDataUrl}
           src={iconDataUrl}
           alt={name}
           className="h-full w-full object-cover"
           draggable={false}
+          onError={() => setFailedIconUrl(iconDataUrl)}
         />
       </div>
     );
   }
 
-  const ch = (name.trim()[0] || "A").toUpperCase();
+  const ch = (Array.from(name.trim())[0] || "?").toUpperCase();
   const bg = MONOGRAM_PALETTE[hashString(name) % MONOGRAM_PALETTE.length];
 
   return (
     <div
+      title="未取得可用的程序图标，显示名称首字"
       className={`flex shrink-0 items-center justify-center font-semibold text-white select-none ${dims}`}
       style={{
         background: bg,

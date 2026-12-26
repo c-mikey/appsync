@@ -138,14 +138,18 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 		Items: make([]model.DiffItem, 0, len(local.Apps)+len(remote.Apps)),
 	}
 	localKeys := make([]identityKeys, len(local.Apps))
+	localAvailable := make([]bool, len(local.Apps))
 	hasUsedApps := false
 	for i, app := range local.Apps {
-		localKeys[i] = newIdentityKeys(app)
-		hasUsedApps = hasUsedApps || app.ActuallyUsed
+		if localAvailable[i] = hasInventoryEntry(app); localAvailable[i] {
+			localKeys[i] = newIdentityKeys(app)
+			hasUsedApps = hasUsedApps || app.ActuallyUsed
+		}
 	}
 	type match struct {
 		localIndex int
 		strength   int
+		rank       int
 		conflict   bool
 		candidates []int
 	}
@@ -153,7 +157,7 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 	claims := make(map[int][]int)
 	remoteIDs := make(map[string]int)
 	for i, app := range remote.Apps {
-		if app.UserState == model.StateIgnored || app.LocationUnavailable || scanner.IsFilteredNoiseEntry(app.DisplayName, app.ExeName) {
+		if app.UserState == model.StateIgnored || !hasInventoryEntry(app) {
 			matches[i].localIndex = -2
 			continue
 		}
@@ -162,20 +166,30 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 			remoteIDs[key.id]++
 		}
 		best := match{localIndex: -1}
-		for j, localApp := range local.Apps {
-			if localApp.LocationUnavailable {
+		for j, available := range localAvailable {
+			if !available {
+				continue
+			}
+			if app.ExeName != "" && local.Apps[j].ExeName == "" && localKeys[j].packageID == "" {
 				continue
 			}
 			strength, conflict := key.match(localKeys[j])
-			if strength == 0 || strength < best.strength {
+			if strength == 0 {
 				continue
 			}
-			if strength == best.strength {
+			rank := strength * 2
+			if !conflict {
+				rank++
+			}
+			if rank < best.rank {
+				continue
+			}
+			if rank == best.rank {
 				best.conflict = true
 				best.candidates = append(best.candidates, j)
 				continue
 			}
-			best = match{localIndex: j, strength: strength, conflict: conflict, candidates: []int{j}}
+			best = match{localIndex: j, strength: strength, rank: rank, conflict: conflict, candidates: []int{j}}
 		}
 		matches[i] = best
 		if best.localIndex >= 0 && !best.conflict {
@@ -261,7 +275,7 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 		result.Items = append(result.Items, item)
 	}
 	for i, app := range local.Apps {
-		if matched[i] || app.UserState == model.StateIgnored || app.LocationUnavailable || (hasUsedApps && !app.ActuallyUsed) {
+		if matched[i] || app.UserState == model.StateIgnored || !localAvailable[i] || (hasUsedApps && !app.ActuallyUsed) {
 			continue
 		}
 		result.Items = append(result.Items, model.DiffItem{
@@ -285,14 +299,30 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 }
 
 type identityKeys struct {
-	id, repo, winget, packageID, publisher, name, exe string
+	id, repo, winget, packageID, publisher, signer, name, exe string
+	legacySigner, product                                     string
+}
+
+func hasInventoryEntry(app model.AppEntry) bool {
+	return !app.LocationUnavailable && !scanner.IsRegistrationOnly(app) && !scanner.IsFilteredInventoryEntry(app)
 }
 
 func newIdentityKeys(app model.AppEntry) identityKeys {
 	key := identityKeys{
 		id: fold(app.AppID), repo: fold(app.Source.GitHubRepo), winget: fold(app.Source.WingetID),
-		packageID: fold(app.Source.MSIXFamily), publisher: fold(app.Publisher),
-		name: scanner.CanonicalAppKey(app.DisplayName), exe: nonGenericExeKey(app.ExeName),
+		packageID: fold(app.Source.MSIXFamily), publisher: scanner.NormalizePublisherKey(app.Publisher),
+		signer:  scanner.NormalizePublisherKey(app.SignerSubject),
+		product: scanner.NormalizePublisherKey(app.PEProductName),
+		name:    scanner.CanonicalAppKey(app.DisplayName), exe: nonGenericExeKey(app.ExeName),
+	}
+	// Releases through 0.5.1 truncated quoted certificate names at the
+	// first comma. Recognize only a standalone legal suffix, never an
+	// arbitrary shared prefix or a different company.
+	if base, suffix, ok := strings.Cut(app.SignerSubject, ","); ok {
+		switch scanner.NormalizePublisherKey(suffix) {
+		case "inc", "ltd", "llc":
+			key.legacySigner = scanner.NormalizePublisherKey(base)
+		}
 	}
 	if strings.HasPrefix(app.Source.ResolvedBy, "ai:") || strings.HasPrefix(app.Source.ResolvedBy, "ai_") {
 		if strings.HasPrefix(key.id, "gh.") || key.id == key.winget {
@@ -304,6 +334,9 @@ func newIdentityKeys(app model.AppEntry) identityKeys {
 }
 
 func SameStrongIdentity(a, b model.AppEntry) bool {
+	if !hasInventoryEntry(a) || !hasInventoryEntry(b) {
+		return false
+	}
 	strength, conflict := newIdentityKeys(a).match(newIdentityKeys(b))
 	return strength >= 3 && !conflict
 }
@@ -315,19 +348,22 @@ func fold(value string) string {
 func (a identityKeys) match(b identityKeys) (strength int, conflict bool) {
 	same := func(key, other string) bool { return key != "" && key == other }
 	different := func(key, other string) bool { return key != "" && other != "" && key != other }
-	conflict = different(a.repo, b.repo) || different(a.winget, b.winget) || different(a.packageID, b.packageID)
+	legacyMatch := same(a.publisher, b.publisher) && same(a.product, b.product) && same(a.exe, b.exe) &&
+		(same(a.legacySigner, b.signer) || same(b.legacySigner, a.signer))
+	conflict = different(a.repo, b.repo) || different(a.winget, b.winget) || different(a.packageID, b.packageID) ||
+		different(a.publisher, b.publisher) || (different(a.signer, b.signer) && !legacyMatch)
 	switch {
 	case same(a.repo, b.repo) || same(a.winget, b.winget) || same(a.packageID, b.packageID):
 		return 4, conflict
 	case same(a.id, b.id):
 		if strings.HasPrefix(a.id, "app.") || strings.HasPrefix(a.id, "portable.") {
-			return 2, conflict || different(a.publisher, b.publisher)
+			return 2, conflict
 		}
-		return 3, conflict || different(a.publisher, b.publisher)
+		return 3, conflict
 	case same(a.name, b.name):
-		return 2, conflict || (different(a.publisher, b.publisher) && !same(a.exe, b.exe))
+		return 2, conflict
 	case same(a.exe, b.exe):
-		return 1, conflict || different(a.publisher, b.publisher)
+		return 1, conflict
 	default:
 		return 0, false
 	}

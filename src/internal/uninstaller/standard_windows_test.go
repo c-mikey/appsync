@@ -50,7 +50,8 @@ func TestNormalizeMSIToUninstall(t *testing.T) {
 }
 
 func TestUninstallPlanQuietFallback(t *testing.T) {
-	meta := scanner.LocalAppMeta{InstallKind: model.InstallKindInstaller, QuietUninstallString: "quiet.exe /quiet"}
+	meta := scanner.LocalAppMeta{InstallKind: model.InstallKindInstaller, QuietUninstallString: "quiet.exe /quiet",
+		RegKeyPath: `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AppSync.Uninstall.Test`}
 	plan := BuildPlan(meta)
 	if !plan.HasUninstaller || !plan.QuietUninstaller || plan.UninstallCmd != meta.QuietUninstallString {
 		t.Fatalf("missing quiet-only plan: %+v", plan)
@@ -170,6 +171,10 @@ func TestWin32UninstallIsolatedRegistration(t *testing.T) {
 		RawExePath:  exe,
 		RegKeyPath:  `HKCU\` + name,
 	}
+	runFixture := func() StandardUninstallResult {
+		target, _ := captureWin32Target(meta, systemDir)
+		return target.RunStandardUninstall(ctx, meta)
+	}
 	meta.UninstallString = launcher + encodedFixturePowerShell("exit 1602")
 	if err := key.SetStringValue("UninstallString", meta.UninstallString); err != nil {
 		t.Fatal(err)
@@ -177,14 +182,14 @@ func TestWin32UninstallIsolatedRegistration(t *testing.T) {
 	if err := key.SetDWordValue("NoRemove", 1); err != nil {
 		t.Fatal(err)
 	}
-	blocked := RunStandardUninstall(ctx, meta)
+	blocked := runFixture()
 	if blocked.Success || blocked.Skipped || BuildPlan(meta).RecommendedFlow != "unavailable" {
 		t.Fatalf("Windows-protected fixture was offered for uninstall: %+v", blocked)
 	}
 	if err := key.DeleteValue("NoRemove"); err != nil {
 		t.Fatal(err)
 	}
-	canceled := RunStandardUninstall(ctx, meta)
+	canceled := runFixture()
 	if canceled.Success || !canceled.Skipped || canceled.ExitCode != 1602 {
 		t.Fatalf("fixture cancellation: %+v", canceled)
 	}
@@ -193,7 +198,7 @@ func TestWin32UninstallIsolatedRegistration(t *testing.T) {
 	if err := key.SetStringValue("UninstallString", meta.UninstallString); err != nil {
 		t.Fatal(err)
 	}
-	unverified := RunStandardUninstall(ctx, meta)
+	unverified := runFixture()
 	if unverified.Success || unverified.ExitCode != 0 ||
 		!strings.Contains(unverified.Message, "卸载登记仍存在") || !strings.Contains(unverified.Message, "主程序仍存在") {
 		t.Fatalf("fixture unverified exit: %+v", unverified)
@@ -210,7 +215,7 @@ exit 0
 	}
 	key.Close()
 	key = 0
-	removed := RunStandardUninstall(ctx, meta)
+	removed := runFixture()
 	if !removed.Success || removed.Skipped || removed.ExitCode != 0 {
 		t.Fatalf("fixture verified removal: %+v", removed)
 	}

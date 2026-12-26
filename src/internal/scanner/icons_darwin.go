@@ -7,6 +7,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,31 +28,34 @@ func ExtractAppIconsBatch(ctx context.Context, cacheDir string, metaMap map[stri
 		if bundleDir == "" || !strings.HasSuffix(strings.ToLower(bundleDir), ".app") {
 			continue
 		}
-		sum := sha1.Sum([]byte(strings.ToLower(bundleDir)))
-		iconFile := filepath.Join(cacheDir, "v2_mac_"+hex.EncodeToString(sum[:8])+".png")
-		if raw, err := os.ReadFile(iconFile); err == nil && len(raw) > 50 {
-			result[appID] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
+		icnsPath := findMacAppIconFile(bundleDir)
+		info, err := os.Stat(icnsPath)
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-
-		icnsPath := findMacAppIconFile(bundleDir)
-		if icnsPath == "" {
+		key := fmt.Sprintf("%s|%s|%s|%d|%d", icnsPath, meta.MSIXFamily, meta.ExeVersion, info.Size(), info.ModTime().UnixNano())
+		sum := sha1.Sum([]byte(key))
+		iconFile := filepath.Join(cacheDir, "v3_mac_"+hex.EncodeToString(sum[:8])+".png")
+		if raw, err := os.ReadFile(iconFile); err == nil && usableIconPNG(raw) {
+			result[appID] = iconDataPrefix + base64.StdEncoding.EncodeToString(raw)
 			continue
 		}
 		cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		cmd := exec.CommandContext(cctx, "sips", "-s", "format", "png", "-z", "128", "128", icnsPath, "--out", iconFile)
-		_ = cmd.Run()
+		err = cmd.Run()
 		cancel()
-
-		raw, err := os.ReadFile(iconFile)
-		if err != nil || len(raw) <= 50 {
+		if err != nil {
 			continue
 		}
-		if normalized, err := normalizeAppIconPNG(raw); err == nil && len(normalized) > 50 {
+		raw, err := os.ReadFile(iconFile)
+		if err != nil || !usableIconPNG(raw) {
+			continue
+		}
+		if normalized, err := normalizeAppIconPNG(raw); err == nil && usableIconPNG(normalized) {
 			_ = os.WriteFile(iconFile, normalized, 0o644)
 			raw = normalized
 		}
-		result[appID] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
+		result[appID] = iconDataPrefix + base64.StdEncoding.EncodeToString(raw)
 	}
 	return result
 }
@@ -63,6 +67,9 @@ func findMacAppIconFile(appBundle string) string {
 	for _, key := range []string{"CFBundleIconFile", "CFBundleIconName"} {
 		if name, ok := plist[key].(string); ok && strings.TrimSpace(name) != "" {
 			name = strings.TrimSpace(name)
+			if !filepath.IsLocal(name) {
+				continue
+			}
 			cands := []string{filepath.Join(resDir, name)}
 			if !strings.HasSuffix(strings.ToLower(name), ".icns") {
 				cands = append(cands, filepath.Join(resDir, name+".icns"))
@@ -74,15 +81,20 @@ func findMacAppIconFile(appBundle string) string {
 			}
 		}
 	}
-	// 2. 回退查找 Resources 目录下任意 .icns 文件
+	// Multiple unlabelled resources often include document icons. Do not
+	// substitute the alphabetically first one for the application's icon.
 	entries, err := os.ReadDir(resDir)
 	if err != nil {
 		return ""
 	}
+	var only string
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".icns") {
-			return filepath.Join(resDir, e.Name())
+			if only != "" {
+				return ""
+			}
+			only = filepath.Join(resDir, e.Name())
 		}
 	}
-	return ""
+	return only
 }

@@ -15,12 +15,45 @@
 </script>
 <script type="module">
   import snapshot from "appsync-capture";
-  const missing = location.search === "?missing";
+  const modal = ["?review", "?removal"].includes(location.search);
+  const missing = location.search === "?missing" || location.search === "?review";
+  let step = 0;
+  function reachable(el) {
+    if (!el || el.disabled) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && el.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2));
+  }
   const rows = missing ? snapshot.diff.items : snapshot.scan.manifest.apps;
   const timer = setInterval(() => {
     const buttons = Array.from(document.querySelectorAll("button"));
     const tab = buttons.find(b => b.textContent.startsWith(missing ? "差异清单" : "本机软件"));
     if (!tab || !document.body.innerText.includes(snapshot.diff.remoteMachineName)) return;
+    if (modal) {
+      if (step === 0) {tab.click(); step++; return;}
+      if (step === 1) {
+        const open = buttons.find(b => missing ? b.textContent === "核对安装" : b.getAttribute("aria-label") === "查看 " + snapshot.removal.displayName + " 详情");
+        if (reachable(open)) {open.click(); step++;}
+        return;
+      }
+      if (step === 2 && !missing) {
+        const open = buttons.find(b => b.textContent === "卸载应用");
+        if (reachable(open)) {open.click(); step++;}
+        return;
+      }
+      const dialog = document.querySelector("dialog:modal");
+      if (step === 4) {
+        if (dialog) return;
+        clearInterval(timer);
+        document.documentElement.dataset.capture = "ready";
+        return;
+      }
+      if (!dialog || !dialog.innerText.includes(missing ? "确认解压" : "Windows 将从当前账户卸载")) return;
+      const close = dialog.querySelector(missing ? '[aria-label="关闭"]' : '[aria-label="关闭卸载窗口"]');
+      if (!reachable(close)) return;
+      close.click();
+      step = 4;
+      return;
+    }
     tab.click();
     if (missing) {
       const choices = document.querySelectorAll('input[type="checkbox"]');
@@ -32,7 +65,8 @@
     if ([...document.querySelectorAll("main .truncate")].some(el => el.scrollWidth > el.clientWidth)) return;
     if (!rows.length || rows.length !== images.length || !rows.every((row, i) => {
       const img = images[i];
-      return img.alt === row.displayName && img.src === snapshot.icons[row.appId] &&
+      const key = missing ? "peer:" + snapshot.diff.remoteMachineId + ":" + row.appId : row.appId;
+      return img.alt === row.displayName && img.src === snapshot.icons[key] &&
         img.complete && img.naturalWidth >= 40 &&
         img.getBoundingClientRect().bottom <= img.closest("main").getBoundingClientRect().bottom;
     })) return;

@@ -410,6 +410,11 @@ export class ScanResult {
     "summary": ScanSummary;
     "manifest": MachineManifest;
 
+    /**
+     * 本机预览，按实际配对清单生成，不随清单传输
+     */
+    "sharedAppIds": string[];
+
     /** Creates a new ScanResult instance. */
     constructor($$source: Partial<ScanResult> = {}) {
         if (!("summary" in $$source)) {
@@ -417,6 +422,9 @@ export class ScanResult {
         }
         if (!("manifest" in $$source)) {
             this["manifest"] = (new MachineManifest());
+        }
+        if (!("sharedAppIds" in $$source)) {
+            this["sharedAppIds"] = [];
         }
 
         Object.assign(this, $$source);
@@ -428,12 +436,16 @@ export class ScanResult {
     static createFrom($$source: any = {}): ScanResult {
         const $$createField0_0 = $$createType10;
         const $$createField1_0 = $$createType11;
+        const $$createField2_0 = $$createType1;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("summary" in $$parsedSource) {
             $$parsedSource["summary"] = $$createField0_0($$parsedSource["summary"]);
         }
         if ("manifest" in $$parsedSource) {
             $$parsedSource["manifest"] = $$createField1_0($$parsedSource["manifest"]);
+        }
+        if ("sharedAppIds" in $$parsedSource) {
+            $$parsedSource["sharedAppIds"] = $$createField2_0($$parsedSource["sharedAppIds"]);
         }
         return new ScanResult($$parsedSource as Partial<ScanResult>);
     }

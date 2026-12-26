@@ -62,6 +62,7 @@ func TestMSIXRemovalUsesVerifiedSingleCurrentUserTarget(t *testing.T) {
 	target := fixture(family, main, false)
 	parent := fixture(family, bundle, true)
 	other := fixture("Example.App_zyxwvutsrqpon", wrongPublisher, false)
+	updated := fixture(family, "Example.App_2.0.0.0_x64__abcdefghijklm", false)
 	protected := target
 	protected.NonRemovable = true
 	system := target
@@ -99,10 +100,12 @@ if ((Get-Command Appx\Remove-AppxPackage).CommandType -ne 'Function') { throw 'm
 		{"same name and different publisher", []packageFixture{other}, "", false, 10},
 		{"standalone package", []packageFixture{other, target}, main, false, 0},
 		{"bundle parent", []packageFixture{other, target, parent}, bundle, false, 0},
-		{"ambiguous main packages", []packageFixture{target, fixture(family, "Example.App_2.0.0.0_x64__abcdefghijklm", false)}, "", false, 11},
+		{"ambiguous main packages", []packageFixture{target, updated}, "", false, 11},
 		{"non-removable package", []packageFixture{protected}, "", false, 12},
 		{"system directory", []packageFixture{system}, "", false, 12},
 		{"registered after removal", []packageFixture{target}, main, true, 13},
+		{"replaced main package", []packageFixture{updated}, main, false, 14},
+		{"replaced bundle", []packageFixture{target}, bundle, false, 14},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			data, err := json.Marshal(test.packages)
@@ -115,7 +118,8 @@ if ((Get-Command Appx\Remove-AppxPackage).CommandType -ne 'Function') { throw 'm
 			if test.stillPresent {
 				t.Setenv("APPSYNC_TEST_MSIX_STILL_PRESENT", "true")
 			}
-			got := executeMSIXUninstall(context.Background(), family, windowsDir, mockModule+msixUninstallScript)
+			got := executeMSIXUninstall(context.Background(), family, windowsDir, mockModule+msixUninstallScript,
+				msixRemovalTarget{Main: main, Removal: test.target})
 			if got.ExitCode != test.exitCode || got.Success != (test.exitCode == 0) || got.Skipped != (test.exitCode == 10) {
 				t.Fatalf("expected exit %d, got %+v", test.exitCode, got)
 			}

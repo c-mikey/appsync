@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,34 +62,40 @@ type PeerConnectResult struct {
 
 // AppService 暴露给 Wails v3 前端调用的核心业务服务（自动生成 TypeScript 绑定）
 type cleanupSession struct {
-	id      string
-	meta    scanner.LocalAppMeta
-	expires time.Time
+	id       string
+	meta     scanner.LocalAppMeta
+	expires  time.Time
+	portable bool
+	target   uninstaller.UninstallTarget
+	preview  []uninstaller.LeftoverItem
 }
 
 type AppService struct {
-	cleanup        cleanupSession
-	mu             sync.RWMutex
-	scanMu         sync.Mutex
-	updateMu       sync.Mutex
-	sourceRevision map[string]uint64
-	pendingInstall *installPlan
-	confirmedDiffs map[string]model.DiffResult
-	pairedStoreMu  sync.Mutex
-	peerCacheMu    sync.Mutex
-	checkedUpdates map[string]checkedUpdate
-	store          *config.Store
-	lastScan       *model.ScanResult
-	localMeta      map[string]scanner.LocalAppMeta // 仅存内存，绝不同步至 GitHub
-	peerIcons      map[string]map[string]string    // machineId -> appId -> data:image/png;base64,...
-	peerMgr        *peer.Manager
-	installMgr     *installer.Manager
-	watchEng       *watcher.Engine
-	selfUpdMgr     *selfupdate.Manager
-	quitFn         func()
-	batchAIState   BatchIdentifyState
-	batchAICancel  context.CancelFunc
-	pendingEnroll  string
+	cleanupMu               sync.Mutex
+	cleanup                 cleanupSession
+	mu                      sync.RWMutex
+	uninstallReviewRevision uint64
+	pendingUninstall        uninstallConfirmation
+	scanMu                  sync.Mutex
+	updateMu                sync.Mutex
+	sourceRevision          map[string]uint64
+	pendingInstall          *installPlan
+	confirmedDiffs          map[string]model.DiffResult
+	pairedStoreMu           sync.Mutex
+	peerCacheMu             sync.Mutex
+	checkedUpdates          map[string]checkedUpdate
+	store                   *config.Store
+	lastScan                *model.ScanResult
+	localMeta               map[string]scanner.LocalAppMeta // 仅存内存，绝不同步至 GitHub
+	peerIcons               map[string]map[string]string    // machineId -> appId -> data:image/png;base64,...
+	peerMgr                 *peer.Manager
+	installMgr              *installer.Manager
+	watchEng                *watcher.Engine
+	selfUpdMgr              *selfupdate.Manager
+	quitFn                  func()
+	batchAIState            BatchIdentifyState
+	batchAICancel           context.CancelFunc
+	pendingEnroll           string
 }
 
 func NewAppService(store *config.Store) *AppService {
@@ -119,8 +126,7 @@ func NewAppService(store *config.Store) *AppService {
 		return svc.portableRoots(cfg.PortableDirs)
 	})
 	svc.peerMgr.SetIconProvider(func() map[string]string {
-		localIcons := svc.extractLocalAppIconsOnly()
-		return scanner.CompactIconsForTransfer(localIcons, 48, 260)
+		return scanner.CompactIconsForTransfer(svc.extractLocalAppIcons(true), 48, 0)
 	})
 	svc.peerMgr.SetOnIncomingPeer(func(bundle peer.PeerBundle, _ peer.PairedPeerInfo) error {
 		if err := svc.savePeerBundle(bundle); err != nil {
@@ -182,17 +188,14 @@ func (s *AppService) peerIconsDir() string {
 }
 
 func (s *AppService) savePeerIcons(machineID string, icons map[string]string) {
-	if machineID == "" || len(icons) == 0 {
+	if machineID == "" {
 		return
 	}
 	clean := make(map[string]string, len(icons))
 	for k, v := range icons {
-		if strings.HasPrefix(v, "data:image/png;base64,") {
+		if scanner.IsUsableAppIcon(v) {
 			clean[k] = v
 		}
-	}
-	if len(clean) == 0 {
-		return
 	}
 	s.mu.Lock()
 	if s.peerIcons == nil {
@@ -225,6 +228,11 @@ func (s *AppService) loadAllPeerIconsFromDisk() {
 		}
 		var m map[string]string
 		if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+			for id, data := range m {
+				if !scanner.IsUsableAppIcon(data) {
+					delete(m, id)
+				}
+			}
 			machineID := strings.TrimSuffix(e.Name(), ".json")
 			loaded[machineID] = m
 		}
@@ -238,46 +246,44 @@ func (s *AppService) loadAllPeerIconsFromDisk() {
 	}
 }
 
-func (s *AppService) extractLocalAppIconsOnly() map[string]string {
+func (s *AppService) extractLocalAppIcons(sharedOnly bool) map[string]string {
+	_, _ = s.GetLastScan()
 	s.mu.RLock()
 	metaCopy := make(map[string]scanner.LocalAppMeta, len(s.localMeta))
-	for k, v := range s.localMeta {
-		metaCopy[k] = v
-	}
-	s.mu.RUnlock()
-	if len(metaCopy) == 0 {
-		_, _ = s.GetLastScan()
-		s.mu.RLock()
+	if sharedOnly {
+		if s.lastScan != nil {
+			for _, app := range usedManifest(s.lastScan.Manifest).Apps {
+				if meta, ok := s.localMeta[app.AppID]; ok {
+					metaCopy[app.AppID] = meta
+				}
+			}
+		}
+	} else {
 		for k, v := range s.localMeta {
 			metaCopy[k] = v
 		}
-		s.mu.RUnlock()
 	}
+	s.mu.RUnlock()
 	cacheDir := filepath.Join(s.store.DataDir(), "icons")
 	return scanner.ExtractAppIconsBatch(context.Background(), cacheDir, metaCopy)
 }
 
-// GetAppIcons 异步批量返回「已配对远端软件真实图标 + 本机软件真实 .exe 图标」（本机高清图标优先）
+// GetAppIcons keeps local IDs separate from device-scoped peer icons. A missing
+// icon must never be filled by another machine's app with a colliding ID.
 func (s *AppService) GetAppIcons() map[string]string {
-	localIcons := s.extractLocalAppIconsOnly()
-	merged := make(map[string]string, len(localIcons)+64)
-
+	localIcons := s.extractLocalAppIcons(false)
 	s.mu.RLock()
-	for _, iconMap := range s.peerIcons {
+	defer s.mu.RUnlock()
+	for machine, iconMap := range s.peerIcons {
 		for appID, dataURL := range iconMap {
-			if dataURL != "" {
-				merged[appID] = dataURL
-			}
+			localIcons[peerIconKey(machine, appID)] = dataURL
 		}
 	}
-	s.mu.RUnlock()
+	return localIcons
+}
 
-	for appID, dataURL := range localIcons {
-		if dataURL != "" {
-			merged[appID] = dataURL
-		}
-	}
-	return merged
+func peerIconKey(machine, appID string) string {
+	return "peer:" + machine + ":" + appID
 }
 
 // GetLastScan 返回最近一次扫描缓存（无缓存则自动触发一次扫描）
@@ -398,7 +404,7 @@ func (s *AppService) TestAIConnection(kind ai.ProviderKind) (*ai.ConnectionTestR
 	return &res, nil
 }
 
-// --- Geek Uninstaller 风格两步式深度卸载与安全清理 ---
+// --- 卸载与残留清理 ---
 
 func (s *AppService) getMeta(appID string) (scanner.LocalAppMeta, error) {
 	s.mu.RLock()
@@ -413,94 +419,171 @@ func (s *AppService) getMeta(appID string) (scanner.LocalAppMeta, error) {
 	return meta, nil
 }
 
-// GetUninstallPlan 获取指定软件的卸载方案（标准卸载 / MSIX / 绿色版直接清理）
-func (s *AppService) GetUninstallPlan(appID string) (*uninstaller.UninstallPlan, error) {
-	meta, err := s.getMeta(appID)
+func (s *AppService) cleanupRoots() (string, []string, error) {
+	cfg, err := s.store.Load()
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	plan := uninstaller.BuildPlan(meta)
-	return &plan, nil
+	return s.defaultPortableRoot(), s.portableRoots(cfg.PortableDirs), nil
+}
+
+func (s *AppService) lockCleanup() error {
+	if !s.cleanupMu.TryLock() {
+		return errors.New("正在执行卸载或清理，请等待当前操作完成")
+	}
+	if s.installMgr != nil && s.installMgr.GetState().Running {
+		s.cleanupMu.Unlock()
+		return errors.New("正在安装软件，请在安装完成后重新核对")
+	}
+	return nil
 }
 
 // RunStandardUninstall 第一步：启动软件自带卸载程序或 MSIX 卸载并等待完成
-func (s *AppService) RunStandardUninstall(appID string) (*uninstaller.StandardUninstallResult, error) {
-	meta, err := s.getMeta(appID)
+func (s *AppService) RunStandardUninstall(appID, confirmationID string) (*uninstaller.StandardUninstallResult, error) {
+	if err := s.lockCleanup(); err != nil {
+		return nil, err
+	}
+	defer s.cleanupMu.Unlock()
+	confirmation, err := s.recheckUninstallConfirmation(appID, confirmationID, false)
 	if err != nil {
 		return nil, err
 	}
-	res := uninstaller.RunStandardUninstall(context.Background(), meta)
-	if res.Success && !res.Skipped && uninstaller.CanScanLeftovers(meta) {
-		s.mu.Lock()
+	root, dirs, err := s.cleanupRoots()
+	if err != nil {
+		return nil, err
+	}
+	s.cleanup = cleanupSession{}
+	meta := confirmation.meta
+	res := confirmation.target.RunStandardUninstall(context.Background(), meta, append([]string{root}, dirs...)...)
+	if res.Success && !res.Skipped && uninstaller.VerifyRemoved(meta) == nil {
 		s.cleanup = cleanupSession{id: appID, meta: meta, expires: time.Now().Add(15 * time.Minute)}
-		s.mu.Unlock()
 	}
 	return &res, nil
 }
 
-// Tray scans may drop an uninstalled program from the inventory between
-// the standard uninstaller and the leftovers dialog. Retain only its cleanup
-// context. Never use it to start a new uninstaller or target a replacement.
+// Called with cleanupMu held. A tray refresh can drop the removed app from the
+// inventory while the session still holds the metadata needed for review.
 func (s *AppService) cleanupMeta(id string) (scanner.LocalAppMeta, error) {
-	s.mu.RLock()
 	session := s.cleanup
-	current, exists := s.localMeta[id]
-	s.mu.RUnlock()
-	if session.id == id && time.Now().Before(session.expires) {
-		if (exists && current != session.meta) || (session.meta.RawExePath != "" && entryAvailable(session.meta.RawExePath)) {
-			return scanner.LocalAppMeta{}, errors.New("程序入口已变化，请刷新后重新核对")
-		}
-		return session.meta, nil
+	if session.id == "" || session.id != id || !time.Now().Before(session.expires) {
+		return scanner.LocalAppMeta{}, errors.New("清理确认已失效，请重新核对卸载状态")
 	}
-	return s.getMeta(id)
+	s.mu.RLock()
+	current, exists := s.localMeta[id]
+	replacement := s.hasCleanupReplacementLocked(session)
+	s.mu.RUnlock()
+	if replacement || (exists && !sameUninstallContext(current, session.meta)) || (session.portable && !exists) {
+		return scanner.LocalAppMeta{}, errors.New("程序入口已变化，请刷新后重新核对")
+	}
+	if !session.portable {
+		if err := uninstaller.VerifyRemoved(session.meta); err != nil {
+			return scanner.LocalAppMeta{}, err
+		}
+	}
+	return session.meta, nil
 }
 
-// ScanAppLeftovers 第二步：卸载后深度残留扫描（安装目录 / AppData / 快捷方式 / 注册表）
-func (s *AppService) ScanAppLeftovers(appID string) (*uninstaller.LeftoverScanResult, error) {
+// ScanAppLeftovers prepares a fresh, single-use cleanup preview.
+func (s *AppService) ScanAppLeftovers(appID, confirmationID string) (*uninstaller.LeftoverScanResult, error) {
+	if err := s.lockCleanup(); err != nil {
+		return nil, err
+	}
+	defer s.cleanupMu.Unlock()
+	if confirmationID != "" {
+		confirmation, err := s.recheckUninstallConfirmation(appID, confirmationID, true)
+		if err != nil {
+			return nil, err
+		}
+		s.cleanup = cleanupSession{id: appID, meta: confirmation.meta, expires: time.Now().Add(15 * time.Minute), portable: true, target: confirmation.target}
+	} else if s.cleanup.id != appID {
+		return nil, errors.New("请先完成并确认此软件的卸载")
+	}
+	root, dirs, err := s.cleanupRoots()
+	if err != nil {
+		return nil, err
+	}
+	s.cleanup.preview = nil
 	meta, err := s.cleanupMeta(appID)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := s.store.Load()
-	if err != nil {
-		return nil, err
+	if s.cleanup.portable && !s.cleanup.target.MatchesPortable(meta, root, dirs) {
+		s.cleanup = cleanupSession{}
+		return nil, errUninstallTargetChanged
 	}
-	if !uninstaller.CanScanLeftovers(meta) {
-		return nil, fmt.Errorf("此软件当前不支持残留清理")
+	res := s.scanCleanupTargets(meta, root, dirs)
+	previewID := rand.Text()
+	for i := range res.Items {
+		res.Items[i].ID = fmt.Sprintf("%s-%d", previewID, i)
 	}
-	res := uninstaller.ScanLeftovers(context.Background(), meta, s.portableRoots(cfg.PortableDirs))
-	s.excludeSharedLeftovers(appID, &res)
+	s.cleanup.preview = append([]uninstaller.LeftoverItem(nil), res.Items...)
 	return &res, nil
 }
 
 // CleanAppLeftovers 第三步：安全清理选中残留（文件移入 Windows 回收站，注册表先导出 .reg 备份）
 func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.LeftoverItem) (*uninstaller.CleanResult, error) {
+	if err := s.lockCleanup(); err != nil {
+		return nil, err
+	}
+	defer s.cleanupMu.Unlock()
 	meta, err := s.cleanupMeta(appID)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := s.store.Load()
+	if err := uninstaller.ValidatePreview(items, s.cleanup.preview); err != nil {
+		return nil, err
+	}
+	root, dirs, err := s.cleanupRoots()
 	if err != nil {
 		return nil, err
 	}
-	portableDirs := s.portableRoots(cfg.PortableDirs)
-	if !uninstaller.CanScanLeftovers(meta) {
-		return nil, fmt.Errorf("此软件当前不支持残留清理")
+	if _, err := s.ScanLocalApps(); err != nil {
+		return nil, err
 	}
-	current := uninstaller.ScanLeftovers(context.Background(), meta, portableDirs)
-	s.excludeSharedLeftovers(appID, &current)
-	selected, err := uninstaller.ResolveSelection(items, current.Items)
+	if _, err := s.cleanupMeta(appID); err != nil {
+		s.cleanup = cleanupSession{}
+		return nil, err
+	}
+	current := s.scanCleanupTargets(meta, root, dirs)
+	selected, err := uninstaller.ResolvePreview(items, s.cleanup.preview, current.Items)
 	if err != nil {
 		return nil, err
 	}
 	backupRoot := filepath.Join(s.store.DataDir(), "uninstall-backups")
-	res := uninstaller.CleanLeftovers(context.Background(), backupRoot, meta.DisplayName, selected, portableDirs)
-	s.mu.Lock()
-	if s.cleanup.id == appID {
-		s.cleanup = cleanupSession{}
-	}
-	s.mu.Unlock()
+	res := uninstaller.CleanLeftovers(context.Background(), backupRoot, meta.DisplayName, selected, dirs, func(item uninstaller.LeftoverItem) error {
+		if _, err := s.cleanupMeta(appID); err != nil {
+			return err
+		}
+		check := uninstaller.LeftoverScanResult{Items: []uninstaller.LeftoverItem{item}}
+		s.excludeSharedLeftovers(appID, &check)
+		if len(check.Items) == 0 {
+			return errors.New("此项目与其他应用共用，请重新核对")
+		}
+		if s.cleanup.portable {
+			currentRoot, currentDirs, err := s.cleanupRoots()
+			if err != nil {
+				return err
+			}
+			if !s.cleanup.target.MatchesPortable(meta, currentRoot, currentDirs) {
+				return errUninstallTargetChanged
+			}
+			return uninstaller.VerifyPortableReady(meta, currentRoot, currentDirs)
+		}
+		return nil
+	})
+	s.cleanup = cleanupSession{}
 	return &res, nil
+}
+
+func (s *AppService) scanCleanupTargets(meta scanner.LocalAppMeta, root string, dirs []string) uninstaller.LeftoverScanResult {
+	var res uninstaller.LeftoverScanResult
+	if s.cleanup.portable {
+		res = uninstaller.ScanManagedPortable(meta, root, dirs)
+	} else {
+		res = uninstaller.ScanLeftovers(context.Background(), meta, dirs)
+	}
+	s.excludeSharedLeftovers(meta.AppID, &res)
+	return res
 }
 
 // --- 模块 1：无服务器「配对码多机互联」（局域网自动发现 + 6位PIN直连 + 公网 AES-256-GCM 加密配对码） ---

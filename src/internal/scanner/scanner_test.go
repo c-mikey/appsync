@@ -104,24 +104,24 @@ func TestSanitizePath(t *testing.T) {
 }
 
 func TestExtractAppIconsBatch(t *testing.T) {
-	notepad := filepath.Join(os.Getenv("SystemRoot"), "notepad.exe")
-	if _, err := os.Stat(notepad); err != nil {
-		t.Skip("notepad.exe not present")
+	explorer := filepath.Join(os.Getenv("SystemRoot"), "explorer.exe")
+	if _, err := os.Stat(explorer); err != nil {
+		t.Skip("explorer.exe not present")
 	}
 	cacheDir := t.TempDir()
 	metaMap := map[string]LocalAppMeta{
-		"test-notepad": {
-			RawExePath: notepad,
+		"test-explorer": {
+			RawExePath: explorer,
 		},
 	}
 	got := ExtractAppIconsBatch(context.Background(), cacheDir, metaMap)
-	dataURL, ok := got["test-notepad"]
+	dataURL, ok := got["test-explorer"]
 	if !ok || !strings.HasPrefix(dataURL, "data:image/png;base64,") {
-		t.Fatalf("expected PNG data URL for notepad.exe, got: %q", dataURL)
+		t.Fatal("expected an embedded icon from explorer.exe")
 	}
 	// 第二次调用应直接命中磁盘缓存
 	gotCached := ExtractAppIconsBatch(context.Background(), cacheDir, metaMap)
-	if gotCached["test-notepad"] != dataURL {
+	if gotCached["test-explorer"] != dataURL {
 		t.Fatalf("expected cached icon to match extracted icon")
 	}
 }

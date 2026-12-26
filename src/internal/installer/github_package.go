@@ -60,6 +60,9 @@ func preflightGitHubPackage(ctx context.Context, app model.AppEntry, version, to
 	}
 	repo := strings.TrimSpace(app.Source.GitHubRepo)
 	tags := githubTagCandidates(version)
+	if strings.EqualFold(repo, "git-for-windows/git") {
+		tags = gitWindowsTags(version)
+	}
 	if len(tags) == 0 {
 		return GitHubPackage{}, errors.New("没有可确认的 GitHub 版本，请刷新后重新确认")
 	}
@@ -220,10 +223,41 @@ func (j installJob) matchesConfirmedGitHubPackage() bool {
 }
 
 func (j installJob) matchesGitHubPackageVersion() bool {
+	if strings.EqualFold(j.app.Source.GitHubRepo, "git-for-windows/git") {
+		return slices.Contains(gitWindowsTags(j.version), j.githubPackage.Version)
+	}
 	if slices.Contains(githubTagCandidates(j.version), j.githubPackage.Version) {
 		return true
 	}
 	return allowsCapwiseWindowsPreview(j.app, j.version, j.targetDir != "") && j.githubPackage.Version == "v"+strings.TrimPrefix(j.version, "v")+"-platform-preview.1" && j.githubPackage.matchesCapwiseWindowsPreview()
+}
+
+// Git for Windows publishes vX.Y.Z.windows.N. Its Windows registration
+// and installer use X.Y.Z for the first build and X.Y.Z.N thereafter.
+var gitWindowsTag = regexp.MustCompile(`^v([0-9]+\.[0-9]+\.[0-9]+)\.windows\.([1-9][0-9]*)$`)
+var gitWindowsBuild = regexp.MustCompile(`^v?([0-9]+\.[0-9]+\.[0-9]+)(?:\.([1-9][0-9]*))?$`)
+
+func GitWindowsVersion(tag string) string {
+	parts := gitWindowsTag.FindStringSubmatch(tag)
+	if parts == nil {
+		return ""
+	}
+	if parts[2] == "1" {
+		return parts[1]
+	}
+	return parts[1] + "." + parts[2]
+}
+
+func gitWindowsTags(version string) []string {
+	parts := gitWindowsBuild.FindStringSubmatch(version)
+	if parts == nil {
+		return nil
+	}
+	build := parts[2]
+	if build == "" {
+		build = "1"
+	}
+	return []string{"v" + parts[1] + ".windows." + build}
 }
 
 func recheckGitHubPackage(ctx context.Context, pkg GitHubPackage, token string, lookup taggedReleaseLookup) error {

@@ -129,8 +129,9 @@ type ScanSummary struct {
 
 // ScanResult 扫描接口完整返回体
 type ScanResult struct {
-	Summary  ScanSummary     `json:"summary"`
-	Manifest MachineManifest `json:"manifest"`
+	Summary      ScanSummary     `json:"summary"`
+	Manifest     MachineManifest `json:"manifest"`
+	SharedAppIDs []string        `json:"sharedAppIds"` // 本机预览，按实际配对清单生成，不随清单传输
 }
 
 // DiffStatus 对比状态

@@ -30,7 +30,7 @@ import appIconImg from "./assets/appicon.png";
 import { api } from "./api";
 import { InstallReviewModal, type InstallRequest } from "./components/InstallReviewModal";
 import { ActionReview, type Review } from "./components/ActionReview";
-import { batchSummary, canInstall, channelLabel, matchesMissing, downloadSource, working } from "./workflow";
+import { batchSummary, canInstall, channelLabel, matchesMissing, downloadSource, working, missingPriority, peerIconKey, sourceHint, verifiedInstalledApp } from "./workflow";
 import { AppIcon } from "./components/AppIcon";
 import { CircularProgress } from "./components/CircularProgress";
 import { InstallProgressModal } from "./components/InstallProgressModal";
@@ -52,6 +52,7 @@ import type {
   DiffItem,
   DiffResult,
   InstallBatchState,
+  InstallTask,
   MachineSummary,
   PeerConnectResult,
   ProviderKind,
@@ -136,17 +137,29 @@ export default function App() {
   const [omniText, setOmniText] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | "installer" | "portable" | "msix" | "unknown" | "upgradable">("all");
   const [chosen, setChosen] = useState<string[]>([]);
-  useEffect(() => setChosen([]), [stage, omniText]);
+  const [missingFilter, setMissingFilter] = useState<number | null>(null);
+  useEffect(() => { setChosen([]); setMissingFilter(null); }, [stage, omniText]);
   const [peerInput, setPeerInput] = useState("");
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState("");
   const compareID = useRef(0);
   const selectedID = useRef("");
-  const [onlyUsed, setOnlyUsed] = useState(false);
+  const [onlyShared, setOnlyShared] = useState(false);
 
   // Local Scan & Real Icons
   const [scan, setScan] = useState<ScanResult | null>(null);
   const [icons, setIcons] = useState<Record<string, string>>({});
+  const iconRequest = useRef(0);
+  async function refreshIcons() {
+    const request = ++iconRequest.current;
+    try {
+      const images = await api.getAppIcons();
+      if (request === iconRequest.current) setIcons(images);
+    } catch {
+      // An unavailable icon must not prevent pairing, comparing or installing.
+      if (request === iconRequest.current) setIcons({});
+    }
+  }
   const [scanning, setScanning] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [identifyingId, setIdentifyingId] = useState<string | null>(null);
@@ -293,12 +306,8 @@ export default function App() {
           lastIncomingSeqRef.current = inc.seq;
           setShowPeerSheet(false);
           setPeerInput("");
-          const [m, mergedIcons] = await Promise.all([
-            api.listSyncedMachines(),
-            api.getAppIcons(),
-          ]);
-          setMachines(m);
-          setIcons(mergedIcons);
+          void refreshIcons();
+          setMachines(await api.listSyncedMachines());
           await handleCompare(inc.machineId);
           setStage("sync");
           showToast(
@@ -364,7 +373,7 @@ export default function App() {
     try {
       setScan(await api.getLastScan());
       void runSilentAppUpdatesCheck(true);
-      void api.getAppIcons().then(setIcons).catch(() => {});
+      void refreshIcons();
       if (selectedID.current) await handleCompare(selectedID.current);
     } catch (err) {
       showToast("err", "任务结束，但未能重扫本机。" + formatErr(err));
@@ -400,8 +409,7 @@ export default function App() {
       if (other) {
         void handleCompare(other.machineId);
       }
-      // 后台异步加载真实 .exe 图标（首次 <0.8s，后续 0ms 读本地缓存）
-      void api.getAppIcons().then(setIcons).catch(() => {});
+      void refreshIcons();
       // 首次扫描完成后在后台检查受支持的更新来源。
       setTimeout(() => {
         void runSilentAppUpdatesCheck();
@@ -431,7 +439,7 @@ export default function App() {
     setFormGitHubToken("");
   }
 
-  async function runSilentAppUpdatesCheck(force = false) {
+  async function runSilentAppUpdatesCheck(force = false, announce = false) {
     const now = Date.now();
     if (!force && now - lastSilentAppCheckRef.current < 30 * 60 * 1000) {
       return;
@@ -443,21 +451,37 @@ export default function App() {
       if (id !== updateRequest.current) return;
       setUpdatesRes(r);
       if (!r.updatesFound) setKindFilter(cur => cur === "upgradable" ? "all" : cur);
-    } catch {
-      // 静默检测不打扰用户
+      if (announce) {
+        const failures = Object.values(r.results).filter(result => result.failed).length;
+        if (failures) {
+          showToast("err", `发现 ${r.updatesFound} 款软件有新版，另有 ${failures} 款检查失败`);
+        } else {
+          showToast("ok", r.updatesFound ? `检查完成，发现 ${r.updatesFound} 款软件有新版` : "检查完成，暂无可用更新");
+        }
+      }
+    } catch (e) {
+      if (announce && id === updateRequest.current) showToast("err", "检查更新失败，" + formatErr(e));
     }
   }
 
-  async function handleRescan() {
+  async function handleRescan(refreshUpdates = false) {
+    if (refreshUpdates) {
+      ++updateRequest.current;
+      setUpdatesRes(null);
+    }
     setScanning(true);
     try {
       const s = await api.scanLocalApps();
       setScan(s);
-      void api.getAppIcons().then(setIcons).catch(() => {});
+      void refreshIcons();
       setUpdatesRes(null);
-      void runSilentAppUpdatesCheck(true);
       if (selectedID.current) void handleCompare(selectedID.current);
-      showToast("ok", `已刷新本机软件，共 ${s.manifest.apps.length} 款`);
+      if (refreshUpdates) {
+        await runSilentAppUpdatesCheck(true, true);
+      } else {
+        void runSilentAppUpdatesCheck(true);
+        showToast("ok", `已刷新本机软件，共 ${s.manifest.apps.length} 款`);
+      }
     } catch (e: unknown) {
       showToast("err", `刷新列表失败: ${String(e)}`);
     } finally {
@@ -470,7 +494,7 @@ export default function App() {
     if (!target) return;
     setReview({
       title: "同步本机清单到云仓",
-      details: "请确认这是你的私有仓库。仓库成员可以查看设备名、常用软件、版本和可分享的来源。不会提交配对缓存、安装路径或提取码。\n\n" + target.replace(/:\/\/[^/]*@/, "://"),
+      details: "请确认这是你的私有仓库。仓库成员可以查看设备名、共享清单中的软件、版本和可分享的来源。不会提交配对缓存、安装路径或提取码。\n\n" + target.replace(/:\/\/[^/]*@/, "://"),
       confirm: "确认同步",
       execute: async () => {
         setSyncing(true);
@@ -490,6 +514,7 @@ export default function App() {
   async function handleCompare(machineId: string, refresh = false) {
     const request = ++compareID.current;
     setChosen([]);
+    setMissingFilter(null);
     if (selectedID.current !== machineId) {
       setDiff(null);
 
@@ -506,10 +531,10 @@ export default function App() {
       setDiff(result);
       localStorage.setItem("appsync_remote", machineId);
       if (refresh) {
-        const [list, images, scan] = await Promise.all([api.listSyncedMachines(), api.getAppIcons(), api.getLastScan()]);
+        void refreshIcons();
+        const [list, scan] = await Promise.all([api.listSyncedMachines(), api.getLastScan()]);
         if (request !== compareID.current) return;
         setMachines(list);
-        setIcons(images);
         setScan(scan);
         void runSilentAppUpdatesCheck(true);
         if (result.freshness === "live") showToast("ok", "已从对方电脑取得最新清单");
@@ -542,14 +567,13 @@ export default function App() {
 
   async function handlePairedSuccess(res: PeerConnectResult) {
     showToast("ok", res.message);
-    const data = await Promise.all([api.listSyncedMachines(), api.getAppIcons()]).catch(err => {
+    void refreshIcons();
+    const data = await api.listSyncedMachines().catch(err => {
       showToast("err", "已收到清单，加载设备列表失败。" + formatErr(err));
       return null;
     });
     if (!data) return;
-    const [m, mergedIcons] = data;
-    setMachines(m);
-    setIcons(mergedIcons);
+    setMachines(data);
     await handleCompare(res.machineId);
     setStage("sync");
   }
@@ -685,7 +709,16 @@ export default function App() {
     const update = updatesRes?.results?.[app.appId];
     if (!update?.hasUpdate || app.customLocked || app.locationUnavailable) return;
     if (installBatch?.running) { setShowInstallModal(true); return; }
-    setInstallRequest({ machine: "", ids: [app.appId], title: "更新「" + app.displayName + "」", isCurrent: () => true });
+    const check = updateRequest.current;
+    setInstallRequest({
+      machine: "", ids: [app.appId], title: "更新「" + app.displayName + "」",
+      isCurrent: () => check === updateRequest.current,
+      refresh: () => {
+        setInstallRequest(null);
+        setStage("apps");
+        void handleRescan(true);
+      },
+    });
   }
 
   function reviewInstall(items: DiffItem[]) {
@@ -697,21 +730,50 @@ export default function App() {
       machine, ids: items.map(i => i.appId),
       title: "确认安装到本机",
       isCurrent: () => request === compareID.current && selectedID.current === machine,
+      refresh: () => {
+        setInstallRequest(null);
+        setStage("sync");
+        void handleCompare(selectedID.current || machine, true);
+      },
     });
+  }
+
+  async function viewInstalledApp(task: InstallTask, signal: AbortSignal) {
+    if (!task.verifiedAppId) throw new Error("此任务缺少已验证的本机软件记录。");
+    let latest = await api.getLastScan();
+    if (signal.aborted) return;
+    let app = verifiedInstalledApp(task, latest.manifest.apps);
+    if (!app) {
+      latest = await api.scanLocalApps();
+      if (signal.aborted) return;
+      app = verifiedInstalledApp(task, latest.manifest.apps);
+    }
+    setScan(latest);
+    if (!app) throw new Error("最新扫描中未找到这款软件，请确认它仍然可用。");
+    setShowInstallModal(false);
+    setStage("apps");
+    setOnlyShared(false);
+    setKindFilter("all");
+    setOmniText("");
+    setQuickLookAppId(app.appId);
+    void refreshIcons();
   }
 
   function explainBlocked(item: DiffItem) {
     const app = item.remoteApp;
     const identity = [app?.publisher, app?.exeName, app?.version].filter(Boolean).join(" · ");
+    const reconnect = selectedRemote !== "demo-office-pc" && item.installBlockedReason?.includes("重新配对");
     const help = selectedRemote === "demo-office-pc" ? "请先配对自己的电脑。"
+      : reconnect ? "两台电脑连到同一局域网，更新 AppSync 后开启共享并用配对码连接。只有对方确认可共享的独立便携目录才能直传。"
+      : app?.customLocked ? "对方锁定了自定义来源，不会用其他版本覆盖。"
       : app?.installKind === "msix" ? "Windows 打包应用需要从商店或发布者重新获取，包名不能直接用于下载。"
       : item.localApp ? "请查看本机的软件详情，核对版本和安装方式。"
-      : "对方发来的是软件清单，未包含安装文件。可在对方电脑打开「本机软件」，点击该软件补充下载地址，再刷新清单。";
+      : "对方分享的是软件清单，其中没有安装文件。可在对方电脑打开「本机软件」，点击软件名称，在「手动修正来源」里补充官方下载页，再刷新清单。";
     setReview({
       title: item.displayName + " · 如何处理",
       details: [identity, item.installBlockedReason, help].filter(Boolean).join("\n\n"),
-      confirm: item.localApp ? "查看本机详情" : "知道了",
-      execute: async () => { if (item.localApp) setQuickLookAppId(item.localApp.appId); },
+      confirm: reconnect ? "打开配对码" : item.localApp ? "查看本机详情" : "知道了",
+      execute: async () => { if (reconnect) setShowPeerSheet(true); else if (item.localApp) setQuickLookAppId(item.localApp.appId); },
     });
   }
 
@@ -916,8 +978,9 @@ export default function App() {
   const filteredApps = useMemo(() => {
     if (!scan) return [];
     const q = omniText.trim().toLowerCase();
+    const sharing = onlyShared && kindFilter !== "upgradable" ? new Set(scan.sharedAppIds) : null;
     return scan.manifest.apps.filter((a) => {
-      if (kindFilter !== "upgradable" && onlyUsed && !a.actuallyUsed && !a.locationUnavailable) return false;
+      if (sharing && !sharing.has(a.appId)) return false;
       if (kindFilter === "upgradable") {
         const upd = updatesRes?.results?.[a.appId];
         if (!upd?.hasUpdate || a.customLocked || a.locationUnavailable) return false;
@@ -933,7 +996,7 @@ export default function App() {
         (a.exeName || "").toLowerCase().includes(q)
       );
     });
-  }, [scan, omniText, onlyUsed, kindFilter, updatesRes]);
+  }, [scan, omniText, onlyShared, kindFilter, updatesRes]);
 
   const activeRemoteMachine = useMemo(
     () => machines.find((m) => m.machineId === selectedRemote) || null,
@@ -945,8 +1008,12 @@ export default function App() {
   useEffect(() => {
     if (scan && kindFilter !== "all" && kindFilter !== "upgradable" && !kinds.has(kindFilter)) setKindFilter("all");
   }, [scan, kinds, kindFilter]);
-  const filteredDiffItems = useMemo(() =>
-    (diff?.items || []).filter(item => matchesMissing(item, omniText)), [diff, omniText]);
+  const matchingItems = useMemo(() =>
+    (diff?.items || []).filter(item => matchesMissing(item, omniText))
+      .sort((a,b) => missingPriority(a)-missingPriority(b)), [diff, omniText]);
+  const groups = ["可核对安装", "需访问网站", "待补充"].map((label, index) =>
+    ({ label, index, count: matchingItems.filter(item => missingPriority(item) === index).length })).filter(g => g.count);
+  const filteredDiffItems = missingFilter === null ? matchingItems : matchingItems.filter(item => missingPriority(item) === missingFilter);
   const selectedItems = filteredDiffItems.filter(item =>
     chosen.includes(item.appId) && canInstall(item) && item.installChannel !== "website");
 
@@ -1310,8 +1377,8 @@ export default function App() {
             {stage === "apps" && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <label className="inline-flex items-center gap-2 font-medium">
-                    <select className="cursor-pointer rounded-lg border py-1.5 pl-3 pr-2 text-xs"
+                  <label className="relative inline-flex items-center font-medium">
+                    <select className="cursor-pointer appearance-none rounded-lg border py-1.5 pl-3 pr-8 text-xs"
                       style={{background:"var(--bg-surface)", borderColor:"var(--border-hairline)"}}
                       aria-label="筛选本机软件" value={kindFilter}
                       onChange={e => setKindFilter(e.target.value as typeof kindFilter)}>
@@ -1322,10 +1389,12 @@ export default function App() {
                       {kinds.has("unknown") && <option value="unknown">安装方式待确认</option>}
                       {kindFilter === "upgradable" && <option value="upgradable">可更新</option>}
                     </select>
+                    <ChevronDown aria-hidden="true" size={14} className="pointer-events-none absolute right-2.5 text-[var(--ink-secondary)]" />
                   </label>
-                  {kindFilter !== "upgradable" && <label className="mx-2 inline-flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
-                    <input type="checkbox" className="accent-[var(--accent)]" checked={onlyUsed}
-                      onChange={e => setOnlyUsed(e.target.checked)} />仅看常用
+                  {kindFilter !== "upgradable" && <label className="mx-2 inline-flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]"
+                    title="查看配对时会出现在对方清单中的软件。筛选不会开启共享或发送文件。">
+                    <input type="checkbox" className="accent-[var(--accent)]" checked={onlyShared}
+                      onChange={e => setOnlyShared(e.target.checked)} />仅看共享清单
                   </label>}
                   {/* 仅当后台静默检测发现可升级软件时，克制亮出「可升级」筛选胶囊，彻底取代杂乱的手动检查按钮 */}
                   {updatesRes && updatesRes.updatesFound > 0 && (
@@ -1370,7 +1439,7 @@ export default function App() {
                     </div>
                   </details>
                   <button
-                    onClick={handleRescan}
+                    onClick={() => void handleRescan()}
                     disabled={scanning}
                     className="apple-press inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium disabled:opacity-50"
                     style={{
@@ -1621,13 +1690,15 @@ export default function App() {
                     const upd = updatesRes?.results?.[app.appId];
                     const activeTask = installBatch?.tasks.find((t) => t.appId === app.appId);
                     const isTaskBusy = working(activeTask);
+                    const source = downloadSource(app);
                     const subtitle = isTaskBusy
                       ? activeTask!.message || "正在准备安装包…"
                       : app.locationUnavailable ? "原位置失效 · 请核对程序路径"
                       : app.source.shareCode ? "网盘来源 · 提取码仅详情可见"
-                      : downloadSource(app).label
-                      ? downloadSource(app).prefix + " · " + downloadSource(app).label
-                      : app.publisher || app.signerSubject || "下载来源待确认";
+                      : upd?.failed ? "查更未完成 · " + upd.message
+                      : app.source.msixFamily ? ["Windows 应用包", app.publisher].filter(Boolean).join(" · ")
+                      : source.label ? source.prefix + " · " + source.label
+                      : ["下载来源待确认", app.publisher || app.signerSubject].filter(Boolean).join(" · ");
 
                     return (
                       <div
@@ -1651,6 +1722,7 @@ export default function App() {
                             </button>
                             <div
                               className="mt-0.5 truncate text-[11.5px]"
+                              title={isTaskBusy || app.locationUnavailable || upd?.failed ? subtitle : subtitle + " · " + sourceHint(app)}
                               style={{ color: isTaskBusy ? "var(--accent)" : "var(--ink-secondary)" }}
                             >
                               {subtitle}
@@ -1688,17 +1760,13 @@ export default function App() {
                             </button>
                           ) : app.customLocked ? (
                             <span className="text-[11px] font-medium" style={{ color: "var(--warn)" }}>
-                              已锁自定义
+                              已锁定
                             </span>
                           ) : app.backupAsset ? (
                             <span className="text-[11px] font-medium" style={{ color: "var(--ok)" }}>
                               已备份
                             </span>
-                          ) : app.sourceStatus === "identified" ? (
-                            <span className="h-2 w-2 rounded-full" style={{ background: "var(--ok)" }} title="已有下载或应用包信息" />
-                          ) : (
-                            <span className="h-2 w-2 rounded-full" style={{ background: "var(--border-strong)" }} title="待识别" />
-                          )}
+                          ) : null}
 
                           <span
                             className="w-[18ch] truncate text-right font-mono text-[11.5px]"
@@ -1718,11 +1786,10 @@ export default function App() {
               {filteredApps.length === 0 && (
                 <div className="py-16 text-center text-xs" style={{color:"var(--ink-muted)"}}>
                   {scanning ? "正在扫描本机软件…" : "当前筛选下没有软件"}
-                  {!scanning && (onlyUsed || omniText || kindFilter !== "all") &&
+                  {!scanning && (onlyShared || omniText || kindFilter !== "all") &&
                     <button className="ml-2 font-semibold" style={{color:"var(--accent)"}} onClick={() => {
-                      if (onlyUsed) setOnlyUsed(false);
-                      else {setKindFilter("all");setOmniText("");}
-                    }}>{onlyUsed ? "取消仅看常用" : "清除筛选"}</button>}
+                      setOnlyShared(false);setKindFilter("all");setOmniText("");
+                    }}>清除筛选</button>}
                 </div>
               )}
               {/* GALLERY GRID MODE (Apple Store Tactile Tiles) */}
@@ -1767,8 +1834,21 @@ export default function App() {
               {diff ? (
                 <>
                   <div className="text-xs leading-relaxed text-[var(--ink-secondary)]" role="status">
-                    {diff.freshness === "live" ? "实时清单" : "已保存的清单"}
-                    {diff.remoteUpdatedAt && " · " + new Date(diff.remoteUpdatedAt).toLocaleString()}
+                    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                      {groups.length > 1 ? <div className="flex flex-wrap gap-1" role="group" aria-label="按安装方式筛选">
+                        {[{label:"全部", index:null, count:matchingItems.length}, ...groups].map(g =>
+                          <button key={g.label} aria-pressed={missingFilter === g.index} onClick={() => setMissingFilter(g.index)}
+                            className="apple-press rounded-full px-2 py-1 text-[11.5px] font-medium"
+                            style={missingFilter === g.index ? {background:"var(--accent-soft)",color:"var(--accent)"} : undefined}>
+                            {g.label} {g.count}
+                          </button>)}
+                      </div> : <span>{groups.map(g => g.label + " " + g.count).join("")}</span>}
+                      <span className="text-[11px]">
+                        {scan?.summary.scannedAt && "本机 " + new Date(scan.summary.scannedAt).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) + " · "}
+                        {diff.freshness === "live" ? "对方实时清单" : "对方快照"}
+                        {diff.remoteUpdatedAt && " " + new Date(diff.remoteUpdatedAt).toLocaleString([], {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}
+                      </span>
+                    </div>
                     {diff.refreshError && <p className="break-words text-[var(--warn)]">刷新失败，已保留上次的清单。{diff.refreshError}</p>}
                     {diff.ambiguousCount > 0 && <p className="text-[var(--warn)]">
                       另有 {diff.ambiguousCount} 项无法确认是否已安装，暂未列入。请刷新本机软件后核对。
@@ -1792,7 +1872,7 @@ export default function App() {
                                 setChosen(prev => checked ? [...prev, it.appId] : prev.filter(id => id !== it.appId));
                               }} />}
                           </div>
-                          <AppIcon name={it.displayName} iconDataUrl={icons[it.appId] || icons[it.remoteApp!.appId]} />
+                          <AppIcon name={it.displayName} iconDataUrl={icons[peerIconKey(diff.remoteMachineId, it.appId)]} />
                           <div className="min-w-0 flex-1">
                             <div className="truncate text-[13.5px] font-semibold">{it.displayName}</div>
                             <p className="mt-0.5 break-words text-[11.5px] text-[var(--ink-secondary)]">
@@ -1803,7 +1883,7 @@ export default function App() {
                           <button disabled={comparing} className="apple-press shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
                             style={{background: available ? "var(--accent-soft)" : "var(--bg-surface-alt)", color: available ? "var(--accent)" : "var(--ink-secondary)"}}
                             onClick={() => activeTask ? setShowInstallModal(true) : available ? reviewInstall([it]) : explainBlocked(it)}>
-                            {activeTask ? "查看进度" : !available ? "查看原因" : website ? "下载页" : "安装"}
+                            {activeTask ? "查看进度" : !available ? "查看原因" : website ? "访问网站" : "核对安装"}
                           </button>
                         </div>
                       );
@@ -2023,13 +2103,7 @@ export default function App() {
           initialState={installBatch}
           onCancel={handleCancelInstall}
           onClose={() => setShowInstallModal(false)}
-          onView={task => {
-            setShowInstallModal(false);
-            setStage("apps");
-            setOnlyUsed(false);
-            setKindFilter("all");
-            setOmniText(task.displayName);
-          }}
+          onView={viewInstalledApp}
         />
       )}
     </div>

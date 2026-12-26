@@ -144,7 +144,8 @@ export function GetAPIPresets(): $CancellablePromise<ai$0.APIPreset[]> {
 }
 
 /**
- * GetAppIcons 异步批量返回「已配对远端软件真实图标 + 本机软件真实 .exe 图标」（本机高清图标优先）
+ * GetAppIcons keeps local IDs separate from device-scoped peer icons. A missing
+ * icon must never be filled by another machine's app with a colliding ID.
  */
 export function GetAppIcons(): $CancellablePromise<{ [_ in string]?: string }> {
     return $Call.ByID(2556838196).then(($result: any) => {
@@ -211,7 +212,8 @@ export function GetShareStatus(): $CancellablePromise<peer$0.ShareStatus> {
 }
 
 /**
- * GetUninstallPlan 获取指定软件的卸载方案（标准卸载 / MSIX / 绿色版直接清理）
+ * GetUninstallPlan issues a confirmation only for an actionable preview. The
+ * desktop has a single uninstall dialog, so only the latest preview is stored.
  */
 export function GetUninstallPlan(appID: string): $CancellablePromise<uninstaller$0.UninstallPlan | null> {
     return $Call.ByID(4264870996, appID).then(($result: any) => {
@@ -316,8 +318,8 @@ export function RevealInstalledApp(id: string): $CancellablePromise<void> {
 /**
  * RunStandardUninstall 第一步：启动软件自带卸载程序或 MSIX 卸载并等待完成
  */
-export function RunStandardUninstall(appID: string): $CancellablePromise<uninstaller$0.StandardUninstallResult | null> {
-    return $Call.ByID(2587500247, appID).then(($result: any) => {
+export function RunStandardUninstall(appID: string, confirmationID: string): $CancellablePromise<uninstaller$0.StandardUninstallResult | null> {
+    return $Call.ByID(2587500247, appID, confirmationID).then(($result: any) => {
         return $$createType43($result);
     });
 }
@@ -332,10 +334,10 @@ export function SaveConfig(req: config$0.SaveConfigRequest): $CancellablePromise
 }
 
 /**
- * ScanAppLeftovers 第二步：卸载后深度残留扫描（安装目录 / AppData / 快捷方式 / 注册表）
+ * ScanAppLeftovers prepares a fresh, single-use cleanup preview.
  */
-export function ScanAppLeftovers(appID: string): $CancellablePromise<uninstaller$0.LeftoverScanResult | null> {
-    return $Call.ByID(996200737, appID).then(($result: any) => {
+export function ScanAppLeftovers(appID: string, confirmationID: string): $CancellablePromise<uninstaller$0.LeftoverScanResult | null> {
+    return $Call.ByID(996200737, appID, confirmationID).then(($result: any) => {
         return $$createType45($result);
     });
 }

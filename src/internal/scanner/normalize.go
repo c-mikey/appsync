@@ -137,6 +137,8 @@ var (
 	printingDriverRE               = regexp.MustCompile(`(?i)\b(?:printer|printing|print|scanner)\s+drivers?\b|打印(?:机)?驱动|扫描仪驱动`)
 	numericVersion                 = regexp.MustCompile(`(?i)^v?\d+(?:\.\d+)*$`)
 	versionedAppDir                = regexp.MustCompile(`(?i)^app-v?\d+(?:\.\d+)+[a-z0-9.+-]*$`)
+	wechatInstallerExe             = regexp.MustCompile(`(?i)^wechat(?:win[_-]\d+(?:\.\d+){2,3}|[_-]devtools[_-]\d+(?:\.\d+){2,4}[_-]win(?:32|64)[_-](?:x64|arm64|ia32))\.exe$`)
+	rhinoSafeModeName              = regexp.MustCompile(`^(?:rhino|rhinoceros)[0-9]*(?:safemode|安全模式)$`)
 )
 
 // IsFilteredNoiseEntry 跨平台判断某条目是否为卸载控件、驱动安装器或 AppSync 自身（用于在对比旧版远端快照时过滤脏条目）
@@ -149,7 +151,13 @@ func IsFilteredNoiseEntry(displayName, exeName string) bool {
 	if exe == "uninst.exe" || exe == "uninstall.exe" || strings.HasPrefix(exe, "unins0") || strings.HasPrefix(exe, "dpinst") {
 		return true
 	}
+	if wechatInstallerExe.MatchString(exe) || exe == "qqpyliveup.exe" {
+		return true
+	}
 	if isDoubaoComponent(CanonicalAppKey(name)) || isDoubaoComponent(CanonicalAppKey(strings.TrimSuffix(exe, ".exe"))) {
+		return true
+	}
+	if (exe == "" || exe == ".") && strings.HasSuffix(name, "卸载") {
 		return true
 	}
 	switch CanonicalAppKey(name) {
@@ -159,6 +167,128 @@ func IsFilteredNoiseEntry(displayName, exeName string) bool {
 		return exe == "" || exe == "git-cmd.exe" || exe == "git-gui.exe" || exe == "git-bash.exe"
 	}
 	return crossPlatformUninstallerNameRe.MatchString(name) || printingDriverRE.MatchString(name)
+}
+
+// IsFilteredInventoryEntry identifies helper products even in old snapshots
+// that no longer have local file metadata or a usable path.
+func IsFilteredInventoryEntry(app model.AppEntry) bool {
+	if isKnownSupportRegistration(app) {
+		return true
+	}
+	publisher, product := normalizeKey(app.Publisher), normalizeKey(app.PEProductName)
+	exe := strings.ToLower(strings.TrimSpace(app.ExeName))
+	if exe == "repair.exe" {
+		name := strings.ToLower(strings.TrimSpace(app.DisplayName))
+		if (strings.HasPrefix(name, "repair ") || strings.HasPrefix(name, "修复")) &&
+			publisher != "" && product == normalizeKey(app.DisplayName) {
+			// A complete product name can identify a standalone repair tool.
+			return false
+		}
+	}
+	if IsFilteredNoiseEntry(app.DisplayName, app.ExeName) {
+		return true
+	}
+	switch exe {
+	case "setlang.exe":
+		return publisher == "microsoftcorporation" && product == "microsoftoffice"
+	case "activation.exe":
+		return publisher == "foxitsoftwareinc" && product == "foxitphantompdfactivation"
+	case "msiexec.exe":
+		name := normalizeKey(app.DisplayName)
+		return publisher == "microsoftcorporation" && product == "windowsinstallerunicode" &&
+			strings.HasPrefix(name, "microsoftvisualstudio2010toolsforofficeruntime") &&
+			(strings.Contains(name, "语言包") || strings.Contains(name, "languagepack"))
+	case "iexplore.exe":
+		name := normalizeKey(app.DisplayName)
+		return publisher == "microsoftcorporation" && product == "internetexplorer" &&
+			(name == "internetexplorer" || name == "windowsinternetexplorer")
+	case "repair.exe":
+		return publisher == "cherubicsoftware" && product == "sagethumbsrepairutility" &&
+			CanonicalAppKey(app.DisplayName) == "sagethumbs"
+	case "acqmod.exe":
+		name := CanonicalAppKey(app.DisplayName)
+		return isAutodeskActivityInsights(app) && (name == "autocadactivityinsights" || name == "保存到web和mobile" || name == "savetowebandmobile")
+	case "baidunetdiskunite.exe":
+		return product == "baidunetdiskunite" && (publisher == "baiducominc" || publisher == "北京度友科技有限公司")
+	case "professional_cpl.exe":
+		return publisher == "wacomcoltd" && product == "wacomtechnologycorpcontrolpanel"
+	}
+	return false
+}
+
+// NormalizeLegacyInventoryEntry corrects two known shortcut/reporting artifacts
+// without replacing the product or version in the old inventory.
+func NormalizeLegacyInventoryEntry(app model.AppEntry) model.AppEntry {
+	if isAutodeskActivityInsights(app) && CanonicalAppKey(app.DisplayName) == "autocad" {
+		app.ExeName, app.PEProductName, app.SignerSubject = "", "", ""
+	}
+	if !app.CustomLocked && !strings.HasPrefix(strings.ToLower(app.Source.ResolvedBy), "manual") &&
+		rhinoSafeModeName.MatchString(normalizeKey(app.DisplayName)) &&
+		strings.EqualFold(app.ExeName, "Rhino.exe") && normalizeKey(app.PEProductName) == "rhinoceros" &&
+		normalizeKey(app.Publisher) == "robertmcneelassociates" {
+		app.DisplayName = "Rhino"
+	}
+	return app
+}
+
+func isAutodeskActivityInsights(app model.AppEntry) bool {
+	publisher := normalizeKey(app.Publisher)
+	return strings.EqualFold(app.ExeName, "AcQMod.exe") && normalizeKey(app.PEProductName) == "autocadactivityinsights" &&
+		(publisher == "autodesk" || publisher == "autodeskinc")
+}
+
+func isAutodeskLauncherAlias(registered, launcher model.AppEntry) bool {
+	return registered.InstallKind == model.InstallKindInstaller && (registered.DiscoverySource == "registry" || registered.DiscoverySource == "") &&
+		launcher.InstallKind != model.InstallKindInstaller && (launcher.DiscoverySource == "muicache" || launcher.DiscoverySource == "") &&
+		strings.EqualFold(launcher.ExeName, "aclauncher.exe") &&
+		CanonicalAppKey(registered.DisplayName) == "autocad" && CanonicalAppKey(launcher.DisplayName) == "autocad" &&
+		normalizeKey(launcher.PEProductName) == "autocad" && normalizeKey(launcher.Publisher) == "autodesk" &&
+		normalizeKey(registered.SignerSubject) == "autodesk" && normalizeKey(launcher.SignerSubject) == "autodesk" &&
+		(isAutodeskActivityInsights(registered) || (strings.EqualFold(registered.ExeName, "acad.exe") && normalizeKey(registered.PEProductName) == "autocad")) &&
+		sameIdentityValue(comparableVersion(registered.Version), comparableVersion(launcher.Version))
+}
+
+// IsRegistrationOnly reports an uninstall record with no application entry point.
+func IsRegistrationOnly(app model.AppEntry) bool {
+	exe := strings.TrimSpace(app.ExeName)
+	return app.DiscoverySource == "registry" && (exe == "" || exe == ".")
+}
+
+func isKnownSupportRegistration(app model.AppEntry) bool {
+	return IsRegistrationOnly(app) &&
+		normalizeKey(app.DisplayName) == "uxpwebviewsupport" &&
+		(normalizeKey(app.Publisher) == "adobeinc" || normalizeKey(app.Publisher) == "adobesystemsincorporated")
+}
+
+func sameIdentityValue(a, b string) bool {
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
+func conflictingIdentityValues(a, b string) bool {
+	return a != "" && b != "" && !strings.EqualFold(a, b)
+}
+
+// NormalizePublisherKey accounts for punctuation differences in publisher metadata.
+func NormalizePublisherKey(publisher string) string {
+	return normalizeKey(publisher)
+}
+
+// launcherPair recognizes an installed application's payload and its signed
+// launcher. Callers must also corroborate that the files belong together.
+func launcherPair(registered, other model.AppEntry) bool {
+	if !sameIdentityValue(normalizeKey(registered.SignerSubject), normalizeKey(other.SignerSubject)) {
+		return false
+	}
+	regExe := strings.TrimSuffix(strings.ToLower(registered.ExeName), ".exe")
+	otherExe := strings.TrimSuffix(strings.ToLower(other.ExeName), ".exe")
+	regProduct, otherProduct := CanonicalAppKey(registered.PEProductName), CanonicalAppKey(other.PEProductName)
+	if regExe != "" && regExe == otherExe && otherProduct == normalizeKey(otherExe) && regProduct == otherProduct+"launcher" {
+		return other.DiscoverySource == "muicache" || other.DiscoverySource == "portable_dir"
+	}
+	regName, otherName := CanonicalAppKey(registered.DisplayName), CanonicalAppKey(other.DisplayName)
+	base, launcher := normalizeKey(regExe), normalizeKey(otherExe)
+	return other.DiscoverySource == "shortcut" && sameIdentityValue(regName, otherName) && base != "" &&
+		(launcher == base+"start" || launcher == base+"launcher")
 }
 
 func isDoubaoComponent(key string) bool {
@@ -186,12 +316,20 @@ func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 		return a.Source.MSIXFamily != "" && !strings.EqualFold(a.Source.MSIXFamily, "msix_alias") &&
 			strings.EqualFold(a.Source.MSIXFamily, b.Source.MSIXFamily)
 	}
-	if a.InstallPath == "" || b.InstallPath == "" || a.Version == "" || b.Version == "" ||
-		comparableVersion(a.Version) != comparableVersion(b.Version) {
+	if conflictingIdentityValues(a.Source.GitHubRepo, b.Source.GitHubRepo) || conflictingIdentityValues(a.Source.WingetID, b.Source.WingetID) {
 		return false
 	}
-	if a.Publisher != "" && b.Publisher != "" && !strings.EqualFold(a.Publisher, b.Publisher) {
+	if isAutodeskLauncherAlias(a, b) || isAutodeskLauncherAlias(b, a) {
+		return true
+	}
+	if d5RenderHelper(a, b) || d5RenderHelper(b, a) {
+		return true
+	}
+	if a.InstallPath == "" || b.InstallPath == "" {
 		return false
+	}
+	if b.DiscoverySource == "registry" && a.DiscoverySource != "registry" {
+		a, b = b, a
 	}
 	nameA, nameB := CanonicalAppKey(a.DisplayName), CanonicalAppKey(b.DisplayName)
 	productA, productB := CanonicalAppKey(a.PEProductName), CanonicalAppKey(b.PEProductName)
@@ -209,6 +347,21 @@ func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 	}
 	rootA, rootB := root(dirA), root(dirB)
 	linkedLocation := dirA == dirB || (rootA == rootB && (dirA == rootA || dirB == rootB))
+	if a.DiscoverySource == "registry" && b.DiscoverySource != "registry" && launcherPair(a, b) {
+		return linkedLocation || (path.Dir(dirB) == dirA && isApplicationBin(path.Base(dirB)))
+	}
+	if !sameIdentityValue(comparableVersion(a.Version), comparableVersion(b.Version)) {
+		return false
+	}
+	publisherA, publisherB := normalizeKey(a.Publisher), normalizeKey(b.Publisher)
+	if conflictingIdentityValues(publisherA, publisherB) {
+		// Legacy snapshots only recorded one publisher. WinRAR's registration
+		// and bundled command-line tool report two specific publisher names.
+		return dirA == dirB && sameProduct && productA == "winrar" &&
+			a.DiscoverySource == "registry" && (b.DiscoverySource == "portable_dir" || b.DiscoverySource == "muicache") &&
+			strings.EqualFold(a.ExeName, "WinRAR.exe") && strings.EqualFold(b.ExeName, "Rar.exe") &&
+			publisherA == "winrargmbh" && publisherB == "alexanderroshal"
+	}
 	if a.ExeName != "" && strings.EqualFold(a.ExeName, b.ExeName) && linkedLocation && (sameProduct || (nameA != "" && nameA == nameB)) {
 		return true
 	}
@@ -221,6 +374,25 @@ func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 	}
 	return (a.DiscoverySource == "registry" && background(b, nameB, productB)) ||
 		(b.DiscoverySource == "registry" && background(a, nameA, productA))
+}
+
+// Old inventories could list the D5 background updater as a second
+// portable installation. Require the registered parent in the same list.
+func d5RenderHelper(parent, helper model.AppEntry) bool {
+	return parent.DiscoverySource == "registry" && helper.DiscoverySource == "muicache" &&
+		parent.InstallKind == model.InstallKindInstaller && !helper.PortableShareAvailable && helper.BackupAsset == nil &&
+		strings.EqualFold(parent.ExeName, "d5_launcher.exe") && strings.EqualFold(helper.ExeName, "iau.exe") &&
+		normalizeKey(parent.Publisher) == "d5inc" && normalizeKey(helper.Publisher) == "d5inc" &&
+		normalizeKey(parent.PEProductName) == "d5render" && normalizeKey(helper.PEProductName) == "d5render" &&
+		normalizeKey(parent.SignerSubject) == "dimension5pteltd" && normalizeKey(helper.SignerSubject) == "dimension5pteltd"
+}
+
+func isApplicationBin(name string) bool {
+	switch strings.ToLower(name) {
+	case "bin", "cmd", "app", "application", "program", "x64", "x86", "arm64":
+		return true
+	}
+	return versionedAppDir.MatchString(name)
 }
 
 func firstNonEmpty(vals ...string) string {

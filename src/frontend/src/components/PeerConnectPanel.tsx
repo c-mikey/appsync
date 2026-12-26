@@ -145,7 +145,7 @@ export function PeerConnectPanel({ initialCode, onPairedSuccess, onNotify, onClo
               配对另一台电脑
             </h2>
             <p className="text-[11.5px]" style={{ color: "var(--ink-secondary)" }}>
-              双方会交换设备名、常用软件、版本、来源及图标。请只与可信设备配对。
+              双方会交换设备名、软件名、版本、来源及图标。可在「本机软件」勾选「仅看共享清单」预览范围。请只与可信设备配对。
             </p>
           </div>
           <button

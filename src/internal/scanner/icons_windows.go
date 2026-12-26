@@ -9,9 +9,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,15 +26,21 @@ func iconResource(raw string) (string, int32) {
 			path, index = strings.TrimSpace(path[:comma]), n
 		}
 	}
-	path = expandWindowsEnv(strings.Trim(path, "\""))
-	if !filepath.IsAbs(path) || len(filepath.VolumeName(path)) != 2 || strings.ContainsAny(path[2:], ":\"") {
-		return "", 0
+	if local := localIconPath(expandWindowsEnv(strings.Trim(path, "\""))); local != "" {
+		return local, int32(index)
+	}
+	return "", 0
+}
+
+func localIconPath(path string) string {
+	if !filepath.IsAbs(path) || len(filepath.VolumeName(path)) != 2 || strings.ContainsAny(path[2:], `:"<>|?*`) {
+		return ""
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".ico", ".dll", ".exe":
-		return filepath.Clean(path), int32(index)
+		return filepath.Clean(path)
 	}
-	return "", 0
+	return ""
 }
 
 func iconFingerprint(path string, index int32) string {
@@ -45,7 +51,53 @@ func iconFingerprint(path string, index int32) string {
 	if err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
-	return strings.ToLower(path) + "|" + strconv.Itoa(int(index)) + "|" + strconv.FormatInt(info.ModTime().UnixNano(), 10)
+	return strings.ToLower(path) + "|" + strconv.Itoa(int(index)) + "|" +
+		strconv.FormatInt(info.ModTime().UnixNano(), 10) + "|" + strconv.FormatInt(info.Size(), 10)
+}
+
+type iconReference struct {
+	Path  string `json:"path"`
+	Index int32  `json:"index"`
+}
+
+func shortcutIconReference(sources []string, exe string) iconReference {
+	var selected iconReference
+	for _, source := range sources {
+		path, index := iconResource(source)
+		if path == "" || (index == 0 && strings.EqualFold(path, exe)) {
+			continue
+		}
+		// Different custom icons for one executable may represent different launchers.
+		if selected.Path != "" && (!strings.EqualFold(selected.Path, path) || selected.Index != index) {
+			return iconReference{}
+		}
+		selected = iconReference{path, index}
+	}
+	return selected
+}
+
+func desktopIconReferences(meta LocalAppMeta) ([]iconReference, string) {
+	resource, index := iconResource(meta.DisplayIcon)
+	exe := localIconPath(strings.TrimSpace(meta.RawExePath))
+	if !strings.EqualFold(filepath.Ext(exe), ".exe") ||
+		strings.Contains(strings.ToLower(exe), `\microsoft\windowsapps\`) {
+		exe = ""
+	}
+	candidates := []iconReference{{resource, index}, {exe, 0}}
+	if exe != "" && iconFingerprint(exe, 0) != "" {
+		candidates = append(candidates, shortcutIconReference(meta.ShortcutIconSources, exe))
+	}
+	var references []iconReference
+	var fingerprints []string
+	for _, ref := range candidates {
+		stamp := iconFingerprint(ref.Path, ref.Index)
+		if stamp == "" || slices.Contains(fingerprints, stamp) {
+			continue
+		}
+		references = append(references, ref)
+		fingerprints = append(fingerprints, stamp)
+	}
+	return references, strings.Join(fingerprints, "|")
 }
 
 // Prefer an unplated resource from this exact app's manifest. The shell
@@ -61,11 +113,11 @@ func packageLogo(path string) []byte {
 		".targetsize-96", ".scale-400", ".scale-200", "", ".scale-100",
 	} {
 		candidate := base + suffix + ".png"
-		if st, err := os.Lstat(candidate); err != nil || !st.Mode().IsRegular() || st.Size() > 2<<20 {
+		if st, err := os.Lstat(candidate); err != nil || !st.Mode().IsRegular() || st.Size() > maxIconPNGSize {
 			continue
 		}
-		if raw, err := os.ReadFile(candidate); err == nil && validIconPNG(raw) {
-			if normalized, err := normalizeAppIconPNG(raw); err == nil {
+		if raw, err := os.ReadFile(candidate); err == nil && usableIconPNG(raw) {
+			if normalized, err := normalizeAppIconPNG(raw); err == nil && usableIconPNG(normalized) {
 				return normalized
 			}
 		}
@@ -83,49 +135,36 @@ func ExtractAppIconsBatch(ctx context.Context, cacheDir string, metaMap map[stri
 	_ = os.MkdirAll(cacheDir, 0o755)
 
 	type pendingJob struct {
-		Cache    string `json:"-"`
-		StartID  string `json:"startId"`
-		Resource string `json:"resource"`
-		Index    int32  `json:"index"`
-		ExePath  string `json:"exePath"`
-		OutFile  string `json:"outFile"`
+		Cache     string          `json:"-"`
+		StartID   string          `json:"startId"`
+		Resources []iconReference `json:"resources"`
+		OutFile   string          `json:"outFile"`
 	}
 	var pending []pendingJob
 	owners := make(map[string][]string)
 
 	for appID, meta := range metaMap {
-		exe := strings.TrimSpace(meta.RawExePath)
 		var job pendingJob
 		var key string
 		if family, _ := parseMSIXAppID(meta.StartID); family != "" && strings.EqualFold(family, meta.MSIXFamily) {
 			job.StartID = meta.StartID
 			key = "start|" + meta.StartID + "|" + meta.PackageVersion + "|" + meta.DisplayIcon
 		} else {
-			resource, index := iconResource(meta.DisplayIcon)
-			if stamp := iconFingerprint(resource, index); stamp != "" {
-				job.Resource, job.Index, key = resource, index, stamp
-			}
-			if !strings.Contains(strings.ToLower(exe), `\microsoft\windowsapps\`) &&
-				(index != 0 || !strings.EqualFold(exe, job.Resource)) {
-				if stamp := iconFingerprint(exe, 0); stamp != "" {
-					job.ExePath = exe
-					key += "|" + stamp
-				}
-			}
+			job.Resources, key = desktopIconReferences(meta)
 		}
 		if key == "" {
 			continue
 		}
 		sum := sha1.Sum([]byte(key))
-		iconFile := filepath.Join(cacheDir, "v3_"+hex.EncodeToString(sum[:8])+".png")
-		if raw, err := os.ReadFile(iconFile); err == nil && validIconPNG(raw) {
-			result[appID] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
+		iconFile := filepath.Join(cacheDir, "v4_"+hex.EncodeToString(sum[:8])+".png")
+		if raw, err := os.ReadFile(iconFile); err == nil && usableIconPNG(raw) {
+			result[appID] = iconDataPrefix + base64.StdEncoding.EncodeToString(raw)
 			continue
 		}
 		if job.StartID != "" {
 			if raw := packageLogo(meta.DisplayIcon); len(raw) > 0 {
 				_ = os.WriteFile(iconFile, raw, 0o644)
-				result[appID] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
+				result[appID] = iconDataPrefix + base64.StdEncoding.EncodeToString(raw)
 				continue
 			}
 		}
@@ -189,28 +228,19 @@ public static class HiResIconExtractor {
     private static extern bool DestroyIcon(IntPtr hIcon);
 
     public static Bitmap ExtractBest(string path, int index) {
-        int[] sizes = new int[] { 128, 64, 48 };
+        int[] sizes = new int[] { 128, 64, 48, 32, 16 };
         foreach (int sz in sizes) {
             IntPtr[] hIcons = new IntPtr[1];
             uint[] ids = new uint[1];
             uint count = PrivateExtractIcons(path, index, sz, sz, hIcons, ids, 1, 0);
-            if (count > 0 && hIcons[0] != IntPtr.Zero) {
+            if (count == 1 && hIcons[0] != IntPtr.Zero) {
                 try {
                     using (Icon ico = Icon.FromHandle(hIcons[0])) {
-                        Bitmap bmp = ico.ToBitmap();
-                        if (bmp != null && bmp.Width >= 32) {
-                            return bmp;
-                        }
-                        if (bmp != null) bmp.Dispose();
+                        return ico.ToBitmap();
                     }
                 } finally {
                     DestroyIcon(hIcons[0]);
                 }
-            }
-        }
-        if (index == 0 && path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) {
-            using (Icon fallback = Icon.ExtractAssociatedIcon(path)) {
-                if (fallback != null) return fallback.ToBitmap();
             }
         }
         return null;
@@ -220,18 +250,26 @@ public static class HiResIconExtractor {
 Add-Type -TypeDefinition $code -ReferencedAssemblies System.Drawing
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 $jobs = [Console]::In.ReadToEnd() | ConvertFrom-Json
-foreach ($j in $jobs) {
+function Save-Icon([string]$path, [int]$index, [string]$id, [string]$outFile) {
   $bmp = $null
   try {
-    if ($j.startId) { $bmp = [HiResIconExtractor]::StartIcon($j.startId) }
-    if ($j.resource) {
-      try { $bmp = [HiResIconExtractor]::ExtractBest($j.resource, $j.index) } catch {}
+    if ($id) {
+      $bmp = [HiResIconExtractor]::StartIcon($id)
+    } else {
+      $bmp = [HiResIconExtractor]::ExtractBest($path, $index)
     }
-    if (!$bmp -and $j.exePath) { $bmp = [HiResIconExtractor]::ExtractBest($j.exePath, 0) }
-    if ($bmp) {
-      $bmp.Save($j.outFile, [System.Drawing.Imaging.ImageFormat]::Png)
-    }
+    if ($bmp) { $bmp.Save($outFile, [System.Drawing.Imaging.ImageFormat]::Png) }
   } catch {} finally { if ($bmp) { $bmp.Dispose() } }
+}
+foreach ($j in $jobs) {
+  if ($j.startId) {
+    Save-Icon -id $j.startId -outFile ($j.outFile + '.0')
+  } else {
+    for ($i = 0; $i -lt $j.resources.Count; $i++) {
+      $ref = $j.resources[$i]
+      Save-Icon -path $ref.path -index $ref.index -outFile ($j.outFile + '.' + $i)
+    }
+  }
 }
 `
 		// Never expose a partial or unnormalized image to another concurrent scan.
@@ -251,42 +289,27 @@ foreach ($j in $jobs) {
 		_ = cmd.Run()
 
 		for _, j := range pending {
-			raw, err := os.ReadFile(j.OutFile)
-			if err != nil || !validIconPNG(raw) {
-				continue
-			}
-			normalized, err := normalizeAppIconPNG(raw)
-			if err != nil {
-				continue
-			}
-			if os.WriteFile(j.OutFile, normalized, 0o644) == nil {
-				_ = os.Rename(j.OutFile, j.Cache)
-			}
-			url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(normalized)
-			for _, id := range owners[j.Cache] {
-				result[id] = url
+			for i := range max(1, len(j.Resources)) {
+				path := j.OutFile + "." + strconv.Itoa(i)
+				raw, err := os.ReadFile(path)
+				if err != nil || !usableIconPNG(raw) {
+					continue
+				}
+				normalized, err := normalizeAppIconPNG(raw)
+				if err != nil || !usableIconPNG(normalized) {
+					continue
+				}
+				if os.WriteFile(path, normalized, 0o644) == nil {
+					_ = os.Rename(path, j.Cache)
+				}
+				url := iconDataPrefix + base64.StdEncoding.EncodeToString(normalized)
+				for _, id := range owners[j.Cache] {
+					result[id] = url
+				}
+				break
 			}
 		}
 	}
 
 	return result
-}
-
-func validIconPNG(raw []byte) bool {
-	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width > 512 || cfg.Height > 512 {
-		return false
-	}
-	img, err := png.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return false
-	}
-	for y := 0; y < cfg.Height; y++ {
-		for x := 0; x < cfg.Width; x++ {
-			if _, _, _, alpha := img.At(x, y).RGBA(); alpha > 0x2000 {
-				return true
-			}
-		}
-	}
-	return false
 }

@@ -57,6 +57,7 @@ export class InstallBatchState {
 
 export class InstallTask {
     "appId": string;
+    "verifiedAppId"?: string;
     "displayName": string;
     "status": TaskStatus;
     "channel"?: string;

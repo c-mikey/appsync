@@ -1,5 +1,5 @@
 import { api } from "../api";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Ban,
   CheckCircle2,
@@ -15,14 +15,38 @@ import type { InstallBatchState, InstallTask } from "../types";
 
 interface Props {
   initialState: InstallBatchState;
-  onView: (task: InstallTask) => void;
+  onView: (task: InstallTask, signal: AbortSignal) => Promise<void>;
   onCancel: () => Promise<void>;
-  onClose: (refreshed: boolean) => void;
+  onClose: () => void;
 }
 
 export function InstallProgressModal({ initialState, onCancel, onClose, onView }: Props) {
   const state = initialState;
   const [cancelling, setCancelling] = useState(false);
+  const [viewingId, setViewingId] = useState<string | null>(null);
+  const viewRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => viewRequest.current?.abort(), []);
+
+  function close() {
+    viewRequest.current?.abort();
+    onClose();
+  }
+
+  async function view(task: InstallTask) {
+    if (viewRequest.current) return;
+    const request = new AbortController();
+    viewRequest.current = request;
+    setViewingId(task.appId);
+    try {
+      await onView(task, request.signal);
+    } catch (e) {
+      if (!request.signal.aborted) throw e;
+    } finally {
+      viewRequest.current = null;
+      if (!request.signal.aborted) setViewingId(null);
+    }
+  }
+
   async function handleStopClick() {
     setCancelling(true);
     try { await onCancel(); } finally { setCancelling(false); }
@@ -34,7 +58,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose, onView }
 
   return (
     <div
-      onClick={() => onClose(!state.running)}
+      onClick={close}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-md"
     >
       <div
@@ -86,7 +110,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose, onView }
             </div>
           </div>
           <button
-            onClick={() => onClose(!state.running)}
+            onClick={close}
             className="apple-press flex h-7 w-7 items-center justify-center rounded-full"
             style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
             title={state.running ? "隐藏到后台继续执行" : "关闭"}
@@ -97,7 +121,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose, onView }
 
         <div className="flex-1 space-y-2.5 overflow-auto p-6">
           {state.tasks.map((t) => (
-            <TaskRow key={t.appId} task={t} onView={onView} />
+            <TaskRow key={t.appId} task={t} viewingId={viewingId} onView={view} />
           ))}
         </div>
 
@@ -111,7 +135,9 @@ export function InstallProgressModal({ initialState, onCancel, onClose, onView }
           <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
             {state.running
               ? "停止会取消待处理项，已启动的系统安装程序可能继续运行。"
-              : state.succeeded === state.total ? "已验证的软件可在「本机软件」查看。" : "需手动安装的项目，请在安装后刷新软件列表。"}
+              : state.succeeded === state.total ? "已验证的软件可在「本机软件」查看。"
+              : state.tasks.some(task => task.status === "unverified") ? "待复核的项目，请按对应提示操作后刷新本机软件列表。"
+              : state.tasks.some(task => task.status === "opened_browser") ? "需手动安装的项目，请在安装后刷新本机软件列表。" : ""}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             {state.running && (
@@ -130,7 +156,7 @@ export function InstallProgressModal({ initialState, onCancel, onClose, onView }
               </button>
             )}
             <button
-              onClick={() => onClose(!state.running)}
+              onClick={close}
               className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold"
               style={
                 state.running
@@ -154,7 +180,11 @@ export function InstallProgressModal({ initialState, onCancel, onClose, onView }
   );
 }
 
-function TaskRow({ task, onView }: { task: InstallTask; onView: Props["onView"] }) {
+function TaskRow({ task, viewingId, onView }: {
+  task: InstallTask;
+  viewingId: string | null;
+  onView: (task: InstallTask) => Promise<void>;
+}) {
   const [error, setError] = useState("");
   const isDone = task.status === "done";
   const isBrowser = task.status === "opened_browser";
@@ -189,6 +219,7 @@ function TaskRow({ task, onView }: { task: InstallTask; onView: Props["onView"] 
             >
               {task.channel === "winget"
                 ? "WinGet"
+                : task.channel === "winget_manifest" ? "厂商安装包"
                 : task.channel === "github_release"
                 ? "GitHub Releases"
                 : task.channel === "lan_peer"
@@ -232,7 +263,11 @@ function TaskRow({ task, onView }: { task: InstallTask; onView: Props["onView"] 
       {isDone && <div className="mt-2 space-y-1">
         {task.targetPath?.toLowerCase().endsWith(".exe") && <p>已解压到上方位置，无需运行安装向导。</p>}
         <div className="flex gap-4 font-semibold" style={{color:"var(--accent)"}}>
-          <button onClick={() => onView(task)}>在本机软件中查看</button>
+          {task.verifiedAppId && <button disabled={viewingId !== null} className="disabled:opacity-50"
+            onClick={() => {
+              setError("");
+              void onView(task).catch(e => setError(String(e)));
+            }}>{viewingId === task.appId ? "正在定位…" : "在本机软件中查看"}</button>}
           {task.targetPath && <button onClick={() => void api.revealInstalledApp(task.appId).catch(e => setError(String(e)))}>打开文件位置</button>}
         </div>
         {error && <p role="alert">{error}</p>}

@@ -4,6 +4,7 @@ package uninstaller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +19,11 @@ import (
 )
 
 var msixFamilyPattern = regexp.MustCompile(`(?i)^[a-z0-9.-]{3,50}_[a-z0-9]{13}$`)
+var msixFullNamePattern = regexp.MustCompile(`(?i)^[a-z0-9.-]{3,50}_[0-9.]+_[a-z0-9]+_[a-z0-9.~\-]*_[a-z0-9]{13}$`)
+
+type msixRemovalTarget struct {
+	Main, Removal string
+}
 
 func isRemovableMSIXFamily(family string) bool {
 	if !msixFamilyPattern.MatchString(family) {
@@ -67,30 +73,68 @@ foreach ($pkg in $packages) {
 # Windows services the main package through its parent when it belongs to a bundle.
 $target = $main[0]
 if ($bundles.Count -eq 1) { $target = $bundles[0] }
+if ($env:APPSYNC_MSIX_PREVIEW -eq '1') {
+  [PSCustomObject]@{ Main = $main[0].PackageFullName; Removal = $target.PackageFullName } | ConvertTo-Json -Compress
+  exit 0
+}
+if ($main[0].PackageFullName -ine $env:APPSYNC_MSIX_EXPECTED_MAIN -or
+    $target.PackageFullName -ine $env:APPSYNC_MSIX_EXPECTED_REMOVAL) { exit 14 }
 Appx\Remove-AppxPackage -Package $target.PackageFullName -Confirm:$false -ErrorAction Stop | Out-Null
 if (@(Find-TargetPackages).Count -gt 0) { exit 13 }
 Write-Output 'APPSYNC_MSIX_REMOVED'
 exit 0
 `
 
-func runMSIXUninstall(ctx context.Context, family string) StandardUninstallResult {
-	if !isRemovableMSIXFamily(family) {
+func captureMSIXTarget(ctx context.Context, family, version string) (msixRemovalTarget, error) {
+	if !isRemovableMSIXFamily(family) || version == "" {
+		return msixRemovalTarget{}, errChangedInstallation
+	}
+	windowsDir, err := windows.GetSystemWindowsDirectory()
+	if err != nil {
+		return msixRemovalTarget{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := msixRemovalCommand(ctx, family, windowsDir, loadSystemAppxModule+msixUninstallScript)
+	cmd.Env = append(cmd.Env, "APPSYNC_MSIX_PREVIEW=1")
+	out, err := cmd.Output()
+	var target msixRemovalTarget
+	name, _, _ := strings.Cut(family, "_")
+	if err != nil || json.Unmarshal(out, &target) != nil || !target.valid() ||
+		!strings.HasPrefix(strings.ToLower(target.Main), strings.ToLower(name+"_"+version+"_")) {
+		return msixRemovalTarget{}, errChangedInstallation
+	}
+	return target, nil
+}
+
+func (target msixRemovalTarget) valid() bool {
+	return msixFullNamePattern.MatchString(target.Main) && msixFullNamePattern.MatchString(target.Removal)
+}
+
+func runMSIXUninstall(ctx context.Context, family string, target msixRemovalTarget) StandardUninstallResult {
+	if !isRemovableMSIXFamily(family) || !target.valid() {
 		return StandardUninstallResult{ExitCode: -1, Message: "未能确认可卸载的 Store 应用包"}
 	}
 	windowsDir, err := windows.GetSystemWindowsDirectory()
 	if err != nil {
 		return StandardUninstallResult{ExitCode: -1, Message: "无法定位 Windows 系统目录"}
 	}
-	return executeMSIXUninstall(ctx, family, windowsDir, loadSystemAppxModule+msixUninstallScript)
+	return executeMSIXUninstall(ctx, family, windowsDir, loadSystemAppxModule+msixUninstallScript, target)
 }
 
-func executeMSIXUninstall(ctx context.Context, family, windowsDir, script string) StandardUninstallResult {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
+func msixRemovalCommand(ctx context.Context, family, windowsDir, script string) *exec.Cmd {
 	powershell := filepath.Join(windowsDir, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	cmd := exec.CommandContext(ctx, powershell, "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Env = append(os.Environ(), "APPSYNC_MSIX_FAMILY="+family, "APPSYNC_MSIX_WINDOWS_DIR="+windowsDir)
+	return cmd
+}
+
+func executeMSIXUninstall(ctx context.Context, family, windowsDir, script string, target msixRemovalTarget) StandardUninstallResult {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := msixRemovalCommand(ctx, family, windowsDir, script)
+	cmd.Env = append(cmd.Env, "APPSYNC_MSIX_PREVIEW=0", "APPSYNC_MSIX_EXPECTED_MAIN="+target.Main, "APPSYNC_MSIX_EXPECTED_REMOVAL="+target.Removal)
 	out, err := cmd.Output()
 	if ctx.Err() != nil {
 		return StandardUninstallResult{ExitCode: -1, Message: "卸载已中断，当前状态无法确认，请刷新软件清单"}
@@ -113,6 +157,8 @@ func executeMSIXUninstall(ctx context.Context, family, windowsDir, script string
 		result.Message = "此应用包由系统保护或当前状态无法卸载"
 	case 13:
 		result.Message = "Windows 仍检测到此应用包，卸载尚未完成"
+	case 14:
+		result.Message = errChangedInstallation.Error()
 	default:
 		result.Message = fmt.Sprintf("Windows 未完成应用卸载（退出码 %d）", result.ExitCode)
 	}

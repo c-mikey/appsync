@@ -6,6 +6,27 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 )
 
+func TestTruncatedLegacyCompanyRequiresOtherIdentityEvidence(t *testing.T) {
+	app := model.AppEntry{AppID: "vendor.editor", DisplayName: "Editor", PEProductName: "Editor", ExeName: "Editor.exe", Publisher: "Maker", SignerSubject: "Maker Co."}
+	full := app
+	full.SignerSubject = "Maker Co., Ltd."
+	if !SameStrongIdentity(app, full) || !SameStrongIdentity(full, app) {
+		t.Fatal("legacy signer split one product")
+	}
+	for _, edit := range []func(*model.AppEntry){
+		func(a *model.AppEntry) { a.Publisher = "Different" },
+		func(a *model.AppEntry) { a.PEProductName = "Different" },
+		func(a *model.AppEntry) { a.ExeName = "other.exe" },
+		func(a *model.AppEntry) { a.SignerSubject = "Maker Co., Partner Ltd." },
+	} {
+		other := full
+		edit(&other)
+		if SameStrongIdentity(app, other) {
+			t.Fatal("partial signer overrode contradictory identity")
+		}
+	}
+}
+
 func TestCompareManifests(t *testing.T) {
 	local := model.MachineManifest{
 		MachineID:   "pc-a",
@@ -83,6 +104,58 @@ func TestCompareManifestsLeavesRepeatedExecutableAmbiguous(t *testing.T) {
 	diff = CompareManifests(local, remote)
 	if diff.AmbiguousCount != 1 || diff.SyncedCount != 1 {
 		t.Fatalf("the unique stronger ID should out-rank the executable match: %+v", diff)
+	}
+}
+
+func TestCompareManifestsChecksPublisherBeforeTreatingAnAppAsInstalled(t *testing.T) {
+	remoteApp := model.AppEntry{AppID: "remote.utility", DisplayName: "Utility", ExeName: "Utility.exe", Publisher: "Example Tools, Inc.", Version: "2.0"}
+	unrelated := remoteApp
+	unrelated.AppID, unrelated.Publisher = "unrelated.utility", "Different Publisher"
+	local := model.MachineManifest{Apps: []model.AppEntry{unrelated}}
+	remote := model.MachineManifest{Apps: []model.AppEntry{remoteApp}}
+	diff := CompareManifests(local, remote)
+	if diff.AmbiguousCount != 1 || diff.SyncedCount != 0 {
+		t.Fatalf("same product and executable names overrode a publisher conflict: %+v", diff)
+	}
+	installed := remoteApp
+	installed.AppID, installed.Publisher, installed.Version = "local.utility", "Example Tools Inc", "1.1"
+	for _, apps := range [][]model.AppEntry{{unrelated, installed}, {installed, unrelated}} {
+		local.Apps = apps
+		diff = CompareManifests(local, remote)
+		if diff.OutdatedCount != 1 || diff.AmbiguousCount != 0 || diff.MissingCount != 0 {
+			t.Fatalf("unrelated publisher obscured the corroborated installed product: %+v", diff)
+		}
+	}
+}
+
+func TestCompareManifestsRegistrationOnlyDoesNotProvePresence(t *testing.T) {
+	residue := model.AppEntry{
+		AppID: "example.product", DisplayName: "Product", Publisher: "Example",
+		InstallKind: model.InstallKindInstaller, DiscoverySource: "registry", Version: "1.0",
+		ActuallyUsed: true, Source: model.SourceInfo{WingetID: "Example.Product"},
+	}
+	remoteApp := residue
+	remoteApp.ExeName = "product.exe"
+	local := model.MachineManifest{Apps: []model.AppEntry{residue}}
+	remote := model.MachineManifest{Apps: []model.AppEntry{remoteApp}}
+	diff := CompareManifests(local, remote)
+	if diff.MissingCount != 1 || diff.SyncedCount != 0 || SameStrongIdentity(residue, remoteApp) {
+		t.Fatalf("a leftover uninstall record masked a missing application: %+v", diff)
+	}
+	local.Apps[0].DiscoverySource = ""
+	if diff := CompareManifests(local, remote); diff.MissingCount != 1 {
+		t.Fatalf("an older record without an entry point masked a missing application: %+v", diff)
+	}
+	local.Apps[0].DiscoverySource = "registry"
+	remote.Apps[0].ExeName = ""
+	if diff := CompareManifests(local, remote); len(diff.Items) != 0 {
+		t.Fatalf("a leftover remote record is an installation candidate: %+v", diff)
+	}
+	local.Apps[0].ExeName = "product.exe"
+	local.Apps[0].ActuallyUsed = false
+	remote.Apps = []model.AppEntry{remoteApp}
+	if diff := CompareManifests(local, remote); diff.SyncedCount != 1 {
+		t.Fatalf("a background application with a valid entry did not match: %+v", diff)
 	}
 }
 

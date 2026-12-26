@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -67,14 +69,12 @@ func TestPackageIconUsesUnplatedResourceAndInvalidatesOnUpdate(t *testing.T) {
 }
 
 func TestSharedIconIsNormalizedOnce(t *testing.T) {
-	exe := filepath.Join(os.Getenv("SystemRoot"), "notepad.exe")
-	if _, err := os.Stat(exe); err != nil {
-		t.Skip("notepad unavailable")
-	}
 	dir := t.TempDir()
+	resource := filepath.Join(dir, "Shared.ico")
+	writeTestICO(t, resource)
 	apps := map[string]LocalAppMeta{
-		"first":   {DisplayIcon: exe + ",0"},
-		"second":  {DisplayIcon: exe + ",0"},
+		"first":   {DisplayIcon: resource + ",0"},
+		"second":  {DisplayIcon: resource + ",0"},
 		"missing": {},
 	}
 	cold := ExtractAppIconsBatch(context.Background(), dir, apps)
@@ -82,5 +82,83 @@ func TestSharedIconIsNormalizedOnce(t *testing.T) {
 	if len(cold) != 2 || cold["first"] == "" || cold["first"] != cold["second"] ||
 		cold["first"] != warm["first"] || cold["second"] != warm["second"] {
 		t.Fatal("shared resource must return identical PNGs, and missing evidence must stay missing")
+	}
+}
+
+func TestWindowsIconRequiresAnExplicitResource(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	linkedIcon := filepath.Join(dir, "Launcher.ico")
+	writeTestICO(t, linkedIcon)
+	missingResource := filepath.Join(dir, "Removed.ico")
+	apps := map[string]LocalAppMeta{
+		"resource-free": {RawExePath: exe},
+		"linked": {
+			RawExePath:          exe,
+			DisplayIcon:         missingResource,
+			ShortcutIconSources: []string{linkedIcon + ",0"},
+		},
+		"ambiguous": {
+			RawExePath:          exe,
+			ShortcutIconSources: []string{linkedIcon + ",0", linkedIcon + ",1"},
+		},
+		"missing-entry": {
+			RawExePath:          filepath.Join(dir, "missing.exe"),
+			ShortcutIconSources: []string{linkedIcon + ",0"},
+		},
+	}
+	icons := ExtractAppIconsBatch(context.Background(), dir, apps)
+	if len(icons) != 1 || !IsUsableAppIcon(icons["linked"]) {
+		t.Fatalf("expected a real icon solely for the exact shortcut resource, got %d icons", len(icons))
+	}
+	if err := os.Remove(linkedIcon); err != nil {
+		t.Fatal(err)
+	}
+	if got := ExtractAppIconsBatch(context.Background(), dir, apps); len(got) != 0 {
+		t.Fatalf("removed shortcut image must invalidate the cache, got %d icons", len(got))
+	}
+}
+
+func writeTestICO(t *testing.T, path string) {
+	t.Helper()
+	img := image.NewUniform(color.RGBA{R: 0xe2, G: 0x62, B: 0x31, A: 0xff})
+	bitmap := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	draw.Draw(bitmap, bitmap.Bounds(), img, image.Point{}, draw.Src)
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, bitmap); err != nil {
+		t.Fatal(err)
+	}
+	header := []byte{0, 0, 1, 0, 1, 0, 32, 32, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 22, 0, 0, 0}
+	binary.LittleEndian.PutUint32(header[14:18], uint32(encoded.Len()))
+	if err := os.WriteFile(path, append(header, encoded.Bytes()...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIsUsableAppIconValidatesPeerData(t *testing.T) {
+	for _, data := range []string{
+		"",
+		"https://example.com/logo.png",
+		iconDataPrefix + "invalid!",
+		iconDataPrefix + base64.StdEncoding.EncodeToString([]byte("not a PNG")),
+	} {
+		if IsUsableAppIcon(data) {
+			t.Errorf("invalid image accepted: %q", data)
+		}
+	}
+	for _, img := range []image.Image{
+		image.NewNRGBA(image.Rect(0, 0, 16, 16)),
+		image.NewNRGBA(image.Rect(0, 0, maxIconSide+1, 1)),
+	} {
+		var encoded bytes.Buffer
+		if err := png.Encode(&encoded, img); err != nil {
+			t.Fatal(err)
+		}
+		if IsUsableAppIcon(iconDataPrefix + base64.StdEncoding.EncodeToString(encoded.Bytes())) {
+			t.Errorf("unusable PNG accepted: %v", img.Bounds())
+		}
 	}
 }

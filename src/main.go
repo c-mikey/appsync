@@ -174,22 +174,38 @@ func main() {
 // may still own its WebView2 profile. Reusing that profile can leave the new
 // window blank. Keep the actual AppSync store and pairing data in place.
 func updateWebviewPath(exe, dataDir, version string) string {
-	if _, err := os.Lstat(exe + ".old"); os.IsNotExist(err) {
-		return ""
+	if _, err := os.Lstat(exe + ".old"); !os.IsNotExist(err) {
+		return filepath.Join(dataDir, "update-webview", version)
 	}
-	return filepath.Join(dataDir, "update-webview", version)
+	// New portable installs keep WebView2 state beside the config. Existing
+	// users retain their original theme, guide and selected device after an
+	// in-place update. Wails ignores WEBVIEW2_USER_DATA_FOLDER on Windows.
+	local := filepath.Join(dataDir, "webview")
+	if _, err := os.Lstat(local); os.IsNotExist(err) {
+		if roaming := os.Getenv("APPDATA"); filepath.IsAbs(roaming) {
+			legacy := filepath.Join(roaming, filepath.Base(exe), "EBWebView")
+			if info, err := os.Stat(legacy); err == nil && info.IsDir() {
+				return ""
+			}
+		}
+	}
+	return local
 }
 
 // resolveLocalDataDir 开发模式保存在项目根目录 .localdata；
 // Windows 发布便携模式保存在 appsync.exe 同级 data 目录；
 // macOS .app 打包模式保存在标准 ~/Library/Application Support/AppSync（避免 .app 只读权限问题）。
 func resolveLocalDataDir() string {
-	if wd, err := os.Getwd(); err == nil {
-		if filepath.Base(wd) == "src" {
-			return filepath.Join(filepath.Dir(wd), ".localdata")
-		}
-		if _, err := os.Stat(filepath.Join(wd, "src", "go.mod")); err == nil {
-			return filepath.Join(wd, ".localdata")
+	// Packaged builds receive a v-prefixed version from the release scripts.
+	// A shortcut's working directory must never switch their device identity.
+	if !strings.HasPrefix(selfupdate.CurrentVersion, "v") {
+		if wd, err := os.Getwd(); err == nil {
+			if filepath.Base(wd) == "src" {
+				wd = filepath.Dir(wd)
+			}
+			if _, err := os.Stat(filepath.Join(wd, "src", "go.mod")); err == nil {
+				return filepath.Join(wd, ".localdata")
+			}
 		}
 	}
 	if runtime.GOOS == "darwin" {

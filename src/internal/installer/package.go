@@ -77,19 +77,27 @@ func installationIssue(err error) installResult {
 	return failedInstallation(err)
 }
 
-func (j installJob) openWebsite() installResult {
-	if result := j.checkAuthorization(); result.status != "" {
-		return result
-	}
-	src := j.app.Source
+// ManualDownloadPage is shared by the listing, confirmation and launch paths.
+func ManualDownloadPage(src model.SourceInfo) string {
 	for _, candidate := range []string{src.DownloadPageURL, src.HomepageURL} {
 		u, err := url.Parse(strings.TrimSpace(candidate))
 		if err != nil || u == nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
 			u.User != nil || scanner.IsMachineUpdaterURL(candidate) {
 			continue
 		}
-		if err := openURLInBrowser(j.ctx, u.String()); err != nil {
-			return installResult{status: StatusUnverified, message: fmt.Sprintf("无法打开下载页，请手动访问 %s（%v）", u.String(), err)}
+		return u.String()
+	}
+	return ""
+}
+
+func (j installJob) openWebsite() installResult {
+	if result := j.checkAuthorization(); result.status != "" {
+		return result
+	}
+	src := j.app.Source
+	if page := ManualDownloadPage(src); page != "" {
+		if err := openURLInBrowser(j.ctx, page); err != nil {
+			return installResult{status: StatusUnverified, message: fmt.Sprintf("无法打开下载页，请手动访问 %s（%v）", page, err)}
 		}
 		note := "已打开来源页，请手动确认及安装"
 		if src.ShareCode != "" {

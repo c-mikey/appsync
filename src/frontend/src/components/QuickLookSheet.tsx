@@ -1,4 +1,5 @@
 import { downloadSource, installationOrigin, verifiedDeployment } from "../workflow";
+import { Browser } from "@wailsio/runtime";
 import React, { useEffect, useState } from "react";
 import {
   Archive,
@@ -58,6 +59,7 @@ export function QuickLookSheet({
 }: Props) {
   const [editingSource, setEditingSource] = useState(false);
   const [savingSource, setSavingSource] = useState(false);
+  const [openError, setOpenError] = useState("");
   const [ghInput, setGhInput] = useState(app.source.githubRepo || "");
   const [wingetInput, setWingetInput] = useState(app.source.wingetId || "");
   const [urlInput, setUrlInput] = useState(
@@ -109,12 +111,18 @@ export function QuickLookSheet({
       : "包管理器";
 
   const source = downloadSource(app);
+  const repo = app.source.githubRepo || "";
+  const releasePage = !app.customLocked && !!repo && /^[a-z\d][a-z\d_.-]*\/[a-z\d][a-z\d_.-]*$/i.test(repo)
+    && !repo.includes("..") && !/^ai/i.test(app.source.resolvedBy || "") ? "https://github.com/" + repo + "/releases" : "";
+  const vendorPage = ["product_catalog", "builtin_catalog"].includes(app.source.resolvedBy || "") ? app.source.homepageUrl : "";
+  const moreInfo = releasePage || vendorPage;
   const deployment = verifiedDeployment(app);
   const evidence: Record<string, string> = {
     app_updater_meta: "软件内置的更新配置", electron_meta: "软件包中登记的项目",
     registry_url: "系统登记的网址", known_source: "发布者、产品名与程序入口匹配",
     builtin_catalog: "本机软件信息与产品目录匹配", winget_registration: "WinGet 安装记录",
     winget_catalog: "安装登记与 WinGet 目录匹配",
+    product_catalog: "软件名、发布者、入口与产品目录相符，安装前将复核厂商安装包",
   };
 
   return (
@@ -173,7 +181,9 @@ export function QuickLookSheet({
         <div className="mt-3 space-y-1 break-words text-xs text-[var(--ink-secondary)]">
           <p>原安装渠道 · {installationOrigin(app)}</p>
           {deployment && <p>当前版本由 AppSync 通过 {deployment} 安装或更新</p>}
-          {!!updateInfo?.message && !updateInfo.hasUpdate && <p>更新检查 · {updateInfo.message}</p>}
+          {!!updateInfo?.message && !updateInfo.hasUpdate && <p style={updateInfo.failed ? {color:"var(--warn)"} : undefined}>更新检查 · {updateInfo.message}</p>}
+          {!updateInfo && !app.locationUnavailable && !app.customLocked && app.installKind === "unknown" &&
+            <p>还不能确认安装方式，请使用软件自带的更新功能，以免覆盖原文件。</p>}
         </div>
         <div
           className="mt-4 space-y-3 rounded-[15px] p-3.5 text-xs"
@@ -262,7 +272,7 @@ export function QuickLookSheet({
                 </span>
                 {source.address && (
                   <button
-                    onClick={() => onCopy("下载来源", source.address)}
+                    onClick={() => onCopy(source.prefix, source.address)}
                     className="apple-press inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
                     style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
                   >
@@ -275,6 +285,13 @@ export function QuickLookSheet({
 
           {!editingSource && source.label && evidence[app.source.resolvedBy || ""] &&
             <p className="text-[11px] text-[var(--ink-secondary)]">依据 · {evidence[app.source.resolvedBy || ""]}</p>}
+          {!editingSource && moreInfo?.startsWith("https://") && (
+            <button className="text-[var(--accent)] underline" title={moreInfo}
+              onClick={() => void Browser.OpenURL(moreInfo).catch(() => setOpenError("无法打开浏览器，请复制地址后访问。"))}>
+              {releasePage ? "查看 GitHub 发布页" : "打开厂商网站"}
+            </button>
+          )}
+          {openError && <p role="alert">{openError}</p>}
           {app.source.shareCode && (
             <div
               className="flex items-center justify-between border-t pt-2.5"
@@ -374,7 +391,7 @@ export function QuickLookSheet({
             style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
           >
             {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-            {app.backupAsset ? "更新私有备份" : "备份私有备份"}
+            {app.backupAsset ? "更新私有备份" : "创建私有备份"}
           </button>
           <button
             disabled={app.locationUnavailable || app.installKind === "unknown"}

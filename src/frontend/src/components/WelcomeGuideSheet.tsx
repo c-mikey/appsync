@@ -165,7 +165,7 @@ export function WelcomeGuideSheet({
                 </div>
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>· 本机软件清单和密钥会被上传到作者服务器吗？</strong>
-                  <div>配对会分享设备名、常用软件、版本、来源和图标。公网配对使用 ntfy.sh 中继加密快照。请只向可信设备分享配对码。</div>
+                  <div>配对会分享设备名、软件名、版本、来源和图标。可在「本机软件」预览共享清单。公网配对使用 ntfy.sh 中继加密快照。请只向可信设备分享配对码。</div>
                 </div>
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>· 以后在哪里重新打开这份指引？</strong>

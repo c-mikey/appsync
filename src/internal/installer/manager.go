@@ -31,6 +31,7 @@ const (
 
 type InstallTask struct {
 	AppID           string     `json:"appId"`
+	VerifiedAppID   string     `json:"verifiedAppId,omitempty"`
 	DisplayName     string     `json:"displayName"`
 	Status          TaskStatus `json:"status"`
 	Channel         string     `json:"channel,omitempty"`
@@ -54,14 +55,16 @@ type InstallBatchState struct {
 }
 
 type BatchOptions struct {
-	TargetDirs       map[string]string
-	ExpectedVersions map[string]string
-	Channels         map[string]string
-	GitHubPackages   map[string]GitHubPackage
-	WingetUpgrades   map[string]bool
-	Authorize        func(context.Context, model.AppEntry) error
-	Verify           func(context.Context, model.AppEntry, InstallTask) error
-	OnFinished       func()
+	TargetDirs         map[string]string
+	ExpectedVersions   map[string]string
+	Channels           map[string]string
+	GitHubPackages     map[string]GitHubPackage
+	CatalogPackages    map[string]CatalogPackage
+	WingetUpgrades     map[string]bool
+	Authorize          func(context.Context, model.AppEntry) error
+	RefreshBeforeApply func(context.Context) error
+	Verify             func(context.Context, model.AppEntry, *InstallTask) error
+	OnFinished         func()
 }
 
 type Manager struct {
@@ -120,6 +123,7 @@ func (m *Manager) startBatch(apps []model.AppEntry, portableRoot string, pairedP
 	options.ExpectedVersions = maps.Clone(options.ExpectedVersions)
 	options.Channels = maps.Clone(options.Channels)
 	options.GitHubPackages = maps.Clone(options.GitHubPackages)
+	options.CatalogPackages = maps.Clone(options.CatalogPackages)
 	options.WingetUpgrades = maps.Clone(options.WingetUpgrades)
 	if useLegacyTargets {
 		options.TargetDirs = m.targetDirs
@@ -154,10 +158,14 @@ func (m *Manager) runBatch(ctx context.Context, cancel context.CancelFunc, apps 
 			ctx: ctx, manager: m, index: i, app: app, root: portableRoot, targetDir: options.TargetDirs[app.AppID],
 			version: strings.TrimSpace(options.ExpectedVersions[app.AppID]), token: token, authorize: options.Authorize,
 			githubPackage: options.GitHubPackages[app.AppID], wingetUpgrade: options.WingetUpgrades[app.AppID],
+			catalogPackage: options.CatalogPackages[app.AppID],
 		}
 		job.change(func(task *InstallTask) { job.channel = task.Channel })
 		result := job.checkAuthorization()
 		if result.status == "" {
+			// Re-read the installed inventory at the point of use, after
+			// downloading/staging, without repeating the scan before download.
+			job.refreshBeforeApply = options.RefreshBeforeApply
 			result = job.execute(pairedPeer)
 		}
 		if result.needsVerification {
@@ -166,6 +174,12 @@ func (m *Manager) runBatch(ctx context.Context, cancel context.CancelFunc, apps 
 			result = installResult{status: StatusCancelled, message: "已停止"}
 		}
 		m.finishTask(i, result.status, result.message)
+		if result.restartRequired {
+			for k := i + 1; k < len(apps); k++ {
+				m.finishTask(k, StatusCancelled, "前一项需要重启 Windows，此项尚未开始，重启后请重新选择")
+			}
+			break
+		}
 	}
 	if options.OnFinished != nil {
 		options.OnFinished()
@@ -219,24 +233,28 @@ func (m *Manager) finishTask(i int, status TaskStatus, message string) {
 }
 
 type installJob struct {
-	githubPackage GitHubPackage
-	wingetUpgrade bool
-	ctx           context.Context
-	manager       *Manager
-	index         int
-	app           model.AppEntry
-	root          string
-	targetDir     string
-	version       string
-	channel       string
-	token         string
-	authorize     func(context.Context, model.AppEntry) error
+	catalogPackage     CatalogPackage
+	githubPackage      GitHubPackage
+	wingetUpgrade      bool
+	ctx                context.Context
+	manager            *Manager
+	index              int
+	app                model.AppEntry
+	root               string
+	targetDir          string
+	version            string
+	channel            string
+	token              string
+	authorize          func(context.Context, model.AppEntry) error
+	refreshBeforeApply func(context.Context) error
 }
 
 type installResult struct {
-	status            TaskStatus
-	message           string
-	needsVerification bool
+	status             TaskStatus
+	message            string
+	needsVerification  bool
+	restartRequired    bool
+	finishVerification func(verified bool) string
 }
 
 func completedInstallation(message string) installResult {
@@ -250,6 +268,23 @@ func failedInstallation(err error) installResult {
 func (j installJob) checkAuthorization() installResult {
 	if err := j.ctx.Err(); err != nil {
 		return failedInstallation(err)
+	}
+	if j.refreshBeforeApply != nil && j.channel != "website" {
+		var prior InstallTask
+		j.change(func(t *InstallTask) {
+			prior = *t
+			t.Status, t.Message = StatusVerifying, "正在复查本机是否已安装或更新"
+		})
+		err := j.refreshBeforeApply(j.ctx)
+		if j.ctx.Err() != nil {
+			return failedInstallation(j.ctx.Err())
+		}
+		if err != nil {
+			return installResult{status: StatusUnverified, message: "无法复查本机软件，已停止安装：" + err.Error()}
+		}
+		j.change(func(t *InstallTask) {
+			t.Status, t.Message = prior.Status, prior.Message
+		})
 	}
 	if j.authorize != nil {
 		if err := j.authorize(j.ctx, j.app); err != nil {
@@ -271,7 +306,14 @@ func (j installJob) progress(channel string, status TaskStatus, pct int, message
 	})
 }
 
-func (j installJob) verifyInstallation(result installResult, verify func(context.Context, model.AppEntry, InstallTask) error) installResult {
+func (j installJob) verifyInstallation(result installResult, verify func(context.Context, model.AppEntry, *InstallTask) error) (out installResult) {
+	if finish := result.finishVerification; finish != nil {
+		defer func() {
+			if note := finish(out.status == StatusDone && j.ctx.Err() == nil); note != "" {
+				out.message += "。" + note
+			}
+		}()
+	}
 	if j.ctx.Err() != nil {
 		result.message += "，核验已停止，请检查本机安装结果"
 		return result
@@ -285,9 +327,16 @@ func (j installJob) verifyInstallation(result installResult, verify func(context
 		current.Status, current.Progress, current.Message = StatusVerifying, 96, "正在核验本机入口与版本"
 		task = *current
 	})
-	if err := verify(j.ctx, j.app, task); err != nil {
+	if err := verify(j.ctx, j.app, &task); err != nil {
 		result.message += fmt.Sprintf("，%v", err)
 		return result
 	}
+	if j.ctx.Err() != nil {
+		result.message += "，核验已停止，请检查本机安装结果"
+		return result
+	}
+	j.change(func(current *InstallTask) {
+		current.VerifiedAppID, current.TargetPath = task.VerifiedAppID, task.TargetPath
+	})
 	return installResult{status: StatusDone, message: "已核验本机安装入口与版本"}
 }

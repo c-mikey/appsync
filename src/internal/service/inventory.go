@@ -203,6 +203,10 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 		} else if ov, ok := overrides["exe:"+path]; path != "" && ok {
 			applyOverride(app, ov)
 		}
+		if runtime.GOOS == "windows" {
+			scanner.ApplyProductCatalog(app)
+			scanner.ApplyVerifiedProductPage(app)
+		}
 	}
 	res.Manifest.Apps = apps
 	recomputeSummary(res)
@@ -234,4 +238,11 @@ func recomputeSummary(scan *model.ScanResult) {
 		}
 	}
 	scan.Summary = summary
+	// Use the outgoing manifest itself. Usage signals include shortcuts and
+	// directory discoveries and are not a measure of launch frequency.
+	shared := usedManifest(scan.Manifest)
+	scan.SharedAppIDs = make([]string, 0, len(shared.Apps))
+	for _, app := range shared.Apps {
+		scan.SharedAppIDs = append(scan.SharedAppIDs, app.AppID)
+	}
 }

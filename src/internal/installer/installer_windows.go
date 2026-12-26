@@ -22,6 +22,13 @@ import (
 
 func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 	switch j.channel {
+	case "winget_manifest":
+		file, cleanup, err := j.getCatalogPackage()
+		if err != nil {
+			return installationIssue(err)
+		}
+		defer cleanup()
+		return j.runInstaller(j.channel, file)
 	case "lan_peer":
 		return j.transferPeerPackage(p)
 	case "private_vault":
@@ -35,6 +42,13 @@ func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 			return installationIssue(err)
 		}
 		defer cleanup()
+		// Keep the verified file read-only while rescanning the machine and
+		// running the installer or extracting the portable archive.
+		locked, err := lockVerifiedPackage(file, j.githubPackage.Digest)
+		if err != nil {
+			return installationIssue(err)
+		}
+		defer locked.Close()
 		switch j.githubPackage.Kind {
 		case GitHubPackagePortable:
 			return j.installArchive("github_release", file)
@@ -83,7 +97,7 @@ func (j installJob) installWinget() installResult {
 		return result
 	}
 	if err := runWinGetConsole(j.ctx, args); err != nil {
-		return failedInstallation(fmt.Errorf("WinGet 未完成安装：%w", err))
+		return setupIssue(fmt.Errorf("WinGet 未完成安装：%w", err))
 	}
 	return completedInstallation("WinGet 安装程序已结束")
 }
@@ -131,10 +145,7 @@ func runWinGetConsole(ctx context.Context, args []string) error {
 	if err := windows.GetExitCodeProcess(process.Process, &code); err != nil {
 		return err
 	}
-	if code != 0 {
-		return fmt.Errorf("退出码 0x%08X", code)
-	}
-	return nil
+	return winGetExitError(code)
 }
 
 func (j installJob) installArchive(channel, file string) installResult {
@@ -173,6 +184,18 @@ func (j installJob) installArchive(channel, file string) installResult {
 	if err != nil {
 		return failedInstallation(err)
 	}
+	if err := writePortableMarker(payload, entry); err != nil {
+		return failedInstallation(fmt.Errorf("无法记录便携软件的程序入口：%w", err))
+	}
+	var receiptPath string
+	var previousReceipt, nextReceipt *portablePackageReceipt
+	if channel == "github_release" && j.githubPackage.Repository != "" {
+		receiptPath = portableReceiptPath(j.manager.downloadRoot, dest)
+		if receiptPath != "" {
+			previousReceipt = readPortableReceipt(receiptPath, j.githubPackage.Repository, j.app.Version)
+			nextReceipt = collectPortableReceipt(j.ctx, payload, j.githubPackage.Repository, j.version)
+		}
+	}
 	if j.targetDir != "" {
 		if strings.EqualFold(filepath.Ext(j.app.ExeName), ".exe") && !strings.EqualFold(j.app.ExeName, entry) {
 			return failedInstallation(errors.New("新包中的程序入口与原快捷方式不一致"))
@@ -185,17 +208,23 @@ func (j installJob) installArchive(channel, file string) installResult {
 			return failedInstallation(fmt.Errorf("暂存旧版数据失败: %w", err))
 		}
 	}
-	if err := writePortableMarker(payload, entry); err != nil {
-		return failedInstallation(fmt.Errorf("无法记录便携软件的程序入口：%w", err))
-	}
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
-	if err := commitInstallDirectory(j.ctx, payload, dest, j.targetDir != ""); err != nil {
+	backup, err := deployInstallDirectory(j.ctx, payload, dest, j.targetDir != "")
+	if err != nil {
+		var recovery *installRecoveryError
+		if errors.As(err, &recovery) {
+			return installResult{status: StatusUnverified, message: recovery.Error()}
+		}
 		return failedInstallation(err)
 	}
 	j.change(func(task *InstallTask) { task.TargetPath = filepath.Join(dest, entry) })
-	return completedInstallation("便携软件文件已部署")
+	result := completedInstallation("便携软件文件已部署")
+	result.finishVerification = func(verified bool) string {
+		return finishPortableDeployment(j.ctx, verified, backup, dest, entry, receiptPath, previousReceipt, nextReceipt)
+	}
+	return result
 }
 
 func writePortableMarker(dir, entry string) error {
@@ -221,8 +250,9 @@ func (j installJob) runInstaller(channel, setup string) installResult {
 		return result
 	}
 	j.progress(channel, StatusInstalling, 90, "附件 SHA-256 已核验，正在运行安装程序")
-	if err := launchInstallerAndWait(j.ctx, setup); err != nil {
-		return failedInstallation(err)
+	currentUser := channel == "winget_manifest" && j.catalogPackage.ID == "Alibaba.Quark" && j.catalogPackage.Scope == "user"
+	if err := launchInstallerAndWait(j.ctx, setup, currentUser); err != nil {
+		return setupIssue(err)
 	}
 	return completedInstallation("安装程序已结束")
 }
@@ -280,26 +310,95 @@ func verifyWindowsExecutable(file string) error {
 	return nil
 }
 
-func launchInstallerAndWait(ctx context.Context, setup string) error {
+var errRestartRequired = errors.New("安装程序要求重启 Windows，重启后请刷新本机软件核对版本")
+var errRestartBeforeInstall = errors.New("Windows 需要先重启，重启后请重新选择安装")
+var errSetupCancelled = errors.New("已取消安装")
+
+func setupIssue(err error) installResult {
+	switch {
+	case errors.Is(err, errSetupCancelled):
+		return installResult{status: StatusCancelled, message: errSetupCancelled.Error()}
+	case errors.Is(err, errRestartRequired), errors.Is(err, errRestartBeforeInstall):
+		return installResult{status: StatusUnverified, message: err.Error(), restartRequired: true}
+	default:
+		return failedInstallation(err)
+	}
+}
+
+func setupExitError(code uint32) error {
+	switch code {
+	case 1641, 3010:
+		return errRestartRequired
+	case 1602, 1223, 0x800704C7: // ERROR_CANCELLED as a Win32 code or HRESULT
+		return errSetupCancelled
+	}
+	return nil
+}
+
+// WinGet also translates installer results to its own HRESULTs.
+// See microsoft/winget-cli, AppInstallerSharedLib/Public/AppInstallerErrors.h.
+func winGetExitError(code uint32) error {
+	switch code {
+	case 0:
+		return nil
+	case 0x8A150109, 0x8A15010B:
+		return errRestartRequired
+	case 0x8A15010A:
+		return errRestartBeforeInstall
+	case 0x8A15010C, 0x8A150077:
+		return errSetupCancelled
+	}
+	if err := setupExitError(code); err != nil {
+		return err
+	}
+	return fmt.Errorf("退出码 0x%08X", code)
+}
+
+func launchInstallerAndWait(ctx context.Context, setup string, currentUser bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	const script = `
 $ErrorActionPreference = 'Stop'
 $file = $env:APPSYNC_INST_FILE
-if ([IO.Path]::GetExtension($file) -ieq '.msi') {
-  $p = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\msiexec.exe') -ArgumentList ('/i "' + $file + '" /qf') -WindowStyle Normal -Wait -PassThru
-} else {
-  $p = Start-Process -FilePath $file -WindowStyle Normal -Wait -PassThru
+try {
+  $options = @{ FilePath = $file; WindowStyle = 'Normal'; Wait = $true; PassThru = $true }
+  if ([IO.Path]::GetExtension($file) -ieq '.msi') {
+    $options.FilePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'msiexec.exe')
+    $options.ArgumentList = '/i "' + $file + '" /qf'
+  } elseif ($env:APPSYNC_INST_CURRENT_USER -eq 'true') {
+    $options.ArgumentList = '/CURRENTUSER'
+  }
+  $p = Microsoft.PowerShell.Management\Start-Process @options
+} catch {
+  for ($exception = $_.Exception; $exception; $exception = $exception.InnerException) {
+    if ($exception -is [ComponentModel.Win32Exception] -and $exception.NativeErrorCode -eq 1223) { exit 1223 }
+  }
+  throw
 }
 if ($null -eq $p) { exit 1 }
-if ($p.ExitCode -in 1641, 3010) { exit 0 }
+if ($null -eq $p.ExitCode) { exit 1 }
 exit $p.ExitCode
 `
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(filepath.Join(sys, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Dir = sys
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Env = append(os.Environ(), "APPSYNC_INST_FILE="+setup)
+	cmd.Env = append(os.Environ(), "APPSYNC_INST_FILE="+setup, fmt.Sprintf("APPSYNC_INST_CURRENT_USER=%t", currentUser),
+		"PSModulePath="+filepath.Join(sys, "WindowsPowerShell", "v1.0", "Modules"))
 	if out, err := cmd.CombinedOutput(); err != nil {
+		var exited *exec.ExitError
+		if errors.As(err, &exited) {
+			if issue := setupExitError(uint32(exited.ExitCode())); issue != nil {
+				return issue
+			}
+			if len(out) == 0 {
+				return fmt.Errorf("安装未完成，安装程序返回错误码 %d", exited.ExitCode())
+			}
+		}
 		return fmt.Errorf("安装程序没有完成：%w（%s）", err, outputExcerpt(out))
 	}
 	return nil
@@ -400,6 +499,18 @@ func windowsArchitectureScore(name, arch string) int {
 }
 
 func platformReleaseAsset(repo, tag string, assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
+	if strings.EqualFold(repo, "git-for-windows/git") {
+		version := GitWindowsVersion(tag)
+		suffix := map[string]string{"amd64": "64-bit", "arm64": "arm64", "386": "32-bit"}[arch]
+		if !portableOnly && version != "" && suffix != "" {
+			for _, asset := range assets {
+				if asset.Name == "Git-"+version+"-"+suffix+".exe" {
+					return asset
+				}
+			}
+		}
+		return netutil.GitHubAsset{}
+	}
 	// Obsidian's Windows download page labels this asset Universal. WinGet's
 	// Obsidian.Obsidian manifests list this same NSIS package for x86, x64 and ARM64.
 	if !portableOnly && strings.EqualFold(repo, "obsidianmd/obsidian-releases") && (arch == "386" || arch == "amd64" || arch == "arm64") {

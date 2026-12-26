@@ -25,6 +25,38 @@ import (
 	"github.com/appsync-project/appsync/internal/peer"
 )
 
+func TestWindowsInstallExitStatuses(t *testing.T) {
+	if err := winGetExitError(0); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		code uint32
+		want error
+	}{
+		{1641, errRestartRequired}, {3010, errRestartRequired},
+		{1602, errSetupCancelled}, {1223, errSetupCancelled}, {0x800704C7, errSetupCancelled},
+		{0x8A150109, errRestartRequired}, {0x8A15010A, errRestartBeforeInstall},
+		{0x8A15010B, errRestartRequired}, {0x8A15010C, errSetupCancelled}, {0x8A150077, errSetupCancelled},
+	} {
+		err := winGetExitError(tc.code)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("code 0x%08X: got %v, want %v", tc.code, err, tc.want)
+			continue
+		}
+		result := setupIssue(err)
+		if tc.want == errSetupCancelled {
+			if result.status != StatusCancelled || result.restartRequired {
+				t.Errorf("cancellation reported as %+v", result)
+			}
+		} else if result.status != StatusUnverified || !result.restartRequired || result.needsVerification {
+			t.Errorf("reboot reported as %+v", result)
+		}
+	}
+	if err := winGetExitError(1); err == nil || setupIssue(err).status != StatusFailed {
+		t.Fatal("an unrecognized nonzero exit must fail")
+	}
+}
+
 func TestCancelRunningBatch(t *testing.T) {
 	arrived := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -111,7 +143,8 @@ func TestWindowsPeerUpgradePreservesEntryAndUsesConfirmedChannel(t *testing.T) {
 	_, err = mgr.StartBatchWithOptions([]model.AppEntry{app}, "", &peer.PairedPeerInfo{BaseURL: server.URL, AuthToken: "fake-token", Durable: true}, "", BatchOptions{
 		Channels: map[string]string{id: "lan_peer"}, TargetDirs: map[string]string{id: target},
 		ExpectedVersions: map[string]string{id: version},
-		Verify: func(_ context.Context, _ model.AppEntry, task InstallTask) error {
+		Verify: func(_ context.Context, _ model.AppEntry, task *InstallTask) error {
+			task.VerifiedAppID = "local.sip"
 			if task.Channel != "lan_peer" || task.ExpectedVersion != version || task.TargetPath != wantEntry {
 				return errors.New("deployed task departed from confirmed plan")
 			}
@@ -126,7 +159,7 @@ func TestWindowsPeerUpgradePreservesEntryAndUsesConfirmedChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := waitForBatch(t, mgr)
-	if result.Succeeded != 1 || result.Tasks[0].Status != StatusDone {
+	if result.Succeeded != 1 || result.Tasks[0].Status != StatusDone || result.Tasks[0].VerifiedAppID != "local.sip" {
 		t.Fatalf("direct transfer not verified: %+v", result)
 	}
 }

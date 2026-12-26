@@ -152,6 +152,8 @@ export class InstallReviewItem {
     "chooseRoot": boolean;
     "reason": string;
     "manualUrl"?: string;
+    "alternative"?: string;
+    "downloadUrl"?: string;
 
     /** Creates a new InstallReviewItem instance. */
     constructor($$source: Partial<InstallReviewItem> = {}) {

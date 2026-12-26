@@ -85,10 +85,10 @@ export const api = {
   refreshComparison: (machineId: string) => AppService.RefreshComparison(machineId) as unknown as Promise<DiffResult>,
   getUninstallPlan: (appId: string) =>
     AppService.GetUninstallPlan(appId) as unknown as Promise<UninstallPlan>,
-  runStandardUninstall: (appId: string) =>
-    AppService.RunStandardUninstall(appId) as unknown as Promise<StandardUninstallResult>,
-  scanAppLeftovers: (appId: string) =>
-    AppService.ScanAppLeftovers(appId) as unknown as Promise<LeftoverScanResult>,
+  runStandardUninstall: (appId: string, confirmationId: string) =>
+    AppService.RunStandardUninstall(appId, confirmationId) as unknown as Promise<StandardUninstallResult>,
+  scanAppLeftovers: (appId: string, confirmationId = "") =>
+    AppService.ScanAppLeftovers(appId, confirmationId) as unknown as Promise<LeftoverScanResult>,
   cleanAppLeftovers: (appId: string, items: LeftoverItem[]) =>
     AppService.CleanAppLeftovers(appId, items as never) as unknown as Promise<CleanResult>,
   getShareStatus: () => AppService.GetShareStatus() as unknown as Promise<ShareStatus>,

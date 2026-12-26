@@ -18,6 +18,10 @@ import (
 
 // LocalAppMeta 仅存于本机内存的卸载元数据（绝不同步至 GitHub 清单）
 type LocalAppMeta struct {
+	ShortcutIconSources  []string          `json:"-"`
+	PEPublisher          string            `json:"-"`
+	RegisteredLauncher   string            `json:"-"`
+	InactiveEntry        string            `json:"-"`
 	DisplayIcon          string            `json:"-"`
 	StartID              string            `json:"-"`
 	PackageVersion       string            `json:"-"`
@@ -55,6 +59,9 @@ type candidateApp struct {
 	MSIXFamily           string
 	MSIXSignature        string
 	UserAssistRuns       int
+	RegisteredLauncher   string
+	InactiveEntry        string
+	InferredEntry        bool
 }
 
 func isSystemPath(p string) bool {
@@ -76,7 +83,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	start := time.Now()
 
 	userAssistRuns, muiCache := scanUserAssistAndMuiCache()
-	candidates, shortcutExeSet, storeScanErr := discoverWindowsCandidates(ctx, portableDirs, managedPortableRoots, userAssistRuns, muiCache)
+	candidates, shortcutExeSet, shortcutIcons, storeScanErr := discoverWindowsCandidates(ctx, portableDirs, managedPortableRoots, userAssistRuns, muiCache)
 
 	exeList := make([]string, 0, len(candidates))
 	for _, c := range candidates {
@@ -93,9 +100,27 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	for _, c := range candidates {
 		exeLow := windowsPathKey(c.ExePath)
 		pe := peMap[exeLow]
+		if c.InferredEntry && !matchesRegisteredProduct(c, pe) {
+			c.ExePath, exeLow, pe = "", "", peMeta{}
+		}
+		if c.RegisteredLauncher != "" && (CanonicalAppKey(pe.ProductName) != "qoder" ||
+			!sameIdentityValue(comparableVersion(c.Version), comparableVersion(pe.ProductVersion))) {
+			c.ExePath, exeLow, pe = "", "", peMeta{}
+			c.RegisteredLauncher, c.InactiveEntry = "", ""
+		}
 
 		// 过滤 AppSync 自身（避免出现在被管理的第三方软件清单中）
 		if isSelfApp(c.Name, c.ExePath, pe.ProductName) {
+			continue
+		}
+		if c.DiscoverySource == "registry" && c.ExePath != "" && (isComponentExecutable(c.ExePath, pe) || isOSBuiltin(c.Name, pe.ProductName)) {
+			c.ExePath, exeLow, pe = "", "", peMeta{}
+		}
+		if IsFilteredInventoryEntry(model.AppEntry{
+			DisplayName: c.Name, Publisher: firstNonEmpty(c.Publisher, pe.CompanyName),
+			PEProductName: pe.ProductName, ExeName: filepath.Base(c.ExePath), DiscoverySource: c.DiscoverySource,
+			SignerSubject: pe.Signer,
+		}) {
 			continue
 		}
 		// 无论注册表项还是便携项，一律过滤软件自带卸载器、更新助手与驱动安装器（解决「(仅用做移除) / uninst.exe」漏网）
@@ -111,14 +136,6 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 
 		// 使用痕迹判断
 		hasShortcut := c.DiscoverySource == "msix" || shortcutExeSet[exeLow]
-		if !hasShortcut && c.DiscoverySource == "registry" && c.InstallLocation != "" {
-			for scExe := range shortcutExeSet {
-				if pathInside(scExe, c.InstallLocation) {
-					hasShortcut = true
-					break
-				}
-			}
-		}
 		uaRuns := c.UserAssistRuns
 		if exeLow != "" {
 			uaRuns = userAssistRuns[exeLow]
@@ -147,7 +164,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		}
 		app := model.AppEntry{
 			DisplayName: displayName, Publisher: publisher, PEProductName: pe.ProductName,
-			DiscoverySource: c.DiscoverySource, SignerSubject: extractSignerCN(pe.Signer),
+			DiscoverySource: c.DiscoverySource, SignerSubject: pe.Signer,
 		}
 		if c.DiscoverySource == "registry" {
 			app.Publisher = c.Publisher
@@ -213,7 +230,8 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		}
 
 		meta := LocalAppMeta{
-			DisplayIcon: c.DisplayIcon, StartID: c.StartID, PackageVersion: c.Version,
+			DisplayIcon: c.DisplayIcon, StartID: c.StartID, PackageVersion: c.Version, PEPublisher: pe.CompanyName,
+			RegisteredLauncher: c.RegisteredLauncher, InactiveEntry: c.InactiveEntry,
 			AppID: appID, DisplayName: displayName, Publisher: strings.TrimSpace(publisher),
 			InstallKind: c.InstallKind, RawInstallDir: installPath, RawExePath: c.ExePath, ExeVersion: NormalizeVersion(pe.ProductVersion),
 			UninstallString: c.UninstallString, QuietUninstallString: c.QuietUninstallString,
@@ -243,7 +261,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			winnerMeta, otherMeta = meta, prevMeta
 		}
 		winner.AppID, winnerMeta.AppID = dedupKey, dedupKey
-		if winnerMeta.DisplayIcon == "" {
+		if winnerMeta.DisplayIcon == "" && sameIdentityValue(windowsPathKey(winnerMeta.RawExePath), windowsPathKey(otherMeta.RawExePath)) {
 			winnerMeta.DisplayIcon = otherMeta.DisplayIcon
 		}
 		if winnerMeta.RawExePath == "" {
@@ -253,11 +271,9 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if winnerMeta.RawInstallDir == "" {
 			winnerMeta.RawInstallDir = otherMeta.RawInstallDir
 		}
-		if winnerMeta.UninstallString == "" {
-			winnerMeta.UninstallString = otherMeta.UninstallString
-		}
-		if winnerMeta.QuietUninstallString == "" {
-			winnerMeta.QuietUninstallString = otherMeta.QuietUninstallString
+		if winnerMeta.RegKeyPath == otherMeta.RegKeyPath {
+			winnerMeta.UninstallString = firstNonEmpty(winnerMeta.UninstallString, otherMeta.UninstallString)
+			winnerMeta.QuietUninstallString = firstNonEmpty(winnerMeta.QuietUninstallString, otherMeta.QuietUninstallString)
 		}
 		dedupApps[dedupKey], localMetaMap[dedupKey] = mergeDuplicateEntry(winner, other), winnerMeta
 	}
@@ -270,7 +286,10 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	if storeScanErr != nil {
 		summary.StoreScanError = storeScanErr.Error()
 	}
-	for _, e := range dedupApps {
+	for id, e := range dedupApps {
+		meta := localMetaMap[id]
+		meta.ShortcutIconSources = shortcutIcons[windowsPathKey(meta.RawExePath)]
+		localMetaMap[id] = meta
 		allEntries = append(allEntries, e)
 		summary.TotalFound++
 		if e.ActuallyUsed {
@@ -292,6 +311,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		}
 	}
 
+	applyMicrosoft365Pages(allEntries, localMetaMap)
 	// 排序：已使用优先 -> Tier1 -> Tier2 -> 名称字母序
 	sort.Slice(allEntries, func(i, j int) bool {
 		if allEntries[i].ActuallyUsed != allEntries[j].ActuallyUsed {
@@ -319,6 +339,16 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 			Apps:          allEntries,
 		},
 	}, localMetaMap
+}
+
+func matchesRegisteredProduct(c candidateApp, pe peMeta) bool {
+	if !sameIdentityValue(CanonicalAppKey(c.Name), CanonicalAppKey(pe.ProductName)) {
+		return false
+	}
+	// The application's PE and installer publisher may use different legal
+	// names. A matching filename or explicit shortcut was resolved earlier.
+	return pe.CompanyName != "" && (sameIdentityValue(normalizeKey(c.Publisher), normalizeKey(pe.CompanyName)) ||
+		sameIdentityValue(comparableVersion(c.Version), comparableVersion(pe.ProductVersion)))
 }
 
 func isSelfApp(name, exePath, peProduct string) bool {

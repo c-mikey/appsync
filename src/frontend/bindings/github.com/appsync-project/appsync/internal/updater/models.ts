@@ -71,6 +71,7 @@ export class UpdateInfo {
     "releaseUrl"?: string;
     "checkedAt": string;
     "message": string;
+    "failed"?: boolean;
 
     /** Creates a new UpdateInfo instance. */
     constructor($$source: Partial<UpdateInfo> = {}) {

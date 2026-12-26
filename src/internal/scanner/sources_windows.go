@@ -66,6 +66,11 @@ func hasVerifiedCatalogSigner(exePath string, app model.AppEntry) bool {
 	if app.DiscoverySource == "registry" && spec.matchesPublisher(app.Publisher) {
 		return false
 	}
+	return TrustedWindowsFile(exePath)
+}
+
+// TrustedWindowsFile verifies Authenticode using the Windows trust store.
+func TrustedWindowsFile(exePath string) bool {
 	path, err := windows.UTF16PtrFromString(exePath)
 	if err != nil || exePath == "" {
 		return false

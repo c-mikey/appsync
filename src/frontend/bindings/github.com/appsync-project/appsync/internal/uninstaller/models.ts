@@ -262,9 +262,6 @@ export class StandardUninstallResult {
     }
 }
 
-/**
- * UninstallPlan 前端打开卸载弹窗时展示的概要信息
- */
 export class UninstallPlan {
     "appId": string;
     "displayName": string;
@@ -275,6 +272,9 @@ export class UninstallPlan {
     "installDir"?: string;
     "msixFamily"?: string;
     "recommendedFlow": string;
+    "confirmationId"?: string;
+    "version"?: string;
+    "installScope"?: string;
 
     /** Creates a new UninstallPlan instance. */
     constructor($$source: Partial<UninstallPlan> = {}) {

@@ -26,6 +26,7 @@ type rawRegApp struct {
 	RegKeyPath           string
 	WinGetPackageID      string
 	WinGetSourceID       string
+	InferredEntry        bool
 }
 
 var noiseNameRe = regexp.MustCompile(`(?i)` + strings.Join([]string{
@@ -158,7 +159,7 @@ func scanUninstallRegistry() []rawRegApp {
 			}
 
 			installLoc := expandWindowsEnv(strings.Trim(strings.TrimSpace(readRegStr(sk, "InstallLocation")), `"`))
-			if !filepath.IsAbs(installLoc) {
+			if !isScopedInstallDir(installLoc) {
 				installLoc = ""
 			}
 			displayIcon := strings.TrimSpace(readRegStr(sk, "DisplayIcon"))
@@ -181,8 +182,26 @@ func scanUninstallRegistry() []rawRegApp {
 			if !isAppExecutablePath(exePath) || (installLoc != "" && !pathInside(exePath, installLoc)) {
 				exePath = ""
 			}
+			inferredEntry := false
 			if exePath == "" && installLoc != "" {
-				exePath = findMainExeInDir(installLoc, displayName)
+				var exact bool
+				exePath, exact = searchAppExeInDir(installLoc, displayName)
+				inferredEntry = exePath != "" && !exact
+			}
+			if exePath == "" && normalizeKey(publisher) == "pythonsoftwarefoundation" {
+				if pythonExe, productVersion := registeredPythonEntry(rt.key, rt.path, displayName); pythonExe != "" {
+					exePath, installLoc, version = pythonExe, filepath.Dir(pythonExe), productVersion
+				}
+			}
+			if exePath == "" && CanonicalAppKey(displayName) == "tailscale" && normalizeKey(publisher) == "tailscaleinc" {
+				if serviceEntry := registeredTailscaleEntry(); serviceEntry != "" {
+					exePath, installLoc, inferredEntry = serviceEntry, filepath.Dir(serviceEntry), true
+				}
+			}
+			if exePath == "" && CanonicalAppKey(displayName) == "onedrive" && normalizeKey(publisher) == "microsoftcorporation" {
+				if client := registeredOneDriveEntry(uninstStr, version); client != "" {
+					exePath, installLoc, inferredEntry = client, filepath.Dir(client), true
+				}
 			}
 
 			apps = append(apps, rawRegApp{
@@ -198,10 +217,85 @@ func scanUninstallRegistry() []rawRegApp {
 				RegKeyPath:           fullRegKey,
 				WinGetPackageID:      wingetPackageID,
 				WinGetSourceID:       wingetSourceID,
+				InferredEntry:        inferredEntry,
 			})
 		}
 	}
 	return apps
+}
+
+var pythonDisplayVersion = regexp.MustCompile(`(?i)^python (\d+\.\d+)\.(\d+(?:[a-z]+\d+)?) \((32|64)-bit\)$`)
+var oneDriveUninstallSwitch = regexp.MustCompile(`(?i)\s/uninstall(?:\s|$)`)
+
+func registeredOneDriveEntry(uninstallCommand, version string) string {
+	if !oneDriveUninstallSwitch.MatchString(uninstallCommand) || !numericVersion.MatchString(version) {
+		return ""
+	}
+	setup := cleanExeFromIconOrCmd(uninstallCommand)
+	versionDir := filepath.Dir(setup)
+	if !strings.EqualFold(filepath.Base(setup), "OneDriveSetup.exe") ||
+		!sameIdentityValue(comparableVersion(filepath.Base(versionDir)), comparableVersion(version)) {
+		return ""
+	}
+	dir := filepath.Dir(versionDir)
+	if !isScopedInstallDir(dir) || CanonicalAppKey(filepath.Base(dir)) != "onedrive" {
+		return ""
+	}
+	entry := filepath.Join(dir, "OneDrive.exe")
+	if info, err := os.Stat(entry); err == nil && info.Mode().IsRegular() {
+		return entry
+	}
+	return ""
+}
+
+func registeredTailscaleEntry() string {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\Tailscale`, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	daemon := cleanExeFromIconOrCmd(readRegStr(key, "ImagePath"))
+	key.Close()
+	dir := filepath.Dir(daemon)
+	if !strings.EqualFold(filepath.Base(daemon), "tailscaled.exe") || !isScopedInstallDir(dir) {
+		return ""
+	}
+	gui := filepath.Join(dir, "tailscale-ipn.exe")
+	if info, err := os.Stat(gui); err == nil && info.Mode().IsRegular() {
+		return gui
+	}
+	return ""
+}
+
+// Python.org installers publish the interpreter independently of the bundle's
+// uninstall record via the PEP 514 registration.
+func registeredPythonEntry(hive registry.Key, uninstallPath, displayName string) (string, string) {
+	match := pythonDisplayVersion.FindStringSubmatch(displayName)
+	if match == nil {
+		return "", ""
+	}
+	root := `SOFTWARE\Python\PythonCore\`
+	if strings.Contains(uninstallPath, `\WOW6432Node\`) {
+		root = `SOFTWARE\WOW6432Node\Python\PythonCore\`
+	}
+	tag, err := registry.OpenKey(hive, root+match[1], registry.QUERY_VALUE)
+	if err != nil {
+		return "", ""
+	}
+	productVersion, architecture := readRegStr(tag, "Version"), readRegStr(tag, "SysArchitecture")
+	tag.Close()
+	if !strings.EqualFold(match[1]+"."+match[2], productVersion) || !strings.EqualFold(match[3]+"bit", architecture) {
+		return "", ""
+	}
+	key, err := registry.OpenKey(hive, root+match[1]+`\InstallPath`, registry.QUERY_VALUE)
+	if err != nil {
+		return "", ""
+	}
+	dir, exe := expandWindowsEnv(readRegStr(key, "")), cleanExeFromIconOrCmd(readRegStr(key, "ExecutablePath"))
+	key.Close()
+	if !isScopedInstallDir(dir) || !pathInside(exe, dir) || !strings.EqualFold(filepath.Base(exe), "python.exe") || !isAppExecutablePath(exe) {
+		return "", ""
+	}
+	return exe, productVersion
 }
 
 func scanUserAssistAndMuiCache() (map[string]int, map[string]bool) {
@@ -309,12 +403,24 @@ func expandWindowsEnv(s string) string {
 }
 
 func findMainExeInDir(dir, hint string) string {
+	exe, _ := searchAppExeInDir(dir, hint)
+	return exe
+}
+
+func findRegisteredExeInDir(dir, hint string) string {
+	if exe, exact := searchAppExeInDir(dir, hint); exact {
+		return exe
+	}
+	return ""
+}
+
+func searchAppExeInDir(dir, hint string) (exe string, exact bool) {
 	if !filepath.IsAbs(dir) || isNonAppDirectory(dir) {
-		return ""
+		return "", false
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	var exes []string
 	collect := func(base string, list []os.DirEntry) {
@@ -329,7 +435,7 @@ func findMainExeInDir(dir, hint string) string {
 	hintKey := CanonicalAppKey(hint)
 	for _, ex := range exes {
 		if hintKey != "" && CanonicalAppKey(executableStem(ex)) == hintKey {
-			return ex
+			return ex, true
 		}
 	}
 	rootExes := len(exes)
@@ -344,13 +450,13 @@ func findMainExeInDir(dir, hint string) string {
 	}
 	for _, ex := range exes[rootExes:] {
 		if hintKey != "" && CanonicalAppKey(executableStem(ex)) == hintKey {
-			return ex
+			return ex, true
 		}
 	}
 	if rootExes == 1 || len(exes) == 1 {
-		return exes[0]
+		return exes[0], false
 	}
-	return ""
+	return "", false
 }
 
 func rot13(s string) string {

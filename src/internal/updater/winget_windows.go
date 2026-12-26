@@ -11,6 +11,7 @@ func checkWingetLatest(ctx context.Context, app model.AppEntry, now string) Upda
 	info := UpdateInfo{AppID: app.AppID, DisplayName: app.DisplayName, CurrentVersion: app.Version, CheckedAt: now}
 	latest, err := installer.AvailableWingetUpgrade(ctx, app.Source.WingetID, app.Version)
 	if err != nil {
+		info.Failed = true
 		info.Message = err.Error()
 		return info
 	}

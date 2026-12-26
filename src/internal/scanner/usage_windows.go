@@ -15,6 +15,7 @@ import (
 type shortcutItem struct {
 	ShortcutName string `json:"ShortcutName"`
 	TargetPath   string `json:"TargetPath"`
+	IconLocation string `json:"IconLocation"`
 }
 
 type peMeta struct {
@@ -51,7 +52,9 @@ foreach ($d in $dirs) {
       try {
         $sc = $ws.CreateShortcut($_.FullName)
         if ($sc.TargetPath -and $sc.TargetPath.ToLowerInvariant().EndsWith('.exe') -and (Test-Path -LiteralPath $sc.TargetPath -PathType Leaf)) {
-          $out += [PSCustomObject]@{ ShortcutName = $_.BaseName; TargetPath = $sc.TargetPath }
+          $icon = ""
+          if (-not $sc.Arguments) { $icon = $sc.IconLocation }
+          $out += [PSCustomObject]@{ ShortcutName = $_.BaseName; TargetPath = $sc.TargetPath; IconLocation = $icon }
         }
       } catch {}
     }
@@ -115,7 +118,11 @@ foreach ($p in $paths) {
     try {
       $cert = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($p)
       if ($cert) {
-        $signer = $cert.Subject
+        # Do not split a DN at commas: legal names often contain them.
+        $x509 = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert)
+        try {
+          $signer = $x509.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+        } finally { $x509.Dispose(); $cert.Dispose() }
         $sigStatus = "SignedOffline"
       }
     } catch {}

@@ -65,13 +65,13 @@ func TestOnlyVerifiedInstallationCountsAsSuccessful(t *testing.T) {
 	mgr.state.Tasks = make([]InstallTask, 3)
 	job := installJob{ctx: t.Context(), manager: mgr}
 	pending := completedInstallation("已部署")
-	unverified := job.verifyInstallation(pending, func(context.Context, model.AppEntry, InstallTask) error {
+	unverified := job.verifyInstallation(pending, func(context.Context, model.AppEntry, *InstallTask) error {
 		return errors.New("实际版本仍旧")
 	})
 	mgr.finishTask(0, unverified.status, unverified.message)
 	mgr.finishTask(1, StatusOpenedBrowser, "浏览器已打开")
 	job.index = 2
-	done := job.verifyInstallation(pending, func(context.Context, model.AppEntry, InstallTask) error { return nil })
+	done := job.verifyInstallation(pending, func(context.Context, model.AppEntry, *InstallTask) error { return nil })
 	mgr.finishTask(2, done.status, done.message)
 	if got := mgr.GetState(); got.Completed != 3 || got.Succeeded != 1 || got.Failed != 0 || got.Tasks[0].Status != StatusUnverified {
 		t.Fatalf("unexpected counters: %+v", got)

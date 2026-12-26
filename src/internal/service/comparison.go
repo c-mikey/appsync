@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/installer"
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/peer"
 	"github.com/appsync-project/appsync/internal/scanner"
@@ -85,9 +86,7 @@ func (s *AppService) savePeerBundle(bundle peer.PeerBundle) error {
 	if _, err := syncer.SaveLocalManifest(s.peerCacheDir(), syncer.ShareableManifest(bundle.Manifest)); err != nil {
 		return fmt.Errorf("保存设备快照失败: %w", err)
 	}
-	if len(bundle.Icons) != 0 {
-		s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
-	}
+	s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
 	return nil
 }
 
@@ -174,7 +173,7 @@ func (s *AppService) ListSyncedMachines() ([]syncer.MachineSummary, error) {
 		manifest := s.lastScan.Manifest
 		devices[cfg.MachineID] = syncer.MachineSummary{
 			MachineID: cfg.MachineID, MachineName: cfg.MachineName, UpdatedAt: manifest.UpdatedAt,
-			AppCount: s.lastScan.Summary.ActuallyUsed, IsCurrent: true,
+			AppCount: len(s.lastScan.SharedAppIDs), IsCurrent: true,
 		}
 	}
 	s.mu.RUnlock()
@@ -260,15 +259,77 @@ func (s *AppService) compareWithMachine(machineID string, refresh bool) (*model.
 }
 
 func sourceIsUnconfirmedAI(src model.SourceInfo) bool {
-	return strings.HasPrefix(src.ResolvedBy, "ai:") || strings.HasPrefix(src.ResolvedBy, "ai_")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(src.ResolvedBy)), "ai")
+}
+
+// Peer-supplied provenance, including a manual edit on the other PC, is
+// never the receiver's approval to execute an arbitrary repository's files.
+func confirmedGitHubSource(app model.AppEntry) bool {
+	repo := app.Source.GitHubRepo
+	if app.CustomLocked || sourceIsUnconfirmedAI(app.Source) || !gitHubRepoPattern.MatchString(repo) || strings.Contains(repo, "..") {
+		return false
+	}
+	if trustedLatest(app) {
+		return true
+	}
+	// Rebuild the binding using local rules, without the peer's source.
+	candidate := app
+	candidate.Source = model.SourceInfo{}
+	applyVerifiedSource(&candidate)
+	scanner.ApplyProductCatalog(&candidate)
+	if candidate.Source.GitHubRepo != "" {
+		return strings.EqualFold(candidate.Source.GitHubRepo, repo)
+	}
+	switch strings.ToLower(repo) {
+	case "joeseesun/sip":
+		return strings.EqualFold(app.DisplayName, "Sip") && strings.EqualFold(app.ExeName, "Sip.exe") && strings.EqualFold(app.PEProductName, "Sip")
+	case "git-for-windows/git":
+		return scanner.CanonicalAppKey(app.DisplayName) == "git" && strings.EqualFold(app.ExeName, "git.exe") &&
+			(app.Publisher == "The Git Development Community" || app.SignerSubject == "Johannes Schindelin")
+	case "obsidianmd/obsidian-releases":
+		return scanner.CanonicalAppKey(app.DisplayName) == "obsidian" && strings.EqualFold(app.ExeName, "Obsidian.exe") &&
+			(app.Publisher == "Obsidian" || app.Publisher == "Dynalist Inc." || app.SignerSubject == "Dynalist Inc.")
+	}
+	return false
+}
+
+// Resolve the product independently. A registration on another device cannot
+// by itself prove that a package ID belongs to the displayed application.
+func confirmedPeerWinGetSource(app model.AppEntry) bool {
+	src := app.Source
+	if app.CustomLocked || src.MSIXFamily != "" || src.GitHubRepo != "" ||
+		(src.ResolvedBy != "winget_registration" && src.ResolvedBy != "winget_catalog") {
+		return false
+	}
+	identity := app
+	identity.Source = model.SourceInfo{}
+	identity.ExactSignals = nil
+	if product, ok := scanner.WindowsCatalogProduct(identity); ok {
+		return strings.EqualFold(product.ID, src.WingetID)
+	}
+	switch strings.ToLower(src.WingetID) {
+	case "tailscale.tailscale":
+		return scanner.CanonicalAppKey(app.DisplayName) == "tailscale" && strings.EqualFold(app.ExeName, "tailscale-ipn.exe") &&
+			strings.EqualFold(strings.TrimSuffix(app.Publisher, "."), "Tailscale Inc")
+	case "obsidian.obsidian":
+		return scanner.CanonicalAppKey(app.DisplayName) == "obsidian" && strings.EqualFold(app.ExeName, "Obsidian.exe") &&
+			(app.Publisher == "Obsidian" || app.Publisher == "Dynalist Inc.")
+	}
+	return false
 }
 
 func installChannel(app model.AppEntry, crossMachine bool) string {
 	src := app.Source
-	if src.GitHubRepo != "" && !sourceIsUnconfirmedAI(src) {
+	if src.ResolvedBy == "product_catalog" {
+		if product, ok := scanner.WindowsCatalogProduct(app); runtime.GOOS == "windows" && ok && product.ID == src.WingetID {
+			return "winget_manifest"
+		}
+		return ""
+	}
+	if confirmedGitHubSource(app) {
 		return "github_release"
 	}
-	if src.WingetID != "" && !sourceIsUnconfirmedAI(src) {
+	if src.WingetID != "" && !sourceIsUnconfirmedAI(src) && (!crossMachine || confirmedPeerWinGetSource(app)) {
 		brew := strings.HasPrefix(strings.ToLower(src.WingetID), "brew:")
 		if runtime.GOOS == "windows" && !brew {
 			return "winget"
@@ -280,7 +341,7 @@ func installChannel(app model.AppEntry, crossMachine bool) string {
 	if backupMatchesVersion(app) {
 		return "private_vault"
 	}
-	if sourceURL(src.DownloadPageURL) || sourceURL(src.HomepageURL) {
+	if installer.ManualDownloadPage(src) != "" {
 		return "website"
 	}
 	return ""
@@ -319,7 +380,7 @@ func compactSnapshot(remote model.MachineManifest) model.MachineManifest {
 	unique := make([]model.AppEntry, 0, len(remote.Apps))
 nextApp:
 	for _, app := range remote.Apps {
-		if app.LocationUnavailable || app.UserState == model.StateIgnored || scanner.IsFilteredNoiseEntry(app.DisplayName, app.ExeName) {
+		if app.LocationUnavailable || app.UserState == model.StateIgnored || scanner.IsRegistrationOnly(app) || scanner.IsFilteredInventoryEntry(app) {
 			continue
 		}
 		for i, prior := range unique {
@@ -342,15 +403,44 @@ nextApp:
 
 func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.DiffResult {
 	remote = compactSnapshot(remote)
+	legacyPortable := make(map[string]bool)
 	for i := range remote.Apps {
 		app := &remote.Apps[i]
+		if app.InstallKind == model.InstallKindPortable && (app.DiscoverySource == "muicache" || app.DiscoverySource == "shortcut") && !app.CustomLocked && !sourceIsManual(app.Source) {
+			legacyPortable[app.AppID] = true
+		}
 		discardStaleCatalogSource(app)
 		applyVerifiedSource(app)
+		if runtime.GOOS == "windows" && remote.OS == "windows" {
+			scanner.ApplyProductCatalog(app)
+			scanner.ApplyVerifiedProductPage(app)
+		}
 		if !app.CustomLocked && !sourceIsManual(app.Source) && !hasSource(app.Source) && scanner.ApplyKnownOfficialSource(*app, &app.Source) {
 			app.SourceStatus = model.SourceIdentified
 		}
 	}
 	remote = syncer.ShareableManifest(remote)
+	if remote.OS == "windows" {
+		for i, app := range remote.Apps {
+			// Sharing strips non-HTTPS and private URLs, including updater
+			// feeds in older inventories. Rebuild only a public, locally
+			// corroborated product page. Do not reuse the stripped address.
+			if !hasSource(app.Source) && (app.Source.ResolvedBy == "electron_meta" || app.Source.ResolvedBy == "registry_url" || app.Source.ResolvedBy == "builtin_catalog") {
+				candidate := app
+				candidate.Source = model.SourceInfo{}
+				if scanner.ApplyVerifiedProductPage(&candidate) {
+					app = candidate
+				}
+			}
+			remote.Apps[i] = scanner.NormalizeLegacyInventoryEntry(app)
+			// An old shortcut or usage trace alone cannot prove that this
+			// software runs without installation. Keep the download evidence.
+			if app.InstallKind == model.InstallKindPortable && !app.PortableShareAvailable &&
+				app.BackupAsset == nil && legacyPortable[app.AppID] {
+				remote.Apps[i].InstallKind = model.InstallKindUnknown
+			}
+		}
+	}
 	diff := syncer.CompareManifests(s.lastScan.Manifest, remote)
 	// This view has a single direction. Version ordering never makes a local
 	// application eligible for remote installation, even with a forged selection.
@@ -377,20 +467,37 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 			continue
 		}
 		app := *item.RemoteApp
+		// A project name in an old build record is a clue, not approval to
+		// download and execute its releases.
+		if app.Source.GitHubRepo != "" && !confirmedGitHubSource(app) && !sourceIsUnconfirmedAI(app.Source) && !app.CustomLocked && gitHubRepoPattern.MatchString(app.Source.GitHubRepo) && !strings.Contains(app.Source.GitHubRepo, "..") {
+			app.Source.DownloadPageURL = "https://github.com/" + app.Source.GitHubRepo + "/releases"
+			app.Source.WingetID = ""
+			item.RemoteApp = &app
+		}
 		item.InstallChannel = installChannel(app, true)
 		if direct && app.InstallKind == model.InstallKindPortable && app.PortableShareAvailable {
 			item.InstallChannel = "lan_peer"
 		}
 		switch {
+		case item.InstallChannel == "" && app.Source.WingetID != "" && !strings.HasPrefix(strings.ToLower(app.Source.WingetID), "brew:"):
+			item.InstallBlockedReason = "无法核实 WinGet 包名与软件的对应关系，请核对产品网站"
 		case item.InstallChannel == "" && app.InstallKind == model.InstallKindMSIX:
 			item.InstallBlockedReason = "仅识别到 Windows 包名，请在 Microsoft Store 或发布者网站查找"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && !app.PortableShareAvailable:
+			item.InstallBlockedReason = "清单中没有可直传的程序目录或下载来源"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && (remote.OS != runtime.GOOS || remote.Arch != runtime.GOARCH):
+			item.InstallBlockedReason = "两台电脑的系统或架构不一致，无法直传"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && !direct:
+			item.InstallBlockedReason = "直传需要两台电脑在同一局域网重新配对"
 		case item.InstallChannel == "":
 			item.InstallBlockedReason = "缺少可用的下载来源，请在对方电脑补充后刷新"
 		case item.InstallChannel != "website" && !versionMatches(app.Version, app.Version):
-			if item.InstallChannel == "github_release" && gitHubRepoPattern.MatchString(app.Source.GitHubRepo) {
+			if item.InstallChannel == "github_release" && app.Version == "" && trustedLatest(app) {
+				item.InstallChannel = "github_latest"
+			} else if item.InstallChannel == "github_release" && gitHubRepoPattern.MatchString(app.Source.GitHubRepo) {
 				item.RemoteApp.Source.DownloadPageURL = "https://github.com/" + app.Source.GitHubRepo + "/releases"
 				item.InstallChannel = "website"
-			} else if sourceURL(app.Source.DownloadPageURL) || sourceURL(app.Source.HomepageURL) {
+			} else if installer.ManualDownloadPage(app.Source) != "" {
 				item.InstallChannel = "website"
 			} else {
 				item.InstallBlockedReason = "对方清单没有可核实的版本，暂时无法自动安装"
@@ -403,4 +510,14 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 		}
 	}
 	return diff
+}
+
+// A missing version requires an independently recognized product.
+func trustedLatest(app model.AppEntry) bool {
+	if app.CustomLocked || sourceIsUnconfirmedAI(app.Source) || !gitHubRepoPattern.MatchString(app.Source.GitHubRepo) || strings.Contains(app.Source.GitHubRepo, "..") {
+		return false
+	}
+	return strings.EqualFold(app.Source.GitHubRepo, "cloudflare/cloudflared") &&
+		strings.EqualFold(app.DisplayName, "cloudflared") && strings.EqualFold(app.ExeName, "cloudflared.exe") &&
+		strings.EqualFold(app.SignerSubject, "Cloudflare")
 }

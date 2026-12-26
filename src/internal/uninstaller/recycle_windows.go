@@ -45,7 +45,7 @@ func comOperationError(operation string, result uintptr) error {
 	return fmt.Errorf("%s失败（Windows 0x%08X）", operation, uint32(result))
 }
 
-func moveToRecycleBin(ctx context.Context, path string) error {
+func moveToRecycleBin(ctx context.Context, path string, confirm ...func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -106,6 +106,11 @@ func moveToRecycleBin(ctx context.Context, path string) error {
 	result, _, _ = syscall.SyscallN(operation.vtable.deleteItem, op, uintptr(unsafe.Pointer(item)), 0)
 	if err := comOperationError("准备移入回收站", result); err != nil {
 		return err
+	}
+	for _, check := range confirm {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	result, _, _ = syscall.SyscallN(operation.vtable.performOperations, op)
 	if err := comOperationError("移入回收站", result); err != nil {

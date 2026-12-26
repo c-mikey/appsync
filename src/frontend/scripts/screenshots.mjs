@@ -12,11 +12,16 @@ const work = resolve("../../.toolchain/docs-render");
 const manifest = assets + "/screenshots.json";
 const inputs = [
   "src/main.tsx", "src/App.tsx", "src/components/AppIcon.tsx", "src/workflow.ts",
+  "src/components/InstallReviewModal.tsx", "src/components/UninstallModal.tsx", "src/components/QuickLookSheet.tsx",
+  "src/components/PeerConnectPanel.tsx", "src/components/WelcomeGuideSheet.tsx",
   "src/index.css", "src/assets/appicon.png", "vite.config.ts", "package-lock.json",
   "scripts/capture-api.js", "scripts/capture.html", "scripts/screenshots.mjs",
   "../internal/scanner/icons_common.go", "../internal/scanner/icons_windows.go",
   "../internal/scanner/msix_windows.go", "../internal/scanner/discovery_windows.go",
   "../internal/scanner/registry_windows.go", "../internal/scanner/scanner.go",
+  "../internal/scanner/product_catalog.go", "../internal/scanner/product_web.go",
+  "../internal/service/comparison.go", "../internal/service/app_service.go",
+  "../internal/service/inventory.go", "../internal/syncer/shareable.go",
   "../../docs/capture/inventory_test.go", "../../docs/capture/loopback.go",
 ];
 
@@ -68,17 +73,19 @@ async function render() {
     },
   });
   const url = pathToFileURL(resolve(work, "site/scripts/capture.html"));
-  for (const page of pages) {
+  for (const page of [...pages, "review", "removal"]) {
     const args = ["--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
       "--allow-file-access-from-files", "--hide-scrollbars", "--window-size=960,680",
       "--force-device-scale-factor=2", "--virtual-time-budget=5000",
       "--user-data-dir=" + resolve(work, "profile"), url.href + "?" + page];
     const output = resolve(work, page + ".png");
     rmSync(output, { force: true });
-    const dom = execFileSync(browser, ["--dump-dom", "--screenshot=" + output, ...args], {
+    const screenshot = pages.includes(page) ? ["--screenshot=" + output] : [];
+    const dom = execFileSync(browser, ["--dump-dom", ...screenshot, ...args], {
       encoding: "utf8", windowsHide: true, timeout: 30000, stdio: ["ignore", "pipe", "pipe"],
     });
-    assert.match(dom.slice(0, 300), /data-capture="ready"/, page + " view missing, truncated or missing scanned icons");
+    assert.match(dom.slice(0, 300), /data-capture="ready"/, page + " view missing, blocked or missing scanned icons");
+    if (!pages.includes(page)) continue;
     const png = readFileSync(output);
     assert.equal(png.readUInt32BE(16), 1920);
     assert.equal(png.readUInt32BE(20), 1360);

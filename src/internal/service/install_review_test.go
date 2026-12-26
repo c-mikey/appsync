@@ -12,8 +12,19 @@ import (
 
 func TestReviewBindsSingleUseSelectionToOriginalSnapshot(t *testing.T) {
 	s := testService(t)
-	app := model.AppEntry{AppID: "some.app", DisplayName: "Test", Version: "1.0", Source: model.SourceInfo{HomepageURL: "https://example.org/"}}
-	item := model.DiffItem{AppID: app.AppID, DisplayName: app.DisplayName, RemoteVersion: app.Version, Status: model.DiffMissingOnLocal, RemoteApp: &app, InstallChannel: "website"}
+	app := model.AppEntry{AppID: "some.app", DisplayName: "Test", Version: "1.0", Source: model.SourceInfo{
+		DownloadPageURL: "https://example.org/update/latest.yml", HomepageURL: "https://example.org/",
+	}}
+	apiOnly := model.AppEntry{Source: model.SourceInfo{DownloadPageURL: app.Source.DownloadPageURL}}
+	if installChannel(apiOnly, true) != "" {
+		t.Fatal("an update feed is not an installation page")
+	}
+	diff := s.planComparisonLocked(model.MachineManifest{MachineID: "other", Apps: []model.AppEntry{app}})
+	if len(diff.Items) != 1 || diff.Items[0].InstallChannel != "website" ||
+		diff.Items[0].RemoteApp.Source.DownloadPageURL != "" || diff.Items[0].RemoteApp.Source.HomepageURL != app.Source.HomepageURL {
+		t.Fatal("the list must show the same page as the review", diff.Items)
+	}
+	item := diff.Items[0]
 	s.confirmedDiffs = map[string]model.DiffResult{"other": {Items: []model.DiffItem{item}}}
 	ids := []string{app.AppID}
 	if _, err := s.PrepareInstall("other", ids, t.TempDir()); err == nil {

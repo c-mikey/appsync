@@ -28,7 +28,7 @@
 
 ## Choose what to install
 
-**Missing apps (差异清单)** shows only shared apps absent from this computer. An older local version still counts as installed. Select one or more apps, then review the source, version and installation method. A download page requires manual installation.
+**Missing apps (差异清单)** shows only shared apps absent from this computer. An older local version still counts as installed. Filter by installation method and review the source, version and destination. Alternative versions and previews require a separate selection. Website links require manual installation.
 
 ## Manage installed apps
 
@@ -38,8 +38,8 @@
 
 *Both images replay recorded scan and pairing results in the current frontend. A found six Windows apps in the test scope. Their icons come from installed packages or the Start menu. The missing apps received their icons from B.*
 
-- **Updates** come from supported GitHub releases and, on Windows, WinGet. Lock a custom version to exclude it from updates. Check for AppSync itself in Settings.
-- **Uninstall** from the app details. On Windows, review any leftover files before selecting what to remove. Back up important data first.
+- **Updates** come from supported GitHub releases and, on Windows, WinGet or selected vendor installers. Lock a custom version to exclude it from updates. Check for AppSync itself in Settings.
+- **Uninstall** from the app details. Check the version and installation scope on Windows. Each confirmation applies only to the installation you reviewed. Review leftovers after removal. Managed portable apps can be removed from their dedicated folders. Back up important data first.
 
 ## Quick Start (Windows & macOS)
 
@@ -47,7 +47,9 @@
 
 Check the files available on [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest) against `SHA256SUMS.txt`. On Windows x64, use the EXE and keep its data folder when upgrading. On macOS, use the arm64 DMG for Apple Silicon or amd64 for Intel. Mac builds are ad hoc signed and have no Apple notarization.
 
-Enable sharing on both devices before pairing on a trusted LAN. Re-enable it after restarting. Internet codes exchange encrypted snapshots through ntfy.sh. Refresh Local apps on both computers, then refresh Missing apps. Exchange a new code for a new internet snapshot. If a browser or wizard opens, finish the installation there and refresh Local apps.
+Enable sharing on both devices before pairing on a trusted LAN. Re-enable it after restarting. Internet codes exchange encrypted snapshots through ntfy.sh. Refresh Local apps on both computers, then refresh Missing apps. Exchange a new code for a new internet snapshot.
+
+After downloading, AppSync checks whether the app has already been installed or updated. If a browser or wizard opens, finish the installation there. If Windows requires a restart, AppSync stops the remaining tasks. After restarting, refresh Local apps and select the remaining apps again.
 
 ### Build from source
 
@@ -76,7 +78,9 @@ tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*') &&
 
 - A scan can miss apps. Ambiguous identities and unknown versions need review. AppSync does not migrate accounts, licenses or work files.
 - A matching release checksum confirms file integrity. It does not authenticate the publisher. Only installations confirmed by a new local scan count as verified.
-- Pairing shares device names, frequently used apps, versions, shareable sources and icons. The relay controls snapshot retention. LAN sharing uses HTTP. Only use trusted networks and peers.
+- AppSync checks the download location, SHA-256, Windows trust and signer for supported vendor installers from the public WinGet catalog. Fresh installs of TIM use a pinned package from Tencent's official download page. The WinGet command-line route requires a functioning local package manager.
+- The receiving computer checks GitHub project identity before offering installation. Unconfirmed repositories lead to a release page for manual review. Windows portable upgrades keep a recovery directory if verification fails or local changes could be lost.
+- In Local apps, select **仅看共享清单** to preview which apps the current scan would share. The filter does not change what you share. Pairing exchanges device names, app names, versions, shareable sources and icons. The relay controls snapshot retention. LAN sharing uses HTTP. Only use trusted networks and peers.
 - Git sync commits the local inventory separately from paired snapshots. Choose a private repository. Portable backups include selected program files only. Back up personal data and app settings separately.
 - Clipboard capture for cloud links defaults to off on new configurations. Existing settings are preserved. Optional AI services receive app metadata for identification.
 - Review cleanup items individually. Some uninstall operations cannot be undone.

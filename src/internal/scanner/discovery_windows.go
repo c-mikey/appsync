@@ -14,12 +14,23 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 )
 
-func discoverWindowsCandidates(ctx context.Context, roots, managedRoots []string, userAssistRuns map[string]int, muiCache map[string]bool) ([]candidateApp, map[string]bool, error) {
+func discoverWindowsCandidates(ctx context.Context, roots, managedRoots []string, userAssistRuns map[string]int, muiCache map[string]bool) ([]candidateApp, map[string]bool, map[string][]string, error) {
 	registryApps := scanUninstallRegistry()
 	shortcuts := scanShortcuts(ctx)
 	packages, err := scanMSIXPackages(ctx, userAssistRuns)
 	candidates, shortcutPaths := windowsCandidates(registryApps, shortcuts, packages, muiCache, roots, managedRoots)
-	return candidates, shortcutPaths, err
+	return candidates, shortcutPaths, shortcutIconSources(shortcuts, shortcutPaths), err
+}
+
+func shortcutIconSources(shortcuts []shortcutItem, shortcutPaths map[string]bool) map[string][]string {
+	icons := make(map[string][]string)
+	for _, shortcut := range shortcuts {
+		key, icon := windowsPathKey(shortcut.TargetPath), strings.TrimSpace(shortcut.IconLocation)
+		if icon != "" && shortcutPaths[key] && !isUninstallerOrHelper(shortcut.TargetPath, shortcut.ShortcutName) {
+			icons[key] = append(icons[key], icon)
+		}
+	}
+	return icons
 }
 
 func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packages []msixPackage, muiCache map[string]bool, roots, managedRoots []string) ([]candidateApp, map[string]bool) {
@@ -94,22 +105,46 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 
 	registryNames := make(map[string]int, len(registryApps))
 	for _, app := range registryApps {
-		registryNames[CanonicalAppKey(app.Name)]++
+		if !IsFilteredNoiseEntry(app.Name, filepath.Base(app.ExePath)) {
+			registryNames[CanonicalAppKey(app.Name)]++
+		}
 	}
 	candidates := make([]candidateApp, 0, len(registryApps)+len(byExecutable)+len(packages))
 	for _, app := range registryApps {
 		exePath := app.ExePath
-		if key := CanonicalAppKey(app.Name); exePath == "" && key != "" && registryNames[key] == 1 {
-			if path := shortcutByName[key]; path != "" && (app.InstallLocation == "" || pathInside(path, app.InstallLocation)) {
-				exePath = path
+		inferredEntry := app.InferredEntry
+		installLocation := app.InstallLocation
+		if installLocation == "" {
+			installLocation = registeredUninstallDir(app.UninstallString, app.QuietUninstallString)
+			if exePath == "" && installLocation != "" {
+				exePath = findRegisteredExeInDir(installLocation, app.Name)
 			}
+		}
+		if key := CanonicalAppKey(app.Name); (exePath == "" || inferredEntry) && key != "" && registryNames[key] == 1 {
+			if path := shortcutByName[key]; pathInside(path, installLocation) &&
+				(exePath == "" || sameIdentityValue(windowsPathKey(exePath), windowsPathKey(path))) {
+				exePath = path
+				inferredEntry = false
+			}
+		}
+		launcher, inactiveEntry := "", ""
+		if CanonicalAppKey(app.Name) == "qoder" && normalizeKey(app.Publisher) == "qoder" &&
+			registryNames["qoder"] == 1 && installLocation != "" {
+			if path := shortcutByName["qoder"]; path != "" {
+				if active := qoderActiveEntry(path, installLocation, app.Version); active != "" {
+					launcher, inactiveEntry, exePath = path, exePath, active
+				}
+			}
+		}
+		if exePath == "" && app.InstallLocation == "" {
+			installLocation = ""
 		}
 		candidates = append(candidates, candidateApp{
 			Name:                 app.Name,
 			Version:              app.Version,
 			Publisher:            app.Publisher,
 			URLInfo:              app.URLInfo,
-			InstallLocation:      app.InstallLocation,
+			InstallLocation:      installLocation,
 			ExePath:              exePath,
 			DisplayIcon:          app.DisplayIcon,
 			UninstallString:      app.UninstallString,
@@ -119,6 +154,9 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			WinGetSourceID:       app.WinGetSourceID,
 			InstallKind:          model.InstallKindInstaller,
 			DiscoverySource:      "registry",
+			InferredEntry:        inferredEntry && launcher == "",
+			RegisteredLauncher:   launcher,
+			InactiveEntry:        inactiveEntry,
 		})
 	}
 	for _, app := range packages {
@@ -146,6 +184,55 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 	return candidates, shortcutExeSet
 }
 
+// Qoder keeps its launcher outside the registered directory and records the
+// active payload separately from the older root executable.
+func qoderActiveEntry(launcher, installDir, version string) string {
+	if !strings.EqualFold(filepath.Base(launcher), "Qoder Launcher.exe") || !numericVersion.MatchString(version) {
+		return ""
+	}
+	statePath := filepath.Join(filepath.Dir(launcher), "state.ini")
+	info, err := os.Lstat(statePath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return ""
+	}
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		return ""
+	}
+	state := make(map[string]string)
+	inLauncher := false
+	for _, line := range strings.Split(strings.TrimPrefix(string(data), "\uFEFF"), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			inLauncher = line == "[launcher]"
+			continue
+		}
+		if key, value, ok := strings.Cut(line, "="); inLauncher && ok {
+			if _, duplicate := state[key]; duplicate {
+				return ""
+			}
+			state[key] = strings.TrimSpace(value)
+		}
+	}
+	targetVersion := state["targetVersion"]
+	if state["schemaVersion"] != "3" || state["status"] != "healthy" ||
+		windowsPathKey(state["installDir"]) != windowsPathKey(installDir) ||
+		!numericVersion.MatchString(targetVersion) || comparableVersion(targetVersion) != comparableVersion(version) {
+		return ""
+	}
+	expected := filepath.Join(".qoder-versions", targetVersion, "Qoder.exe")
+	if windowsPathKey(state["appExecutable"]) != windowsPathKey(expected) {
+		return ""
+	}
+	target := filepath.Join(installDir, expected)
+	if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() {
+		if realTarget, err := filepath.EvalSymlinks(target); err == nil && windowsPathKey(realTarget) == windowsPathKey(target) {
+			return target
+		}
+	}
+	return ""
+}
+
 func windowsPathKey(path string) string {
 	if path == "" {
 		return ""
@@ -168,15 +255,36 @@ func executableStem(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 }
 
-func isApplicationBin(name string) bool {
-	switch strings.ToLower(name) {
-	case "bin", "cmd", "app", "application", "x64", "x86", "arm64":
-		return true
+var standardUninstaller = regexp.MustCompile(`(?i)(?:^unins\d+|uninstall|uninst)\.exe$`)
+
+var registeredUninstaller = regexp.MustCompile(`(?i)(?:^uninstall.*|^uninst.*|^unins\d+|.*(?:uninstall|uninst)|maintenancetool)\.exe$`)
+
+func registeredUninstallDir(commands ...string) string {
+	for _, command := range commands {
+		exe := cleanExeFromIconOrCmd(command)
+		if !registeredUninstaller.MatchString(filepath.Base(exe)) {
+			continue
+		}
+		dir := filepath.Dir(exe)
+		if isScopedInstallDir(dir) {
+			return dir
+		}
 	}
-	return versionedAppDir.MatchString(name)
+	return ""
 }
 
-var standardUninstaller = regexp.MustCompile(`(?i)(?:^unins\d+|uninstall|uninst)\.exe$`)
+func isScopedInstallDir(dir string) bool {
+	if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir || isNonAppDirectory(dir) {
+		return false
+	}
+	key := windowsPathKey(dir)
+	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "LOCALAPPDATA", "APPDATA", "USERPROFILE"} {
+		if key == windowsPathKey(os.Getenv(env)) {
+			return false
+		}
+	}
+	return key != windowsPathKey(filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs"))
+}
 
 func isNonAppDirectory(path string) bool {
 	if isSystemPath(path) {
@@ -206,7 +314,8 @@ func isNonAppDirectory(path string) bool {
 
 func isAppExecutablePath(path string) bool {
 	return filepath.IsAbs(path) && strings.EqualFold(filepath.Ext(path), ".exe") &&
-		!isNonAppDirectory(filepath.Dir(path)) && !isUninstallerOrHelper(path, "") && !setupNamePatternRe.MatchString(executableStem(path))
+		!isNonAppDirectory(filepath.Dir(path)) && !IsFilteredNoiseEntry("", filepath.Base(path)) &&
+		!isUninstallerOrHelper(path, "") && !setupNamePatternRe.MatchString(executableStem(path))
 }
 
 func isComponentExecutable(path string, pe peMeta) bool {
@@ -285,8 +394,7 @@ func versionedInstallRoot(path string) string {
 }
 
 func sameDiscoveredApp(a, b model.AppEntry, am, bm LocalAppMeta) bool {
-	same := func(x, y string) bool { return x != "" && y != "" && strings.EqualFold(x, y) }
-	conflicting := func(x, y string) bool { return x != "" && y != "" && !strings.EqualFold(x, y) }
+	same, conflicting := sameIdentityValue, conflictingIdentityValues
 	if a.InstallKind == model.InstallKindMSIX || b.InstallKind == model.InstallKindMSIX {
 		return same(a.Source.MSIXFamily, b.Source.MSIXFamily)
 	}
@@ -299,32 +407,70 @@ func sameDiscoveredApp(a, b model.AppEntry, am, bm LocalAppMeta) bool {
 	sameProduct := same(CanonicalAppKey(a.PEProductName), CanonicalAppKey(b.PEProductName))
 	versionA, versionB := comparableVersion(a.Version), comparableVersion(b.Version)
 	bothRegistry := a.DiscoverySource == "registry" && b.DiscoverySource == "registry"
-	if bothRegistry && (conflicting(nameA, nameB) || conflicting(versionA, versionB)) {
+	publisherConflict := conflicting(normalizeKey(a.Publisher), normalizeKey(b.Publisher))
+	if bothRegistry && (conflicting(nameA, nameB) || conflicting(versionA, versionB) || publisherConflict) {
 		return false
 	}
 	if same(windowsPathKey(am.RawExePath), windowsPathKey(bm.RawExePath)) {
-		return true
+		return !bothRegistry ||
+			(!conflicting(windowsPathKey(am.RawInstallDir), windowsPathKey(bm.RawInstallDir)) &&
+				!conflicting(am.UninstallString, bm.UninstallString))
 	}
-	if conflicting(a.Source.GitHubRepo, b.Source.GitHubRepo) || conflicting(a.Source.WingetID, b.Source.WingetID) ||
-		conflicting(normalizeKey(a.Publisher), normalizeKey(b.Publisher)) {
+	if conflicting(a.Source.GitHubRepo, b.Source.GitHubRepo) || conflicting(a.Source.WingetID, b.Source.WingetID) {
 		return false
 	}
-	if sameName && bothRegistry && (same(am.UninstallString, bm.UninstallString) || same(am.QuietUninstallString, bm.QuietUninstallString)) {
-		return true
+	if bothRegistry {
+		sameUninstaller := same(am.UninstallString, bm.UninstallString) || same(am.QuietUninstallString, bm.QuietUninstallString)
+		return sameName && same(versionA, versionB) && sameUninstaller &&
+			same(windowsPathKey(am.RawInstallDir), windowsPathKey(bm.RawInstallDir)) &&
+			(am.RawExePath == "" || bm.RawExePath == "")
 	}
-
-	sameDir := same(windowsPathKey(am.RawInstallDir), windowsPathKey(bm.RawInstallDir))
-	if sameName && sameDir && !conflicting(versionA, versionB) && (same(a.ExeName, b.ExeName) ||
-		((a.ExeName == "" || b.ExeName == "") && (!bothRegistry || same(versionA, versionB)))) {
-		return true
+	if b.DiscoverySource == "registry" {
+		a, b, am, bm = b, a, bm, am
 	}
+	hasRegistration := a.DiscoverySource == "registry"
 	if am.RawExePath == "" || bm.RawExePath == "" {
-		return false
+		// NVIDIA records its installer cache as InstallLocation. Only join
+		// its matching display package and signed shortcut under the same
+		// NVIDIA root. Never attach an unrelated shortcut by name alone.
+		return hasRegistration && am.RawExePath == "" && b.DiscoverySource == "shortcut" &&
+			sameName && nameA == "nvidiaapp" && same(versionA, versionB) &&
+			same(comparableVersion(bm.ExeVersion), versionA) && nvidiaDisplayEntry(a, b, am, bm)
 	}
-	// Updating launchers can sit next to a versioned payload such as Figma\app-126.9.10.
+	sameSigner := same(normalizeKey(a.SignerSubject), normalizeKey(b.SignerSubject))
+	if hasRegistration && sameSigner && am.RegisteredLauncher != "" {
+		if b.DiscoverySource == "shortcut" && same(windowsPathKey(am.RegisteredLauncher), windowsPathKey(bm.RawExePath)) {
+			return true
+		}
+		if isBackgroundDiscovery(b) && sameProduct && same(windowsPathKey(am.InactiveEntry), windowsPathKey(bm.RawExePath)) {
+			return true
+		}
+	}
 	dirA, dirB := windowsPathKey(filepath.Dir(am.RawExePath)), windowsPathKey(filepath.Dir(bm.RawExePath))
 	rootA, rootB := versionedInstallRoot(dirA), versionedInstallRoot(dirB)
-	if dirA != dirB && (rootA != rootB || (dirA != rootA && dirB != rootB)) {
+	sameLayout := dirA == dirB || (rootA == rootB && (dirA == rootA || dirB == rootB))
+	if hasRegistration && b.DiscoverySource == "shortcut" && sameSigner && sameName && sameProduct &&
+		!publisherConflict && same(a.ExeName, b.ExeName) && same(versionA, versionB) &&
+		same(comparableVersion(am.ExeVersion), versionA) && same(comparableVersion(bm.ExeVersion), versionA) &&
+		windowsPathKey(am.RawInstallDir) == dirB && filepath.Dir(dirA) == dirB &&
+		same(comparableVersion(filepath.Base(dirA)), versionA) {
+		// Chromium-style layout: shortcut at application root, registered
+		// copy immediately below it in the *current* version directory.
+		return true
+	}
+	if hasRegistration && launcherPair(a, b) {
+		// Signed launchers can report their own version. The installation
+		// folder and the specific payload layout corroborate this relationship.
+		return sameLayout || (pathInside(bm.RawExePath, am.RawInstallDir) &&
+			(pathInside(dirB, dirA) && isApplicationBin(filepath.Base(dirB)) && filepath.Dir(dirB) == dirA ||
+				dirA != dirB && filepath.Dir(dirA) == filepath.Dir(dirB) && filepath.Dir(dirA) == windowsPathKey(am.RawInstallDir)))
+	}
+
+	if !sameLayout {
+		return false
+	}
+	sameExecutablePublisher := same(normalizeKey(am.PEPublisher), normalizeKey(bm.PEPublisher))
+	if publisherConflict && !(hasRegistration && sameProduct && (sameExecutablePublisher || sameSigner)) {
 		return false
 	}
 	peVersionA, peVersionB := comparableVersion(am.ExeVersion), comparableVersion(bm.ExeVersion)
@@ -334,14 +480,25 @@ func sameDiscoveredApp(a, b model.AppEntry, am, bm LocalAppMeta) bool {
 	if (sameName || sameProduct) && same(a.ExeName, b.ExeName) {
 		return true
 	}
-	// Auxiliary executables may advertise the parent product in PE metadata.
-	// Preserve independently registered software and specifically named shortcuts.
-	if bothRegistry || dirA != dirB || !sameProduct ||
-		!same(normalizeKey(a.Publisher), normalizeKey(b.Publisher)) || !same(peVersionA, peVersionB) {
+	return hasRegistration && dirA == dirB && sameProduct && isBackgroundDiscovery(b) &&
+		(same(normalizeKey(a.Publisher), normalizeKey(b.Publisher)) || sameExecutablePublisher || sameSigner) &&
+		same(peVersionA, peVersionB)
+}
+
+func nvidiaDisplayEntry(reg, link model.AppEntry, am, bm LocalAppMeta) bool {
+	const company = "nvidiacorporation"
+	if normalizeKey(reg.Publisher) != company || normalizeKey(link.Publisher) != company ||
+		normalizeKey(link.SignerSubject) != company || normalizeKey(link.PEProductName) != "nvidiaapp" ||
+		!strings.HasSuffix(strings.ToLower(am.RegKeyPath), "_display.nvapp") ||
+		!strings.HasPrefix(strings.ToLower(am.RegKeyPath), "hklm\\") {
 		return false
 	}
-	return (a.DiscoverySource == "registry" && isBackgroundDiscovery(b)) ||
-		(b.DiscoverySource == "registry" && isBackgroundDiscovery(a))
+	cache := windowsPathKey(am.RawInstallDir)
+	parent := filepath.Dir(cache)
+	root := filepath.Dir(parent)
+	return filepath.IsAbs(cache) && filepath.Base(root) == "nvidia corporation" && filepath.Base(parent) == "installer2" &&
+		strings.HasPrefix(filepath.Base(cache), "display.nvapp.{") &&
+		windowsPathKey(bm.RawExePath) == filepath.Join(root, "nvidia app", "cef", "nvidia app.exe")
 }
 
 func isBackgroundDiscovery(app model.AppEntry) bool {

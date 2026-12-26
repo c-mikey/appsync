@@ -13,7 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/installer"
 	"github.com/appsync-project/appsync/internal/model"
+	"github.com/appsync-project/appsync/internal/scanner"
 	"github.com/appsync-project/appsync/internal/syncer"
 )
 
@@ -29,6 +31,7 @@ type UpdateInfo struct {
 	ReleaseURL     string `json:"releaseUrl,omitempty"`
 	CheckedAt      string `json:"checkedAt"`
 	Message        string `json:"message"`
+	Failed         bool   `json:"failed,omitempty"`
 }
 
 // CheckAllResult 批量检测汇总
@@ -41,7 +44,7 @@ type CheckAllResult struct {
 }
 
 // CheckUpdates checks corroborated GitHub or WinGet sources for installed apps.
-func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string) CheckAllResult {
+func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string, local map[string]scanner.LocalAppMeta) CheckAllResult {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	now := model.NowRFC3339()
@@ -89,11 +92,25 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			appCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+			appCtx, stop := context.WithTimeout(ctx, 25*time.Second)
 			defer stop()
 			var info UpdateInfo
 			if checkedChannel == "github_release" {
 				info = checkGitHubLatest(appCtx, clients, a, githubToken, now)
+				if strings.EqualFold(a.Source.GitHubRepo, "git-for-windows/git") && info.LatestVersion != "" {
+					info.LatestVersion = installer.GitWindowsVersion(info.LatestVersion)
+					if info.LatestVersion == "" {
+						info.Message = "无法核实 Git for Windows 的发布版本"
+					}
+				}
+				info.Failed = info.LatestVersion == ""
+			} else if checkedChannel == "winget_manifest" {
+				latest, err := installer.LatestCatalogVersion(appCtx, a, local[a.AppID])
+				info = UpdateInfo{AppID: a.AppID, DisplayName: a.DisplayName, CurrentVersion: a.Version, CheckedAt: now, LatestVersion: latest}
+				if err != nil {
+					info.Message = err.Error()
+					info.Failed = true
+				}
 			} else {
 				info = checkWingetLatest(appCtx, a, now)
 			}
@@ -103,6 +120,7 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 				info.HasUpdate = known && order > 0
 				switch {
 				case !known:
+					info.Failed = true
 					info.Message = "无法确认本机和新发布的版本顺序"
 				case info.HasUpdate:
 					info.Message = fmt.Sprintf("发现新版本 %s（当前 %s）", info.LatestVersion, info.CurrentVersion)
@@ -150,6 +168,12 @@ func localUpdateChannel(app model.AppEntry, windows bool) string {
 		}
 	}
 	if !windows || source.WingetID == "" || app.InstallKind == model.InstallKindPortable {
+		return ""
+	}
+	if resolved == "product_catalog" && app.InstallKind == model.InstallKindInstaller {
+		if pkg, ok := scanner.WindowsCatalogProduct(app); ok && pkg.ID == source.WingetID {
+			return "winget_manifest"
+		}
 		return ""
 	}
 	if resolved == "winget_registration" || resolved == "winget_catalog" || resolved == "manual_user" ||
