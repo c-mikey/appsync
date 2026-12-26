@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"golang.org/x/sys/windows"
 )
 
 func discoverWindowsCandidates(ctx context.Context, roots, managedRoots []string, userAssistRuns map[string]int, muiCache map[string]bool) ([]candidateApp, map[string]bool, map[string][]string, error) {
@@ -226,11 +227,31 @@ func qoderActiveEntry(launcher, installDir, version string) string {
 	}
 	target := filepath.Join(installDir, expected)
 	if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() {
-		if realTarget, err := filepath.EvalSymlinks(target); err == nil && windowsPathKey(realTarget) == windowsPathKey(target) {
+		if realTarget, err := filepath.EvalSymlinks(target); err == nil && matchesResolvedEntry(target, realTarget) {
 			return target
 		}
 	}
 	return ""
+}
+
+// EvalSymlinks expands 8.3 names as well as resolving directory links.
+// Expand only the names on the original path so a redirected entry still fails.
+func matchesResolvedEntry(target, resolved string) bool {
+	if windowsPathKey(target) == windowsPathKey(resolved) {
+		return true
+	}
+	p, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		return false
+	}
+	n, err := windows.GetLongPathName(p, nil, 0)
+	if err != nil || n == 0 || n > 32768 {
+		return false
+	}
+	buf := make([]uint16, n)
+	written, err := windows.GetLongPathName(p, &buf[0], n)
+	return err == nil && written > 0 && written < n &&
+		windowsPathKey(windows.UTF16ToString(buf[:written])) == windowsPathKey(resolved)
 }
 
 func windowsPathKey(path string) string {

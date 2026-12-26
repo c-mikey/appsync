@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/appsync-project/appsync/internal/model"
+	"golang.org/x/sys/windows"
 )
 
 func TestOfficePageRequiresMatchingSuiteLayoutAndEdition(t *testing.T) {
@@ -253,6 +254,46 @@ func TestQoderLauncherStateSelectsRegisteredVersion(t *testing.T) {
 	}
 	if qoderActiveEntry(shortcut, appDir, "0.4.11") != "" || qoderActiveEntry(shortcut, filepath.Join(root, "Other", "Qoder"), "0.5.13") != "" {
 		t.Fatal("launcher state escaped the registered install root or disagreed with the registered version")
+	}
+}
+
+func TestResolvedEntryAcceptsOnlyTheOriginalLongPath(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "Long application directory", "Qoder.exe")
+	writeDiscoveryFixture(t, target, "fixture")
+	long, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matchesResolvedEntry(target, long) || matchesResolvedEntry(target, filepath.Join(filepath.Dir(long), "Other.exe")) {
+		t.Fatal("a resolved entry must preserve the path and filename")
+	}
+	p, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, 32768)
+	n, err := windows.GetShortPathName(p, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || n >= uint32(len(buf)) {
+		t.Skip("short names unavailable on this volume")
+	}
+	short := windows.UTF16ToString(buf[:n])
+	if !matchesResolvedEntry(short, long) || matchesResolvedEntry(short, filepath.Join(filepath.Dir(long), "Other.exe")) {
+		t.Fatal("8.3 expansion changed the expected entry")
+	}
+}
+
+func TestResolvedEntryRejectsDirectoryLink(t *testing.T) {
+	root := t.TempDir()
+	entry := filepath.Join(root, "other", "Qoder.exe")
+	writeDiscoveryFixture(t, entry, "fixture")
+	dir := filepath.Join(root, "redirect")
+	if err := os.Symlink(filepath.Dir(entry), dir); err != nil {
+		t.Skipf("directory symlink not available: %v", err)
+	}
+	target := filepath.Join(dir, "Qoder.exe")
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil || matchesResolvedEntry(target, resolved) {
+		t.Fatalf("redirected entry was not rejected: %q %v", resolved, err)
 	}
 }
 
