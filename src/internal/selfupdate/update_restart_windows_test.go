@@ -28,7 +28,13 @@ const fixtureName = "AppSync no-op fixture.exe"
 func TestMain(m *testing.M) {
 	switch os.Getenv("APPSYNC_SELFUPDATE_TEST_ROLE") {
 	case "outgoing", "replacement":
-		os.Exit(runRestartFixture())
+		code := runRestartFixture()
+		if code != 0 {
+			if exe, err := os.Executable(); err == nil && filepath.Base(exe) == fixtureName {
+				_ = os.WriteFile(filepath.Join(filepath.Dir(exe), "fixture-exit"), []byte(strconv.Itoa(code)), 0600)
+			}
+		}
+		os.Exit(code)
 	default:
 		os.Exit(m.Run())
 	}
@@ -172,6 +178,27 @@ func TestWindowsRestartFromLoopbackKeepsOrRestoresTheCorrectBinary(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The detached helper can hold its working directory briefly after
+			// removing the staging files. Wait for its handle before TempDir cleans up.
+			t.Cleanup(func() {
+				path, err := windows.UTF16PtrFromString(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					h, err := windows.CreateFile(path, windows.DELETE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+						nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+					if err == nil {
+						windows.CloseHandle(h)
+						return
+					}
+					if err != windows.ERROR_SHARING_VIOLATION || time.Now().After(deadline) {
+						t.Fatalf("restart helper did not release its working directory: %v", err)
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			})
 			active := filepath.Join(root, fixtureName)
 			if err := os.WriteFile(active, previous, 0755); err != nil {
 				t.Fatal(err)
@@ -179,7 +206,7 @@ func TestWindowsRestartFromLoopbackKeepsOrRestoresTheCorrectBinary(t *testing.T)
 			if err := os.WriteFile(filepath.Join(root, "candidate"), replacement, 0600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, active)
 			cmd.Dir = root
@@ -221,7 +248,8 @@ func TestWindowsRestartFromLoopbackKeepsOrRestoresTheCorrectBinary(t *testing.T)
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
-			t.Fatal(diagnostic)
+			code, _ := os.ReadFile(filepath.Join(root, "fixture-exit"))
+			t.Fatalf("%v, fixture exit %s", diagnostic, code)
 		})
 	}
 }

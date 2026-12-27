@@ -3,15 +3,74 @@
 package scanner
 
 import (
-	"bytes"
-	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+// WScript.Shell may write a lossy ANSI target on non-Chinese Windows.
+// Write through IShellLinkW and IPersistFile so both readers see a Unicode link.
+func writeWideShortcut(t *testing.T, name, target, args, icon string, index int32) {
+	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil && err != syscall.Errno(1) {
+		t.Fatal(err)
+	}
+	defer windows.CoUninitialize()
+	check := func(hr uintptr) {
+		t.Helper()
+		if int32(hr) < 0 {
+			t.Fatalf("writing %s: HRESULT 0x%08x", name, uint32(hr))
+		}
+	}
+	var link *nativeShellLink
+	hr, _, _ := shellLinkCreateInstance.Call(uintptr(unsafe.Pointer(&shellLinkClass)), 0, 1, uintptr(unsafe.Pointer(&shellLinkWideIID)), uintptr(unsafe.Pointer(&link)))
+	check(hr)
+	defer syscall.SyscallN(link.vtable.release, uintptr(unsafe.Pointer(link)))
+	set := func(method uintptr, text string) {
+		t.Helper()
+		wide, err := windows.UTF16PtrFromString(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hr, _, _ := syscall.SyscallN(method, uintptr(unsafe.Pointer(link)), uintptr(unsafe.Pointer(wide)))
+		check(hr)
+	}
+	set(link.vtable.setPath, target)
+	if args != "" {
+		set(link.vtable.setArguments, args)
+	}
+	if icon != "" {
+		wide, err := windows.UTF16PtrFromString(icon)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hr, _, _ := syscall.SyscallN(link.vtable.setIconLocation, uintptr(unsafe.Pointer(link)), uintptr(unsafe.Pointer(wide)), uintptr(index))
+		check(hr)
+	}
+	iid := windows.GUID{Data1: 0x0000010b, Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}}
+	var file *struct {
+		vtable *struct{ queryInterface, addRef, release, getClassID, isDirty, load, save uintptr }
+	}
+	hr, _, _ = syscall.SyscallN(link.vtable.queryInterface, uintptr(unsafe.Pointer(link)), uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&file)))
+	check(hr)
+	defer syscall.SyscallN(file.vtable.release, uintptr(unsafe.Pointer(file)))
+	path, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hr, _, _ = syscall.SyscallN(file.vtable.save, uintptr(unsafe.Pointer(file)), uintptr(unsafe.Pointer(path)), 1)
+	check(hr)
+}
 
 func TestNativeShortcutsReadLocalTargetIconAndArguments(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -34,32 +93,10 @@ func TestNativeShortcutsReadLocalTargetIconAndArguments(t *testing.T) {
 	withArgs := filepath.Join(root, "Profile.lnk")
 	idleLink := filepath.Join(root, "IDLE.lnk")
 	missing := filepath.Join(root, "Missing.lnk")
-	input, err := json.Marshal([]map[string]string{
-		{"Path": plain, "Target": app, "Icon": icon + ",-4"},
-		{"Path": withArgs, "Target": app, "Icon": icon + ",0", "Arguments": "--isolated"},
-		{"Path": idleLink, "Target": python, "Arguments": `"` + idle + `"`},
-		{"Path": missing, "Target": filepath.Join(root, "Missing.exe")},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const script = `
-$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
-$shell = New-Object -ComObject WScript.Shell
-$links = $reader.ReadToEnd() | ConvertFrom-Json
-foreach ($item in $links) {
-  $link = $shell.CreateShortcut($item.Path)
-  $link.TargetPath = $item.Target
-  if ($item.Icon) { $link.IconLocation = $item.Icon }
-  if ($item.Arguments) { $link.Arguments = $item.Arguments }
-  $link.Save()
-}
-`
-	cmd := hiddenPSCmd(t.Context(), script)
-	cmd.Stdin = bytes.NewReader(input)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("write shortcut fixtures: %v (%s)", err, out)
-	}
+	writeWideShortcut(t, plain, app, "", icon, -4)
+	writeWideShortcut(t, withArgs, app, "--isolated", icon, 0)
+	writeWideShortcut(t, idleLink, python, `"`+idle+`"`, "", 0)
+	writeWideShortcut(t, missing, filepath.Join(root, "Missing.exe"), "", "", 0)
 	volumes := make(shortcutVolumes)
 	defer volumes.close()
 	paths := volumes.files(t.Context(), []string{root})

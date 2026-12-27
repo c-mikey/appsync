@@ -202,7 +202,8 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 	for _, record := range manual {
 		app, local := record.Entry, record.Meta
 		path := localPathKey(local.RawExePath)
-		if runtime.GOOS == "windows" && (scanner.IsWindowsInboxApp(app) || scanner.IsWindowsInboxPath(path)) {
+		if runtime.GOOS == "windows" && (scanner.IsWindowsInboxApp(app) ||
+			scanner.IsWindowsInboxPath(local.RawExePath) || scanner.IsWindowsInboxPath(path)) {
 			continue
 		}
 		discardStaleCatalogSource(&app)

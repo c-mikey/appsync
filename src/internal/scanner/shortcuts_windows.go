@@ -32,7 +32,8 @@ type nativeShellLink struct {
 	vtable *struct {
 		queryInterface, addRef, release, getPath, getIDList, setIDList,
 		getDescription, setDescription, getWorkingDirectory, setWorkingDirectory,
-		getArguments, setArguments, getHotkey, setHotkey, getShowCmd, setShowCmd, getIconLocation uintptr
+		getArguments, setArguments, getHotkey, setHotkey, getShowCmd, setShowCmd,
+		getIconLocation, setIconLocation, setRelativePath, resolve, setPath uintptr
 	}
 }
 

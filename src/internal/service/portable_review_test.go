@@ -26,7 +26,12 @@ func TestInstallAddsOnlyChosenDirectoryAndKeepsDefault(t *testing.T) {
 	if err := s.store.SaveRaw(cfg); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	// macOS exposes its temporary directory through /var -> /private/var.
+	// The selected directory must be a real path, with no linked ancestors.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	file := filepath.Join(dir, "file")
 	if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)

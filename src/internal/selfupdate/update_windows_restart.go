@@ -32,8 +32,23 @@ $ready = $env:APPSYNC_UPDATE_READY
 $dir = [IO.Path]::GetDirectoryName($active)
 
 function Confirm-Hash($path, $expected) {
-  if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
-  return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ieq $expected
+  if (![IO.File]::Exists($path)) { return $false }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $file = [IO.File]::OpenRead($path)
+    try { return [BitConverter]::ToString($sha.ComputeHash($file)).Replace('-', '') -ieq $expected }
+    finally { $file.Dispose() }
+  } finally { $sha.Dispose() }
+}
+
+# Avoid module autoload and shell association handlers after the parent exits.
+function Start-AppSync {
+  $info = [Diagnostics.ProcessStartInfo]::new()
+  $info.FileName = $active
+  $info.WorkingDirectory = $dir
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  return [Diagnostics.Process]::Start($info)
 }
 
 function Restore-Backup {
@@ -44,15 +59,15 @@ function Restore-Backup {
     [IO.File]::Move($failed, $active)
     throw
   }
-  Remove-Item Env:APPSYNC_UPDATE_READY -ErrorAction SilentlyContinue
-  [void](Start-Process -FilePath $active -WorkingDirectory $dir -PassThru)
+  $env:APPSYNC_UPDATE_READY = $null
+  [void](Start-AppSync)
   [IO.File]::Delete($failed)
   [IO.File]::Delete($pending)
   [IO.Directory]::Delete($stage)
 }
 
 if (!(Confirm-Hash $active $env:APPSYNC_UPDATE_NEW_SHA)) { exit 13 }
-try { $next = Start-Process -FilePath $active -WorkingDirectory $dir -PassThru } catch {
+try { $next = Start-AppSync } catch {
   Restore-Backup
   exit 14
 }
@@ -71,7 +86,7 @@ while ([DateTime]::UtcNow -lt $deadline) {
     if ($next.ExitCode -ne 0) { Restore-Backup }
     exit 15
   }
-  Start-Sleep -Milliseconds 150
+  [Threading.Thread]::Sleep(150)
 }
 exit 16
 `
