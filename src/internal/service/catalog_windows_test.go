@@ -260,14 +260,13 @@ func TestVendorBuildIsOnlyAcceptedForRegisteredTailscale(t *testing.T) {
 	}
 	dir := t.TempDir()
 	binary := filepath.Join(dir, "tailscale-ipn.exe")
-	if err := os.Link(exe, binary); err != nil {
-		data, err := os.ReadFile(exe)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(binary, data, 0700); err != nil {
-			t.Fatal(err)
-		}
+	// Windows can keep a hard link to the running test image locked until exit.
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binary, data, 0700); err != nil {
+		t.Fatal(err)
 	}
 	const upgradeCode = "{97CFFA70-7F18-4B2D-A038-285B45D0B4D0}"
 	meta := scanner.LocalAppMeta{RawExePath: binary, ExeVersion: "1.104.7-tfb3b9b296-g0651cc45e", InstallKind: model.InstallKindInstaller, BundleUpgradeCode: upgradeCode,

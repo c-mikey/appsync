@@ -14,7 +14,10 @@ import (
 )
 
 func TestNativeShortcutsReadLocalTargetIconAndArguments(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	app := filepath.Join(root, "应用.exe")
 	icon := filepath.Join(root, "图标,资源.ico")
 	python := filepath.Join(root, "pythonw.exe")
@@ -41,9 +44,9 @@ func TestNativeShortcutsReadLocalTargetIconAndArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	const script = `
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
 $shell = New-Object -ComObject WScript.Shell
-$links = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$links = $reader.ReadToEnd() | ConvertFrom-Json
 foreach ($item in $links) {
   $link = $shell.CreateShortcut($item.Path)
   $link.TargetPath = $item.Target
@@ -70,6 +73,12 @@ foreach ($item in $links) {
 		{ShortcutName: "Profile", TargetPath: app},
 	}
 	if !slices.Equal(got, want) {
+		for _, link := range paths {
+			if data, err := volumes.readShortcut(link); err == nil {
+				t.Logf("fixture %s (%d bytes)", filepath.Base(link), len(data))
+			}
+		}
+		t.Logf("shell: %+v", scanShortcutFallback(t.Context(), volumes, paths))
 		t.Fatalf("loaded shortcuts %+v, want %+v", got, want)
 	}
 	if fallback := scanShortcutFallback(t.Context(), volumes, paths); !slices.Equal(fallback, want) {

@@ -59,7 +59,7 @@ func InspectExeForEnroll(ctx context.Context, exePath string) (*InspectExeResult
 	if err != nil {
 		resolved = exePath
 	}
-	if scanner.IsWindowsInboxPath(resolved) {
+	if scanner.IsWindowsInboxPath(exePath) || scanner.IsWindowsInboxPath(resolved) {
 		return nil, errors.New(systemTool)
 	}
 	return inspectEntry(ctx, exePath)

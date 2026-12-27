@@ -167,7 +167,11 @@ func TestWindowsRestartFromLoopbackKeepsOrRestoresTheCorrectBinary(t *testing.T)
 		{"exit without readiness", "unconfirmed", "unconfirmed", "false", replacement},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
+			// runningUpdateTarget resolves the executable, including DOS short names.
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			active := filepath.Join(root, fixtureName)
 			if err := os.WriteFile(active, previous, 0755); err != nil {
 				t.Fatal(err)

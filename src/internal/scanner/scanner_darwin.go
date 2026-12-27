@@ -40,6 +40,11 @@ type LocalAppMeta struct {
 // Local macOS paths never refer to Windows system tools.
 func IsWindowsInboxPath(string) bool { return false }
 
+// MatchesResolvedEntry keeps the original case-sensitive path boundary on macOS.
+func MatchesResolvedEntry(target, resolved string) bool {
+	return filepath.Clean(target) == filepath.Clean(resolved)
+}
+
 // ScanLocalMachine 执行纯本地离线扫描（/Applications + ~/Applications + Homebrew Cask + Mac App Store）
 func ScanLocalMachine(ctx context.Context, machineID, machineName string, portableDirs []string, managedPortableRoots ...string) model.ScanResult {
 	res, _ := ScanLocalMachineWithMeta(ctx, machineID, machineName, portableDirs, managedPortableRoots...)

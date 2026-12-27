@@ -19,6 +19,30 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+func TestCleanupChecksOriginalAndExpandedProfilePaths(t *testing.T) {
+	base := t.TempDir()
+	full, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "Application data")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	policy := cleanupPathPolicy(nil)
+	if _, ok := safeExistingItem(dir, LeftoverDir, policy); !ok {
+		t.Fatalf("could not review a normal folder under the current profile: %q", dir)
+	}
+	policy.restricted = append(policy.restricted, full)
+	if _, ok := safeExistingItem(dir, LeftoverDir, policy); ok {
+		t.Fatal("short profile name bypassed a protected long path")
+	}
+	other := filepath.Join(filepath.Dir(os.Getenv("USERPROFILE")), "UnrelatedProfile", "Application data")
+	if policy.allows(other, LeftoverDir) {
+		t.Fatal("a different user profile was permitted")
+	}
+}
+
 func TestCleanupKeepsPersonalSubdirectories(t *testing.T) {
 	profile := t.TempDir()
 	t.Setenv("USERPROFILE", profile)

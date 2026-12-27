@@ -241,16 +241,16 @@ func qoderActiveEntry(launcher, installDir, version string) string {
 	}
 	target := filepath.Join(installDir, expected)
 	if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() {
-		if realTarget, err := filepath.EvalSymlinks(target); err == nil && matchesResolvedEntry(target, realTarget) {
+		if realTarget, err := filepath.EvalSymlinks(target); err == nil && MatchesResolvedEntry(target, realTarget) {
 			return target
 		}
 	}
 	return ""
 }
 
-// EvalSymlinks expands 8.3 names as well as resolving directory links.
-// Expand only the names on the original path so a redirected entry still fails.
-func matchesResolvedEntry(target, resolved string) bool {
+// MatchesResolvedEntry permits DOS name expansion by EvalSymlinks, but not
+// redirects through junctions or symbolic links to different locations.
+func MatchesResolvedEntry(target, resolved string) bool {
 	if windowsPathKey(target) == windowsPathKey(resolved) {
 		return true
 	}
@@ -332,7 +332,7 @@ func signedDeviceManagerLabel(c candidateApp, pe peMeta, candidates []candidateA
 		return ""
 	}
 	for _, path := range []string{c.ExePath, companion} {
-		if resolved, err := filepath.EvalSymlinks(path); err != nil || !matchesResolvedEntry(path, resolved) {
+		if resolved, err := filepath.EvalSymlinks(path); err != nil || !MatchesResolvedEntry(path, resolved) {
 			return ""
 		}
 	}

@@ -10,7 +10,10 @@ import (
 )
 
 func TestNPMEntryUsesNativeArgumentsAndStaysInPackage(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(dir, "node_modules", "@openai", "codex")
 	if err := os.MkdirAll(filepath.Join(root, "bin"), 0700); err != nil {
 		t.Fatal(err)

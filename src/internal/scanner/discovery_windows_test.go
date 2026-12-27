@@ -331,7 +331,7 @@ func TestResolvedEntryAcceptsOnlyTheOriginalLongPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !matchesResolvedEntry(target, long) || matchesResolvedEntry(target, filepath.Join(filepath.Dir(long), "Other.exe")) {
+	if !MatchesResolvedEntry(target, long) || MatchesResolvedEntry(target, filepath.Join(filepath.Dir(long), "Other.exe")) {
 		t.Fatal("a resolved entry must preserve the path and filename")
 	}
 	p, err := windows.UTF16PtrFromString(target)
@@ -344,7 +344,7 @@ func TestResolvedEntryAcceptsOnlyTheOriginalLongPath(t *testing.T) {
 		t.Skip("short names unavailable on this volume")
 	}
 	short := windows.UTF16ToString(buf[:n])
-	if !matchesResolvedEntry(short, long) || matchesResolvedEntry(short, filepath.Join(filepath.Dir(long), "Other.exe")) {
+	if !MatchesResolvedEntry(short, long) || MatchesResolvedEntry(short, filepath.Join(filepath.Dir(long), "Other.exe")) {
 		t.Fatal("8.3 expansion changed the expected entry")
 	}
 }
@@ -359,7 +359,7 @@ func TestResolvedEntryRejectsDirectoryLink(t *testing.T) {
 	}
 	target := filepath.Join(dir, "Qoder.exe")
 	resolved, err := filepath.EvalSymlinks(target)
-	if err != nil || matchesResolvedEntry(target, resolved) {
+	if err != nil || MatchesResolvedEntry(target, resolved) {
 		t.Fatalf("redirected entry was not rejected: %q %v", resolved, err)
 	}
 }

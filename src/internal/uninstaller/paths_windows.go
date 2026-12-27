@@ -72,6 +72,13 @@ func cleanupPathPolicy(protectedRoots []string) windowsCleanupPaths {
 	}
 	paths.profiles = normalizeCleanupRoots([]string{`C:\Users`, profileRoot})
 	paths.ownProfile = normalizeCleanupRoots([]string{ownProfile})
+	// TEMP can contain a DOS alias for the current user. Authorize only an
+	// alias which expands back to this profile. The full target must still
+	// pass both policy checks and the no-reparse-point walk.
+	if short := windowsPathSpelling(ownProfile, windows.GetShortPathName); short != "" &&
+		!sameWindowsPath(short, ownProfile) && sameWindowsPath(longWindowsPath(short), ownProfile) {
+		paths.ownProfile = append(paths.ownProfile, short)
+	}
 	for _, name := range []string{"Documents", "Downloads", "Pictures", "Videos", "Music", "Favorites", "Contacts", "Links", "Saved Games", "OneDrive"} {
 		paths.restricted = append(paths.restricted, windowsSubdir(profile, name))
 	}

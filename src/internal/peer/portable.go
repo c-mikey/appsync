@@ -25,14 +25,21 @@ func PortableShareDir(meta scanner.LocalAppMeta, roots []string) (string, error)
 		return "", deny
 	}
 	dir, err := filepath.EvalSymlinks(meta.RawInstallDir)
-	if err != nil || !samePath(dir, meta.RawInstallDir) {
+	if err != nil || !scanner.MatchesResolvedEntry(meta.RawInstallDir, dir) {
 		return "", deny
 	}
 	exe, err := filepath.EvalSymlinks(meta.RawExePath)
-	if err != nil || !samePath(exe, meta.RawExePath) {
+	if err != nil || !scanner.MatchesResolvedEntry(meta.RawExePath, exe) {
 		return "", deny
 	}
-	if inside, err := filepath.Rel(dir, exe); err != nil || inside == "." || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+	inside, err := filepath.Rel(dir, exe)
+	if err != nil || inside == "." || !filepath.IsLocal(inside) {
+		return "", deny
+	}
+	// Only the common directory prefix may be abbreviated. Keep names inside
+	// the archive exact so the private-directory filters see their full form.
+	original, err := filepath.Rel(meta.RawInstallDir, meta.RawExePath)
+	if err != nil || !samePath(original, inside) {
 		return "", deny
 	}
 	if info, err := os.Stat(exe); err != nil || !info.Mode().IsRegular() {
@@ -40,7 +47,9 @@ func PortableShareDir(meta scanner.LocalAppMeta, roots []string) (string, error)
 	}
 	for _, root := range roots {
 		if resolved, err := filepath.EvalSymlinks(root); err == nil && samePath(filepath.Dir(dir), resolved) {
-			return dir, nil
+			// Archive planning computes the entry relative to the scanned directory.
+			// Keep its original spelling after checking both resolved locations.
+			return filepath.Clean(meta.RawInstallDir), nil
 		}
 	}
 	return "", deny

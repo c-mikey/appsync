@@ -172,7 +172,11 @@ func (v shortcutVolumes) item(path string, props shortcutProperties) (shortcutIt
 	if strings.EqualFold(filepath.Base(target), "pythonw.exe") {
 		idle := filepath.Join(filepath.Dir(target), `Lib\idlelib\idle.pyw`)
 		arg := strings.TrimSpace(props.Arguments)
-		item.PythonIdle = (strings.EqualFold(arg, idle) || strings.EqualFold(arg, `"`+idle+`"`)) && v.regular(idle)
+		if len(arg) >= 2 && arg[0] == '"' && arg[len(arg)-1] == '"' {
+			arg = arg[1 : len(arg)-1]
+		}
+		item.PythonIdle = strings.EqualFold(filepath.Base(arg), "idle.pyw") && v.regular(idle) &&
+			v.regular(arg) && MatchesResolvedEntry(arg, idle)
 	}
 	return item, true
 }
