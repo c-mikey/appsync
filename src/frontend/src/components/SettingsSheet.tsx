@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Browser, Dialogs } from "@wailsio/runtime";
-import { Check, ChevronDown, FolderPlus, Loader2, RefreshCw, X } from "lucide-react";
+import { Check, FolderPlus, Loader2, RefreshCw, X } from "lucide-react";
 import { ActionReview, type Review } from "./ActionReview";
 import { Sheet } from "./Sheet";
 import appIconImg from "../assets/appicon.png";
@@ -75,24 +75,24 @@ const secondary = "apple-press inline-flex shrink-0 items-center justify-center 
 const primary = "apple-press inline-flex items-center justify-center gap-1.5 rounded-full bg-[var(--accent-fill)] px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50";
 const muted = "text-xs leading-relaxed text-[var(--ink-secondary)]";
 
-function Field({label, value, change, placeholder, password = false}: {
-  label: string; value: string; change: (v: string) => void; placeholder?: string; password?: boolean;
+function Field({label, value, change, placeholder, password = false, inline = false}: {
+  label: string; value: string; change: (v: string) => void; placeholder?: string; password?: boolean; inline?: boolean;
 }) {
-  return <label className="block min-w-0 space-y-1.5">
-    <span className="block font-medium">{label}</span>
+  return <label className={inline ? "flex min-w-0 items-center gap-2" : "block min-w-0 space-y-1.5"}>
+    <span className={inline ? "min-w-14 shrink-0 font-medium" : "block font-medium"}>{label}</span>
     <input type={password ? "password" : "text"} autoComplete={password ? "new-password" : "off"} spellCheck={false}
       className={inputStyle} value={value} placeholder={placeholder} onChange={e => change(e.target.value)} />
   </label>;
 }
 
-function Credential({label, value, change, saved, replace}: {
-  label: string; value: string; change: (v: string) => void; saved?: boolean; replace?: boolean;
+function Credential({label, value, change, saved, replace, inline}: {
+  label: string; value: string; change: (v: string) => void; saved?: boolean; replace?: boolean; inline?: boolean;
 }) {
   const clear = value === "__CLEAR__";
   return <div className="space-y-1.5">
     <div className="flex items-end gap-3">
       <div className="min-w-0 flex-1">
-        <Field password label={label} value={clear ? "" : value} change={change}
+        <Field password inline={inline} label={label} value={clear ? "" : value} change={change}
           placeholder={clear ? "保存时清除" : saved && !replace ? "已保存在本机，留空保持不变" : "输入新密钥"} />
       </div>
       {saved && <button type="button" className={secondary} onClick={() => change(clear ? "" : "__CLEAR__")}>
@@ -114,14 +114,49 @@ function Toggle({title, note, checked, change, disabled}: {
   </label>;
 }
 
-function Select({children, label, value, change}: {children: ReactNode; label: string; value: string; change: (v: string) => void}) {
-  return <label className="block min-w-0 space-y-1.5">
-    <span className="block font-medium">{label}</span>
-    <span className="relative block">
-      <select value={value} className={inputStyle + " appearance-none !pr-8"} onChange={e => change(e.target.value)}>{children}</select>
-      <ChevronDown size={15} className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2"/>
+const toolLabels: Partial<Record<ProviderKind, string>> = {
+  codex_cli: "Codex CLI", claude_cli: "Claude Code", kimi_cli: "Kimi Code", qwen_cli: "Qwen Code",
+  codebuddy_cli: "CodeBuddy", gemini_cli: "Gemini CLI", opencode_cli: "OpenCode",
+};
+
+function SourceChoice({kind, label, available, selected, change}: {
+  kind: ProviderKind; label: string; available?: boolean; selected: ProviderKind; change: (kind: ProviderKind) => void;
+}) {
+  const active = selected === kind;
+  const tool = kind.endsWith("_cli");
+  const status = kind === "custom_cli" ? "手动填写命令" : available === undefined ? "待检测" : available ? "已检测到" : "未检测到";
+  return <label title={label} className={"flex min-h-9 min-w-0 cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 has-disabled:cursor-default " +
+    (tool ? "" : "col-span-2 ") +
+    (active ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border-strong)] hover:bg-[var(--bg-hover)]")}>
+    <input type="radio" name="ai-provider" value={kind} checked={active} onChange={() => change(kind)}
+      aria-label={tool ? label + "，" + status : label} className="size-3.5 shrink-0"/>
+    <span className="min-w-0 flex-1 wrap-anywhere">
+      <span className="block font-medium">{toolLabels[kind] || label}</span>
+      {tool && <span className={"block text-xs " + (available ? "text-[var(--ok)]" : "text-[var(--ink-muted)]")}>{status}</span>}
     </span>
   </label>;
+}
+
+const presetLabels: Record<string, string> = {
+  kimi: "Kimi", gemini: "Gemini", ollama: "Ollama", custom: "自定义",
+};
+
+function PresetChoices({presets, selected, change}: {
+  presets: APIPreset[]; selected: string; change: (preset: APIPreset) => void;
+}) {
+  return <fieldset className="min-w-0">
+    <legend className="mb-2 font-medium">服务商</legend>
+    <div className="grid grid-cols-3 gap-1.5 min-[680px]:grid-cols-6">
+      {presets.map(pre => <label key={pre.id} className="relative min-w-0 cursor-pointer has-disabled:cursor-default" title={pre.name}>
+        <input className="peer sr-only" type="radio" name="api-preset" value={pre.id} aria-label={pre.name}
+          checked={pre.id === selected} onChange={() => change(pre)}/>
+        <span className="flex h-full min-h-8 items-center justify-center rounded-lg bg-[var(--bg-surface-alt)] px-1 py-1 text-center text-xs font-medium wrap-anywhere hover:bg-[var(--bg-hover)] peer-checked:bg-[var(--accent-fill)] peer-checked:text-white peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--accent)]">
+          {presetLabels[pre.id] || pre.name.split("（")[0]}
+        </span>
+      </label>)}
+    </div>
+    {!presets.length && <p className={muted}>暂未读取到预设，可在下方手动填写。</p>}
+  </fieldset>;
 }
 
 export async function chooseFolder(title: string) {
@@ -208,6 +243,7 @@ export function SettingsSheet(p: Props) {
   }, [p.connResult, p.cliInstallRes]);
   const cli = p.providers.filter(x => x.category === "cli" && x.kind !== "custom_cli");
   const currentCLI = cli.find(x => x.kind === p.formAIProvider);
+  const selection = {selected: p.formAIProvider, change: p.setFormAIProvider};
   const preset = p.presets.find(x => x.id === p.formPresetId);
   const release = p.selfUpdateInfo;
   const cliResult = p.cliInstallRes;
@@ -242,7 +278,7 @@ export function SettingsSheet(p: Props) {
         </header>
         <div ref={body} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
           {!cfg && <p role="alert" className={muted}>暂时无法读取设置。请关闭后重试，原有配置已保留。</p>}
-          {cfg && <fieldset disabled={busy} className="min-w-0 space-y-5">
+          {cfg && <fieldset disabled={busy} className={page === "AI 查源" ? "min-w-0 space-y-3" : "min-w-0 space-y-5"}>
             {page === "通用" && <>
               <div className="flex items-center gap-3">
                 <img src={appIconImg} width="40" height="40" alt="" draggable={false}/>
@@ -291,52 +327,50 @@ export function SettingsSheet(p: Props) {
                 checked={p.formCloudClip} change={p.setFormCloudClip}/>
             </>}
             {page === "AI 查源" && <>
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-semibold">辅助查找下载来源</h3>
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 id="source-method" className="font-semibold">查源方式</h3>
                   <button type="button" className={secondary} disabled={p.reprobingProviders} onClick={p.onReprobeProviders}>
-                    <RefreshCw size={13} className={p.reprobingProviders ? "animate-spin" : ""}/>重新检测本机工具
+                    <RefreshCw size={13} className={p.reprobingProviders ? "animate-spin" : ""}/>{p.reprobingProviders ? "正在检测…" : "重新检测本机工具"}
                   </button>
                 </div>
-                <p className={muted}>配对和安装不需要 AI。主动查源时，所选服务会收到软件名、版本、发布者、签名和程序文件名等信息。命令行工具也可能联网。</p>
+                <div role="radiogroup" aria-labelledby="source-method" className="grid grid-cols-2 gap-2 min-[680px]:grid-cols-4">
+                  {cli.map(item => <SourceChoice key={item.kind} kind={item.kind} label={item.name} available={item.available} {...selection}/>)}
+                  {p.formAIProvider.endsWith("_cli") && p.formAIProvider !== "custom_cli" && !currentCLI &&
+                    <SourceChoice kind={p.formAIProvider} label={p.formAIProvider.replace("_cli", " CLI")} {...selection}/>}
+                  <SourceChoice kind="custom_cli" label="自定义 CLI" {...selection}/>
+                  <SourceChoice kind="openai_compat" label="模型 API（API Key）" {...selection}/>
+                  <SourceChoice kind="disabled" label="关闭 AI 查源" {...selection}/>
+                </div>
+                {!cli.length && <p role="status" className={muted}>{p.reprobingProviders ? "正在读取本机工具…" : "未读取到本机工具列表，请重新检测。"}</p>}
               </div>
-              <Select label="查源方式" value={p.formAIProvider} change={value => p.setFormAIProvider(value as ProviderKind)}>
-                <option value="disabled">关闭 AI 查源</option>
-                <option value="openai_compat">连接模型 API</option>
-                <optgroup label="本机命令行工具">
-                  {cli.map(item => <option key={item.kind} value={item.kind}>{item.name}{item.available ? "" : "（未检测到）"}</option>)}
-                </optgroup>
-                <option value="custom_cli">自定义命令行工具</option>
-                {p.formAIProvider.endsWith("_cli") && p.formAIProvider !== "custom_cli" && !currentCLI &&
-                  <option value={p.formAIProvider}>正在读取本机工具…</option>}
-              </Select>
               {currentCLI && <div className="flex flex-wrap items-center gap-3">
-                <p className={muted + " min-w-0 flex-1 select-text break-all"}>{currentCLI.available ? currentCLI.pathOrUrl || currentCLI.detail : currentCLI.detail}</p>
+                <p className={muted + " min-w-0 flex-1 select-text"}>
+                  <span className="font-medium text-[var(--ink-primary)]">{currentCLI.name}</span> · {currentCLI.detail}
+                  {currentCLI.available && currentCLI.pathOrUrl && <span className="mt-1 block break-all">{currentCLI.pathOrUrl}</span>}
+                </p>
                 {currentCLI.available ?
                   <button type="button" className={secondary} onClick={() => p.onLaunchCLILogin(currentCLI.kind)}>打开终端登录</button>
                   : <button type="button" className={secondary} onClick={() => confirmTool(currentCLI.kind,currentCLI.name)}>安装工具…</button>}
               </div>}
-              {p.formAIProvider === "openai_compat" && <div className="space-y-3.5">
-                <div className="grid grid-cols-2 gap-3">
-                  <Select label="服务商" value={p.formPresetId} change={id => {
-                    const selected = p.presets.find(x => x.id === id);
-                    if (selected) p.onSelectPreset(selected);
-                  }}>
-                    {p.presets.map(pre => <option key={pre.id} value={pre.id}>{pre.name}</option>)}
-                    {!preset && <option value={p.formPresetId}>自定义服务</option>}
-                  </Select>
-                  <Field label="模型名称" value={p.formModel} change={p.setFormModel}/>
+              {p.formAIProvider === "openai_compat" && <div className="space-y-3">
+                <PresetChoices presets={p.presets} selected={p.formPresetId} change={p.onSelectPreset}/>
+                <div className="grid grid-cols-1 gap-3 min-[640px]:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+                  <Field inline label="服务地址" value={p.formBaseUrl} change={p.setFormBaseUrl} placeholder="https://…/v1"/>
+                  <Field inline label="模型名称" value={p.formModel} change={p.setFormModel}/>
                 </div>
-                <Field label="服务地址" value={p.formBaseUrl} change={p.setFormBaseUrl} placeholder="https://…/v1"/>
-                <Credential label={preset?.needsKey === false ? "API 密钥（可选）" : "API 密钥"}
+                <Credential inline label={preset?.needsKey === false ? "API Key（可选）" : "API Key"}
                   saved={cfg.hasApiKey} replace={baseChanged} value={p.formApiKey} change={p.setFormApiKey}/>
               </div>}
+              {missingKeyAction && p.formAIProvider !== "openai_compat" &&
+                <p role="alert" className="text-xs text-[var(--warn)]">服务地址已更改，请在「模型 API」中填写新密钥或清除原密钥后再保存。</p>}
               {p.formAIProvider === "custom_cli" && <>
                 <Field label="命令或完整路径" value={p.formCustomCmd} change={p.setFormCustomCmd} placeholder="myagent"/>
                 <Field label="参数模板" value={p.formCustomArgs} change={p.setFormCustomArgs} placeholder="-p {prompt}"/>
                 <p className={muted}>只使用自己信任的本机程序。执行时会将 {"{prompt}"} 替换为查源请求。</p>
               </>}
-              <div ref={results} className="space-y-3">
+              <p className={muted}>配对和安装不需要 AI。主动查源时，所选服务会收到软件名、版本、发布者、签名和程序文件名等信息。命令行工具也可能联网。</p>
+              <div ref={results} className="space-y-3 empty:hidden">
                 {p.installingCLI && <p role="status" className="flex items-center gap-2"><Loader2 size={15} className="animate-spin"/>正在安装，请稍候…</p>}
                 {cliResult && <div role="status" className="space-y-1.5">
                   <p className={cliResult.success ? "text-[var(--ok)]" : "text-[var(--warn)]"}>{cliResult.message}</p>

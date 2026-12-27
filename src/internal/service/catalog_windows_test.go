@@ -108,16 +108,16 @@ func TestCatalogReviewRejectsIdentityAndVersionDrift(t *testing.T) {
 	}
 	p := installer.CatalogPackage{ID: "RARLab.WinRAR", Scope: "machine", Version: "1.3", Architecture: map[string]string{"amd64": "x64", "arm64": "arm64", "386": "x86"}[runtime.GOARCH], Target: target}
 	a := model.AppEntry{Version: "1.3", Source: model.SourceInfo{WingetID: p.ID}}
-	if !verifiedCatalogDeployment(t.Context(), p, m, a, "1.3") {
-		t.Fatal("matching binary and registration rejected")
+	if err := verifyCatalogDeployment(t.Context(), p, m, a, "1.3"); err != nil {
+		t.Fatalf("matching binary and registration rejected: %v", err)
 	}
 	m.ExeVersion = "1.2"
-	if verifiedCatalogDeployment(t.Context(), p, m, a, "1.3") {
+	if verifyCatalogDeployment(t.Context(), p, m, a, "1.3") == nil {
 		t.Fatal("registry version confirmed an outdated binary")
 	}
 	m.ExeVersion = "1.3"
 	m.RegKeyPath = strings.Replace(m.RegKeyPath, "HKLM", "HKCU", 1)
-	if verifiedCatalogDeployment(t.Context(), p, m, a, "1.3") {
+	if verifyCatalogDeployment(t.Context(), p, m, a, "1.3") == nil {
 		t.Fatal("per-user install reported as original machine-wide upgrade")
 	}
 }
@@ -274,30 +274,64 @@ func TestVendorBuildIsOnlyAcceptedForRegisteredTailscale(t *testing.T) {
 	app := model.AppEntry{DisplayName: "Tailscale", ExeName: "tailscale-ipn.exe", Publisher: "Tailscale Inc.", PEProductName: "Tailscale", SignerSubject: "Tailscale Inc.", InstallKind: model.InstallKindInstaller, Version: "1.104.7"}
 	scanner.ApplyProductCatalog(&app)
 	pkg := installer.CatalogPackage{ID: "Tailscale.Tailscale", Scope: "machine", Version: app.Version, Architecture: map[string]string{"amd64": "x64", "arm64": "arm64", "386": "x86"}[runtime.GOARCH]}
-	if !verifiedCatalogDeployment(t.Context(), pkg, meta, app, app.Version) {
-		t.Fatal("legitimate build rejected")
+	if err := verifyCatalogDeployment(t.Context(), pkg, meta, app, app.Version); err != nil {
+		t.Fatalf("legitimate build rejected: %v", err)
 	}
-	for _, v := range []string{"1.104.7-preview", "1.104.7-tfb3b9b296-g0651cc45e-preview", "1.104.7-tfoo-gbar", "1.104.6-tfb3b9b296-g0651cc45e", "1.104.7-tfb3b9b296-g0651cc45x"} {
+	// A new Burn bundle changes its registration GUID while retaining the
+	// upgrade code, installed path and architecture. Reproduce the upgrade,
+	// including the extra numeric revision in the 1.106.6 Windows build.
+	app.AppID = "tailscale"
+	before := app
+	pkg.Target, err = installer.InstalledCatalogTarget(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Version, pkg.Version = "1.106.6", "1.106.6"
+	meta.RegKeyPath = filepath.Join(filepath.Dir(meta.RegKeyPath), "{8F12E4AF-DEB8-4BDA-903A-A650B14BC62D}")
+	meta.ExeVersion = "1.106.6-1-t30c547a20-g232ccd588"
+	task := installer.InstallTask{AppID: before.AppID, Channel: "winget_manifest", ExpectedVersion: pkg.Version}
+	find := func(local scanner.LocalAppMeta, rows ...model.AppEntry) error {
+		_, _, err := findDeployedEntry(t.Context(), rows, map[string]scanner.LocalAppMeta{app.AppID: local}, before, &task, binary, pkg)
+		return err
+	}
+	if err := find(meta, app); err != nil {
+		t.Fatalf("registered Tailscale update rejected: %v", err)
+	}
+	if err := find(meta, app, app); err == nil {
+		t.Fatal("ambiguous deployment accepted")
+	}
+	stale := meta
+	stale.ExeVersion = "1.106.5-1-t30c547a20-g232ccd588"
+	if err := find(stale, app); err == nil || !strings.Contains(err.Error(), "主程序版本") || !strings.Contains(err.Error(), app.Version) {
+		t.Errorf("expected an actionable version mismatch, got %v", err)
+	}
+	for _, v := range []string{
+		"1.106.6-preview", "1.106.6-t30c547a20-g232ccd588-preview", "1.106.6-tfoo-gbar",
+		"1.106.5-t30c547a20-g232ccd588", "1.106.6-t30c547a20-g232ccd58x",
+		"1.106.6-rc1-t30c547a20-g232ccd588", "1.106.6-1-t30c547a20-g232ccd588-dirty",
+		"1.106.6-1-t30c547a20-g232ccd58", "1.106.6-1", "1.106.6-1-2-t30c547a20-g232ccd588",
+	} {
 		other := meta
 		other.ExeVersion = v
-		if verifiedCatalogDeployment(t.Context(), pkg, other, app, app.Version) {
+		if verifyCatalogDeployment(t.Context(), pkg, other, app, app.Version) == nil {
 			t.Errorf("unexpectedly accepted %q", v)
 		}
 	}
 	other := app
 	other.SignerSubject = ""
-	if verifiedCatalogDeployment(t.Context(), pkg, meta, other, app.Version) {
+	if verifyCatalogDeployment(t.Context(), pkg, meta, other, app.Version) == nil {
 		t.Error("missing signer accepted")
 	}
 	other = app
 	other.Source.WingetID = "RARLab.WinRAR"
 	different := pkg
 	different.ID = other.Source.WingetID
-	if verifiedCatalogDeployment(t.Context(), different, meta, other, app.Version) {
+	different.Target = installer.CatalogTarget{}
+	if verifyCatalogDeployment(t.Context(), different, meta, other, app.Version) == nil {
 		t.Error("build exception leaked to another product")
 	}
 	meta.BundleUpgradeCode = ""
-	if verifiedCatalogDeployment(t.Context(), pkg, meta, app, app.Version) {
+	if verifyCatalogDeployment(t.Context(), pkg, meta, app, app.Version) == nil {
 		t.Error("missing bundle identity accepted")
 	}
 }

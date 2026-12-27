@@ -16,6 +16,7 @@ const inputs = [
   "src/components/PeerConnectPanel.tsx", "src/components/WelcomeGuideSheet.tsx", "src/components/InstallProgressModal.tsx",
   "src/components/Sheet.tsx", "src/components/SettingsSheet.tsx", "src/components/ActionReview.tsx",
   "src/components/SelfUpdateModal.tsx", "src/components/WatcherEnrollPanel.tsx", "src/components/CircularProgress.tsx",
+  "src/components/ProgressBar.tsx",
   "src/index.css", "src/assets/appicon.png", "vite.config.ts", "package-lock.json",
   "scripts/capture-api.js", "scripts/capture.html", "scripts/screenshots.mjs",
   "../internal/scanner/icons_common.go", "../internal/scanner/icons_windows.go",

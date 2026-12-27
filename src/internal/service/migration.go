@@ -494,31 +494,47 @@ func (s *AppService) upgradeLocalApp(appID string, p *installPlan) (installer.In
 	})
 }
 
-var tailscaleBuildVersion = regexp.MustCompile(`^([0-9]+\.[0-9]+\.[0-9]+)-t[0-9a-f]{9}-g[0-9a-f]{9}$`)
+// Tailscale's signed Windows builds can include a numeric revision before
+// the two build IDs. Never strip arbitrary pre-release labels or apply this
+// rule outside a matching Tailscale product and Burn registration.
+var tailscaleBuildVersion = regexp.MustCompile(`^([0-9]+\.[0-9]+\.[0-9]+)(?:-[1-9][0-9]*)?-t[0-9a-f]{9}-g[0-9a-f]{9}$`)
 
-func verifiedCatalogDeployment(ctx context.Context, pkg installer.CatalogPackage, meta scanner.LocalAppMeta, app model.AppEntry, wantVersion string) bool {
-	if pkg.ID == "" || pkg.ID != app.Source.WingetID ||
-		!versionMatches(app.Version, wantVersion) || !versionMatches(pkg.Version, wantVersion) {
-		return false
+func verifyCatalogDeployment(ctx context.Context, pkg installer.CatalogPackage, meta scanner.LocalAppMeta, app model.AppEntry, wantVersion string) error {
+	if pkg.ID == "" || pkg.ID != app.Source.WingetID || !versionMatches(pkg.Version, wantVersion) {
+		return errors.New("本机软件与已确认的厂商安装包不匹配")
+	}
+	if !versionMatches(app.Version, wantVersion) {
+		return fmt.Errorf("系统登记的版本与目标版本 %s 不符，请刷新本机软件后再核对", wantVersion)
 	}
 	target, err := installer.InstalledCatalogTarget(meta)
 	if err != nil || !pkg.MatchesInstallation(target) {
-		return false
+		return errors.New("已找到程序入口，但安装登记、安装范围或架构未通过核对")
 	}
 	binary := meta.ExeVersion
 	switch pkg.ID {
 	case "Tailscale.Tailscale", "Google.Antigravity", "Python.Python.3.15", "Tencent.WorkBuddy", "Tencent.ima-copilot", "ByteDance.JianyingPro":
 		if product, ok := scanner.WindowsCatalogProduct(app); !ok || product.ID != pkg.ID {
-			return false
+			return errors.New("主程序的产品信息或发布者未通过核对")
 		}
 		if pkg.ID == "Tencent.ima-copilot" || pkg.ID == "ByteDance.JianyingPro" {
-			return pkg.VerifyLauncherVersion(ctx, target, binary)
+			if !pkg.VerifyLauncherVersion(ctx, target, binary) {
+				return errors.New("启动器与主程序的版本或签名未通过核对")
+			}
+			return nil
 		}
-		if m := tailscaleBuildVersion.FindStringSubmatch(binary); pkg.ID == "Tailscale.Tailscale" && m != nil {
-			binary = m[1]
+		if pkg.ID == "Tailscale.Tailscale" {
+			if m := tailscaleBuildVersion.FindStringSubmatch(binary); m != nil {
+				binary = m[1]
+			}
 		}
 	}
-	return versionMatches(binary, wantVersion)
+	if binary == "" {
+		return fmt.Errorf("系统已登记版本 %s，但未读到主程序版本", wantVersion)
+	}
+	if !versionMatches(binary, wantVersion) {
+		return fmt.Errorf("系统已登记版本 %s，主程序版本 %s 未通过核对", wantVersion, meta.ExeVersion)
+	}
+	return nil
 }
 
 func verifiedWindowsVersion(app model.AppEntry, meta scanner.LocalAppMeta, expected string) bool {
@@ -563,6 +579,8 @@ func findDeployedEntry(ctx context.Context, apps []model.AppEntry, metadata map[
 	task *installer.InstallTask, originalEntry string, pkg installer.CatalogPackage) (model.AppEntry, string, error) {
 	entry, original := localPathKey(task.TargetPath), localPathKey(originalEntry)
 	confirmed := 0
+	candidates := 0
+	var catalogErr error
 	var verified model.AppEntry
 	var verifiedPath string
 	for _, app := range apps {
@@ -580,8 +598,12 @@ func findDeployedEntry(ctx context.Context, apps []model.AppEntry, metadata map[
 		if original != "" && original != path || !entryAvailable(meta.RawExePath) {
 			continue
 		}
-		if task.Channel == "winget_manifest" && !verifiedCatalogDeployment(ctx, pkg, meta, app, task.ExpectedVersion) {
-			continue
+		candidates++
+		if task.Channel == "winget_manifest" {
+			if err := verifyCatalogDeployment(ctx, pkg, meta, app, task.ExpectedVersion); err != nil {
+				catalogErr = err
+				continue
+			}
 		}
 		if runtime.GOOS == "windows" && entry == "" && (task.Channel == "winget" || task.Channel == "github_release") &&
 			!verifiedWindowsVersion(app, meta, task.ExpectedVersion) {
@@ -592,6 +614,9 @@ func findDeployedEntry(ctx context.Context, apps []model.AppEntry, metadata map[
 		}
 		confirmed++
 		verified, verifiedPath = app, meta.RawExePath
+	}
+	if confirmed == 0 && candidates == 1 && catalogErr != nil {
+		return model.AppEntry{}, "", catalogErr
 	}
 	if confirmed != 1 {
 		return model.AppEntry{}, "", fmt.Errorf("复扫未能唯一确认软件身份、版本 %s 和可用程序入口", task.ExpectedVersion)

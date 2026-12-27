@@ -1,4 +1,5 @@
 import { Sheet } from "./Sheet";
+import { ProgressBar } from "./ProgressBar";
 import { api } from "../api";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -265,11 +266,8 @@ function TaskRow({ task, refreshed, viewingId, onView }: {
         </span>
       </div>
 
-      {isWorking && task.status !== "queued" && task.progress > 0 && <div role="progressbar" aria-label={task.displayName + " 进度"} aria-valuenow={task.progress > 0 ? task.progress : undefined}
-        className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-surface-alt)]">
-        <div className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-          style={{width: task.progress + "%"}}/>
-      </div>}
+      {isWorking && task.status !== "queued" && task.progress > 0 &&
+        <ProgressBar label={task.displayName + " 进度"} value={task.progress}/>}
 
       <div className="mt-1.5 select-text break-words text-xs leading-relaxed" style={{ color: "var(--ink-secondary)" }}>
         {isBrowser && !detected ? "需手动安装 · " : unverified ? "待复核 · " : ""}

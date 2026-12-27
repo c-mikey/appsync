@@ -40,6 +40,7 @@ import {
 } from "./workflow";
 import { AppIcon } from "./components/AppIcon";
 import { CircularProgress } from "./components/CircularProgress";
+import { ProgressBar } from "./components/ProgressBar";
 import { InstallProgressModal } from "./components/InstallProgressModal";
 import { PeerConnectPanel } from "./components/PeerConnectPanel";
 import { QuickLookSheet } from "./components/QuickLookSheet";
@@ -1165,7 +1166,7 @@ export default function App() {
 
   function openSettings(page: typeof settingsPage = "通用") {
     setSettingsPage(page);
-    void api.probeAIProviders().then(setProviders).catch(e => showToast("err", "读取本机工具失败，" + formatErr(e)));
+    void handleReprobeProviders(true);
     void api.getAPIPresets().then(setPresets).catch(e => showToast("err", "读取服务商列表失败，" + formatErr(e)));
     if (!cfg) {
       void api.getConfig().then(applyConfig).catch(e => showToast("err", "读取设置失败，" + formatErr(e)));
@@ -1212,13 +1213,16 @@ export default function App() {
     }
   }
 
-  async function handleReprobeProviders() {
+  async function handleReprobeProviders(silent = false) {
+    if (reprobingProviders) return;
     setReprobingProviders(true);
     try {
       const next = await api.probeAIProviders();
       setProviders(next);
-      const readyCount = next.filter((x) => x.category === "cli" && x.available).length;
-      showToast("ok", `已重新检测本地 Agent CLI，当前可用 ${readyCount} 个`);
+      if (!silent) {
+        const readyCount = next.filter(x => x.category === "cli" && x.kind !== "custom_cli" && x.available).length;
+        showToast("ok", `已在本机检测到 ${readyCount} 个 CLI 工具`);
+      }
     } catch (err: unknown) {
       showToast("err", String(err));
     } finally {
@@ -2020,18 +2024,8 @@ export default function App() {
                 </div>
               </div>
               {installBatch.running && !settlingInstallBatch(installBatch) && installBatch.tasks.some(t => working(t) && t.progress > 0) && (
-                <div
-                  className="mt-2 h-1 w-full overflow-hidden rounded-full"
-                  style={{ background: "var(--bg-surface-alt)" }}
-                >
-                  <div
-                    className="h-full transition-all duration-300"
-                    style={{
-                      background: "var(--accent-fill)",
-                      width: `${Math.round(installBatch.tasks.reduce((acc, t) => acc + (working(t) ? t.progress || 0 : 100), 0) / installBatch.tasks.length)}%`,
-                    }}
-                  />
-                </div>
+                <ProgressBar label="安装与更新总进度" value={Math.round(installBatch.tasks.reduce(
+                  (acc, t) => acc + (working(t) ? t.progress || 0 : 100), 0) / installBatch.tasks.length)}/>
               )}
             </div>
           )}
@@ -2442,7 +2436,7 @@ export default function App() {
           onInstallCLI={handleInstallCLI}
           onInstallNodeJS={handleInstallNodeJS}
           onLaunchCLILogin={handleLaunchCLILogin}
-          onReprobeProviders={handleReprobeProviders}
+          onReprobeProviders={() => void handleReprobeProviders()}
           onCheckSelfUpdate={() => void handleCheckSelfUpdate(true)}
           onOpenSelfUpdateModal={() => setShowSelfUpdateModal(true)}
           onSave={handleSaveConfig}

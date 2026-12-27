@@ -4,6 +4,7 @@ import { ExternalLink, Loader2, X } from "lucide-react";
 import appIconImg from "../assets/appicon.png";
 import type { SelfUpdateInfo, SelfUpdateState } from "../types";
 import { Sheet } from "./Sheet";
+import { ProgressBar } from "./ProgressBar";
 
 interface Props {
   appVersion: string;
@@ -27,6 +28,10 @@ export function SelfUpdateModal({appVersion, info, state, checking, action, onCh
   const cancellable = stage === "downloading" || stage === "verifying";
   const busy = !!action || cancellable || stage === "applying" || stage === "restarting";
   const progress = Math.min(100, Math.max(0, Math.floor(state?.progress ?? 0)));
+  const status = action === "starting" ? "准备下载…" : action === "cancelling" ? "正在取消并清理临时文件…" :
+    stage === "downloading" && state?.totalBytes && state.message.startsWith("正在下载 AppSync")
+      ? "已下载 " + size(state.downloaded) + "，共 " + size(state.totalBytes)
+      : state?.message || "正在更新…";
   const failed = stage === "error" && !checking;
   const offer = info?.hasUpdate && !failed && !checking;
   const ready = offer && !!info?.assetName && !!info?.downloadUrl && /^[\da-f]{64}$/i.test(info?.expectedSha256 || "");
@@ -44,16 +49,22 @@ export function SelfUpdateModal({appVersion, info, state, checking, action, onCh
         {!busy && <button type="button" aria-label="关闭 AppSync 更新" onClick={onClose} className="apple-press grid place-items-center rounded-full bg-[var(--bg-surface-alt)]"><X size={15}/></button>}
       </header>
       <div className="min-h-0 space-y-3 overflow-y-auto px-5 pb-5 leading-relaxed">
-        {busy ? <>
-          <p role="status" className="flex items-center gap-2"><Loader2 size={15} className="shrink-0 animate-spin"/>
-            {action === "starting" ? "准备下载…" : action === "cancelling" ? "正在取消并清理临时文件…" : state?.message || "正在更新…"}
+        {busy ? <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2 font-semibold">
+              <Loader2 size={16} className="shrink-0 animate-spin text-[var(--accent)]"/>
+              AppSync
+              <span className="rounded-full bg-[var(--bg-surface-alt)] px-2 py-0.5 font-medium text-[var(--ink-secondary)]">GitHub Releases</span>
+            </div>
+            <span className="shrink-0 tabular-nums text-[var(--ink-secondary)]">{progress}%</span>
+          </div>
+          <ProgressBar label="AppSync 更新进度" value={progress}/>
+          <p role="status" className="mt-1.5 select-text leading-relaxed text-[var(--ink-secondary)]">{status}</p>
+          <p className="leading-relaxed text-[var(--ink-secondary)]">
+            {action === "cancelling" ? "取消后将保留当前版本。" : stage === "applying" || stage === "restarting"
+              ? "请等候 AppSync 重新打开。" : "校验通过后会自动替换客户端并重新启动。"}
           </p>
-          <progress aria-label="更新进度" className="block h-2 w-full accent-[var(--accent-fill)]" value={progress} max={100}/>
-          <p className="text-xs text-[var(--ink-secondary)]">
-            {stage === "downloading" && !!state?.totalBytes ? "已下载 " + size(state.downloaded) + "，共 " + size(state.totalBytes) :
-              stage === "applying" || stage === "restarting" ? "正在替换客户端，请等候 AppSync 重新打开。" : "校验通过后会自动替换客户端并重新启动。"}
-          </p>
-        </> : checking ? <p className="flex items-center gap-2" role="status"><Loader2 size={15} className="animate-spin"/>正在检查 AppSync 更新…</p> :
+        </div> : checking ? <p className="flex items-center gap-2" role="status"><Loader2 size={15} className="animate-spin"/>正在检查 AppSync 更新…</p> :
           failed ? <>
             <p role="alert" className="select-text break-words text-[var(--danger)]">{state?.error || state?.message || "检查未完成"}</p>
             <p className="text-xs text-[var(--ink-secondary)]">可以重新检查，或在 GitHub 发布页查看版本和下载文件。</p>
