@@ -45,18 +45,35 @@ func scanShortcutFallback(ctx context.Context, volumes shortcutVolumes, paths []
 	if len(paths) == 0 {
 		return nil
 	}
+	// WScript.Shell converts link metadata through the active ANSI code page.
+	// Shell.Application exposes the Unicode path, arguments and icon separately.
 	const ps = `
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$paths = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$paths = $reader.ReadToEnd() | ConvertFrom-Json
+$shell = New-Object -ComObject Shell.Application
 $ws = New-Object -ComObject WScript.Shell
-$out = @()
-foreach ($path in $paths) {
+$out = @(foreach ($path in $paths) {
   try {
-    $sc = $ws.CreateShortcut($path)
-    $out += [PSCustomObject]@{ Path = $path; TargetPath = $sc.TargetPath; Arguments = $sc.Arguments; IconLocation = $sc.IconLocation }
+    $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($path))
+    $item = $folder.ParseName([IO.Path]::GetFileName($path))
+    if ($item.IsLink -and $item.Path -eq $path) {
+      $sc = $item.GetLink
+      $icon = ''
+      if (!$sc.Arguments) {
+        $file = ''
+        $index = $sc.GetIconLocation([ref]$file)
+        if ($file) { $icon = $file + ',' + $index }
+      }
+      [PSCustomObject]@{ Path = $path; TargetPath = $sc.Path; Arguments = $sc.Arguments; IconLocation = $icon }
+    }
   } catch {}
-}
+  # Some virtual Start Menu folders do not expose their links through ParseName.
+  try {
+    $link = $ws.CreateShortcut($path)
+    [PSCustomObject]@{ Path = $path; TargetPath = $link.TargetPath; Arguments = $link.Arguments; IconLocation = $link.IconLocation }
+  } catch {}
+})
 ConvertTo-Json -InputObject $out -Compress
 `
 	input, err := json.Marshal(paths)
@@ -79,9 +96,14 @@ ConvertTo-Json -InputObject $out -Compress
 		return nil
 	}
 	items := make([]shortcutItem, 0, len(results))
+	var accepted string
 	for _, result := range results {
+		if result.Path == accepted {
+			continue
+		}
 		if item, ok := volumes.item(result.Path, result.shortcutProperties); ok {
 			items = append(items, item)
+			accepted = result.Path
 		}
 	}
 	return items

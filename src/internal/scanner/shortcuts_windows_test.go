@@ -110,12 +110,6 @@ func TestNativeShortcutsReadLocalTargetIconAndArguments(t *testing.T) {
 		{ShortcutName: "Profile", TargetPath: app},
 	}
 	if !slices.Equal(got, want) {
-		for _, link := range paths {
-			if data, err := volumes.readShortcut(link); err == nil {
-				t.Logf("fixture %s (%d bytes)", filepath.Base(link), len(data))
-			}
-		}
-		t.Logf("shell: %+v", scanShortcutFallback(t.Context(), volumes, paths))
 		t.Fatalf("loaded shortcuts %+v, want %+v", got, want)
 	}
 	if fallback := scanShortcutFallback(t.Context(), volumes, paths); !slices.Equal(fallback, want) {
