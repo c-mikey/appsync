@@ -39,6 +39,10 @@ jobs:
           npm test
           npm run build
 
+      - name: Check the tagged summary in the update dialog
+        working-directory: src/frontend
+        run: npm run release:check
+
       - name: Run tests
         working-directory: src
         run: go test ./...
@@ -183,46 +187,45 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS.txt & Release Body
+      - name: Generate package checksums and detailed release notes
         run: |
           cd dist
           set -euo pipefail
-          prefix="AppSync-${{ github.ref_name }}"
+          prefix="AppSync-${GITHUB_REF_NAME}"
           for package in "$prefix-windows-amd64.exe" "$prefix"-darwin-{amd64,arm64}.{zip,dmg}; do
             test -s "$package"
           done
           sha256sum AppSync-* | tee SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
-          cat > ../release_body.md <<'HEADER'
-          ## AppSync ${{ github.ref_name }} (Windows & macOS)
-
-          ### 本次更新
-          HEADER
+          # Legacy clients display the whole release body. Keep the full
+          # changelog, installation instructions and hashes in attachments.
+          printf '# AppSync %s\n\n## 本次更新\n' "$GITHUB_REF_NAME" > RELEASE_NOTES.md
           awk -v ver="${GITHUB_REF_NAME#v}" '
             /^## / { includeVersion = ($2 == "[" ver "]"); next }
             includeVersion { print }
-          ' ../CHANGELOG.md >> ../release_body.md
-          cat >> ../release_body.md <<'HEADER'
-          ### 使用说明
+          ' ../CHANGELOG.md >> RELEASE_NOTES.md
+          cat >> RELEASE_NOTES.md <<'HEADER'
+          ## 使用说明
+
           - Windows x64 下载 `windows-amd64.exe`。替换旧版时请先从托盘退出，保留原数据目录。
           - macOS Apple Silicon 选择 `darwin-arm64.dmg`，Intel 选择 `darwin-amd64.dmg`。ZIP 供更新使用。应用使用临时签名，未通过 Apple 公证。
           - 建议双方升级到同一版本。局域网双向刷新需双方开启共享，重启后需重新开启。公网配对通过 ntfy.sh 交换加密快照。
           - 便携软件备份仅包含符合条件的程序文件。请另行备份配置和个人数据。安装结果以本机复扫为准。
 
-          ### SHA-256 校验值（由 CI 自动计算，与 SHA256SUMS.txt 完全一致）
-          ```text
+          ## 文件校验
+
+          请对照同一发布页的 `SHA256SUMS.txt` 核对下载文件。
           HEADER
-          cat SHA256SUMS.txt >> ../release_body.md
-          echo '```' >> ../release_body.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: AppSync ${{ github.ref_name }}
-          body_path: release_body.md
+          body_path: docs/releases/${{ github.ref_name }}.txt
           fail_on_unmatched_files: true
           make_latest: true
           files: |
             dist/AppSync-*
             dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md

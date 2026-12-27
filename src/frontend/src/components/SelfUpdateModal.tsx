@@ -3,6 +3,7 @@ import { Browser } from "@wailsio/runtime";
 import { ExternalLink, Loader2, X } from "lucide-react";
 import appIconImg from "../assets/appicon.png";
 import type { SelfUpdateInfo, SelfUpdateState } from "../types";
+import { updateHighlights } from "../updateNotes";
 import { Sheet } from "./Sheet";
 import { ProgressBar } from "./ProgressBar";
 
@@ -37,6 +38,7 @@ export function SelfUpdateModal({appVersion, info, state, checking, action, onCh
   const ready = offer && !!info?.assetName && !!info?.downloadUrl && /^[\da-f]{64}$/i.test(info?.expectedSha256 || "");
   const link = info?.releaseUrl?.startsWith(releases + "/") ? info.releaseUrl : releases;
   const current = info?.currentVersion || appVersion;
+  const highlights = updateHighlights(info?.releaseNotes);
   return <Sheet label="AppSync 更新" width={510} onClose={onClose} busy={busy}>
     <section className="apple-glass animate-quicklook flex max-h-[86vh] flex-col overflow-hidden rounded-[20px] text-[13px]">
       <header className="flex shrink-0 items-center gap-3 px-5 pt-5 pb-4">
@@ -70,13 +72,15 @@ export function SelfUpdateModal({appVersion, info, state, checking, action, onCh
             <p className="text-xs text-[var(--ink-secondary)]">可以重新检查，或在 GitHub 发布页查看版本和下载文件。</p>
           </> : offer ? <>
             {state?.stage === "idle" && state.message.includes("取消") && <p role="status">已取消更新，当前版本未变。</p>}
-            <p className={ready ? "text-[var(--ink-secondary)]" : "text-[var(--warn)]"}>{ready ?
-              "从 GitHub 下载并核对 SHA-256。校验通过后将退出 AppSync，原地更新并重新打开。" :
-              "暂未取得本平台安装包或完整校验信息，请稍后重新检查。"}</p>
-            {info.releaseNotes && <section className="space-y-1.5 border-t border-[var(--border-hairline)] pt-3">
-              <h3 className="font-semibold">{info.releaseTitle || "版本说明"}</h3>
-              <p className="select-text whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--ink-secondary)]">{info.releaseNotes}</p>
+            {highlights.length > 0 && <section className="space-y-2 border-t border-[var(--border-hairline)] pt-3">
+              <h3 className="font-semibold">本次更新</h3>
+              <ul className="list-disc space-y-1.5 pl-4 select-text break-words marker:text-[var(--ink-muted)]">
+                {highlights.map(item => <li key={item}>{item}</li>)}
+              </ul>
             </section>}
+            <p className={ready ? "text-xs text-[var(--ink-secondary)]" : "text-[var(--warn)]"}>{ready ?
+              "下载并校验通过后，AppSync 将自动更新并重启。" :
+              "暂未取得本平台安装包或完整校验信息，请稍后重新检查。"}</p>
             {ready && <details className="text-xs text-[var(--ink-secondary)]">
               <summary className="w-fit py-1">下载文件与校验值</summary>
               <p className="mt-1 select-text break-all">{info.assetName}</p>

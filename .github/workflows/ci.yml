@@ -37,6 +37,10 @@ jobs:
           npm test
           npm run build
 
+      - name: Check the latest update dialog in light and dark themes
+        working-directory: src/frontend
+        run: npm run release:check
+
       - name: Run Go unit tests
         working-directory: src
         run: go test -v ./...

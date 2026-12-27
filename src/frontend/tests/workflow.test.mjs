@@ -1,11 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { updateHighlights } from "../src/updateNotes.ts";
 import {
   afterUninstaller, batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRefresh, comparisonRequestAction, createShareStatusLoader, downloadSource,
   includePairedDevice, inventoryCaption, matchesLocal, taskOutcome, installAction, installationOrigin, installReviewRequiresRefresh, matchesMissing, missingPriority, needsConsent,
   packageScanNotice, peerIconKey, preserveComparisonFreshness, previewRelease, productTitle, readPreference, sameInstallBatch, savePreference, selectedInstallItems,
   pairingCode, pairingPIN, retainSelections, retrySelection, settlingInstallBatch, sourceHint, verifiedInstalledApp, working, softwareUpdateSummary, updateInventoryKey, readableVersion,
 } from "../src/workflow.ts";
+
+test("show only the independently written highlights in the update dialog", () => {
+  assert.deepEqual(updateHighlights("• 优化安装提示。\r\n\r\n• 修复进度停在 90% 的问题。\r\n"),
+    ["优化安装提示。", "修复进度停在 90% 的问题。"]);
+  for (const body of [undefined, "", "## AppSync v1.2.3\n### 本次更新\n- 修复进度", "• 优化提示。\n### 使用说明",
+    "• AppSync v1.2.3", "• `文件名`", "• [链接](https://example.org)", "• SHA-256", "• " + "a".repeat(64),
+    "• " + "新".repeat(73), "• 一\n• 二\n• 三\n• 四", "• 一\n• 一"]) {
+    assert.deepEqual(updateHighlights(body), []);
+  }
+});
 
 test("a successful pair exposes the device menu before its inventory finishes loading", () => {
   const reply = { success: true, machineId: "b", machineName: "Office", appCount: 12, mode: "lan_direct" };

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'none'">
+<style>* { transition: none !important; animation: none !important; }</style>
+<div id="root"></div>
+<script type="module">
+  import {createElement} from "react";
+  import {createRoot} from "react-dom/client";
+  import {SelfUpdateModal} from "../src/components/SelfUpdateModal";
+  import "../src/index.css";
+  document.documentElement.classList.toggle("dark", location.search === "?dark");
+  const {version, previous, body, items} = __RELEASE__;
+  const info = {
+    currentVersion: previous, latestVersion: version, hasUpdate: true,
+    releaseTitle: "AppSync v" + version, releaseNotes: body,
+    assetName: "AppSync-v" + version + "-windows-amd64.exe",
+    expectedSha256: "a".repeat(64), downloadUrl: "https://example.invalid/",
+  };
+  createRoot(document.querySelector("#root")).render(createElement(SelfUpdateModal, {info}));
+  const timer = setInterval(() => {
+    const dialog = document.querySelector("dialog[open]");
+    if (!dialog) return;
+    const labels = [...dialog.querySelectorAll("li")].map(item => item.textContent);
+    const scroller = dialog.querySelector(".overflow-y-auto");
+    const button = [...dialog.querySelectorAll("button")].find(b => b.textContent === "更新并重启");
+    if (!button || button.disabled || !scroller || scroller.scrollHeight > scroller.clientHeight ||
+        scroller.scrollWidth > scroller.clientWidth || JSON.stringify(labels) !== JSON.stringify(items) ||
+        dialog.innerText.includes(info.releaseTitle) || dialog.innerText.includes(info.expectedSha256) ||
+        !dialog.querySelector("details:not([open])")?.textContent.includes(info.expectedSha256)) return;
+    const rect = button.getBoundingClientRect();
+    if (!button.contains(document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2))) return;
+    clearInterval(timer);
+    document.documentElement.dataset.releaseCheck = "ready";
+  }, 100);
+</script>
+</html>
