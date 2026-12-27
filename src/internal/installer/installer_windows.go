@@ -286,12 +286,15 @@ func (j installJob) runInstaller(channel, setup string) installResult {
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
-	j.progress(channel, StatusInstalling, 90, "附件 SHA-256 已核验，正在运行安装程序")
-	currentUser := channel == "winget_manifest" && j.catalogPackage.ID == "Alibaba.Quark" && j.catalogPackage.Scope == "user"
+	j.progress(channel, StatusInstalling, 90, "安装包已校验，正在等待安装程序结束。随后将核对本机版本")
+	var catalog CatalogPackage
+	if channel == "winget_manifest" {
+		catalog = j.catalogPackage
+	}
 	if err := j.beginApply(); err != nil {
 		return failedInstallation(err)
 	}
-	if err := launchInstallerAndWait(j.ctx, setup, currentUser); err != nil {
+	if err := launchInstallerAndWait(j.ctx, setup, catalog); err != nil {
 		return setupIssue(err)
 	}
 	return completedInstallation("安装程序已结束")
@@ -436,22 +439,32 @@ func winGetExitError(code uint32) error {
 	return fmt.Errorf("退出码 0x%08X", code)
 }
 
-func launchInstallerAndWait(ctx context.Context, setup string, currentUser bool) error {
+func launchInstallerAndWait(ctx context.Context, setup string, catalog CatalogPackage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Feishu starts the desktop client before setup exits. Start-Process
+	// -Wait would also wait for that client. Keep waiting for the full tree
+	// for other installers, which may hand off installation to a child.
+	setupOnly := catalog.ID == "ByteDance.Feishu" && catalog.Scope == "user" && strings.EqualFold(filepath.Ext(setup), ".exe")
+	currentUser := catalog.ID == "Alibaba.Quark" && catalog.Scope == "user"
 	const script = `
 $ErrorActionPreference = 'Stop'
 $file = $env:APPSYNC_INST_FILE
 try {
-  $options = @{ FilePath = $file; WindowStyle = 'Normal'; Wait = $true; PassThru = $true }
-  if ([IO.Path]::GetExtension($file) -ieq '.msi') {
-    $options.FilePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'msiexec.exe')
-    $options.ArgumentList = '/i "' + $file + '" /qf'
-  } elseif ($env:APPSYNC_INST_CURRENT_USER -eq 'true') {
-    $options.ArgumentList = '/CURRENTUSER'
+  if ($env:APPSYNC_INST_SETUP_ONLY -eq 'true') {
+    $p = [Diagnostics.Process]::Start($file)
+    if ($null -ne $p) { $p.WaitForExit() }
+  } else {
+    $options = @{ FilePath = $file; WindowStyle = 'Normal'; Wait = $true; PassThru = $true }
+    if ([IO.Path]::GetExtension($file) -ieq '.msi') {
+      $options.FilePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'msiexec.exe')
+      $options.ArgumentList = '/i "' + $file + '" /qf'
+    } elseif ($env:APPSYNC_INST_CURRENT_USER -eq 'true') {
+      $options.ArgumentList = '/CURRENTUSER'
+    }
+    $p = Microsoft.PowerShell.Management\Start-Process @options
   }
-  $p = Microsoft.PowerShell.Management\Start-Process @options
 } catch {
   for ($exception = $_.Exception; $exception; $exception = $exception.InnerException) {
     if ($exception -is [ComponentModel.Win32Exception] -and $exception.NativeErrorCode -eq 1223) { exit 1223 }
@@ -470,8 +483,16 @@ exit $p.ExitCode
 	cmd.Dir = sys
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Env = append(os.Environ(), "APPSYNC_INST_FILE="+setup, fmt.Sprintf("APPSYNC_INST_CURRENT_USER=%t", currentUser),
+		fmt.Sprintf("APPSYNC_INST_SETUP_ONLY=%t", setupOnly),
 		"PSModulePath="+filepath.Join(sys, "WindowsPowerShell", "v1.0", "Modules"))
-	if out, err := cmd.CombinedOutput(); err != nil {
+	var out []byte
+	if setupOnly {
+		// A long-lived client can inherit output pipes and delay Cmd.Wait.
+		err = cmd.Run()
+	} else {
+		out, err = cmd.CombinedOutput()
+	}
+	if err != nil {
 		var exited *exec.ExitError
 		if errors.As(err, &exited) {
 			if issue := setupExitError(uint32(exited.ExitCode())); issue != nil {
