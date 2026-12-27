@@ -14,6 +14,7 @@ import * as model$0 from "../model/models.js";
  */
 export class CleanItemResult {
     "path": string;
+    "valueName"?: string;
     "success": boolean;
     "message": string;
 
@@ -234,6 +235,7 @@ export class StandardUninstallResult {
     "message": string;
     "skipped": boolean;
     "exitCode": number;
+    "reviewPending"?: boolean;
 
     /** Creates a new StandardUninstallResult instance. */
     constructor($$source: Partial<StandardUninstallResult> = {}) {
@@ -272,6 +274,8 @@ export class UninstallPlan {
     "installDir"?: string;
     "msixFamily"?: string;
     "recommendedFlow": string;
+    "unavailableReason"?: string;
+    "canOpenInstalledApps"?: boolean;
     "confirmationId"?: string;
     "version"?: string;
     "installScope"?: string;

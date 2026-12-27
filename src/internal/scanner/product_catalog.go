@@ -15,12 +15,38 @@ type WindowsProduct struct {
 	ID, Host, PathPrefix, Homepage string
 }
 
+// Sharing strips discovery evidence. Rebuild the product match only for a
+// known source class, never by accepting a shortcut or a bare display name.
+func registeredOrSharedInstaller(a model.AppEntry, provenance string) bool {
+	return a.InstallKind == model.InstallKindInstaller && (a.DiscoverySource == "registry" ||
+		(a.DiscoverySource == "" && a.Source.ResolvedBy == provenance))
+}
+
+// IsT3CodeWindowsBeta distinguishes the signed Electron desktop product
+// from the CLI published in the same repository.
+func IsT3CodeWindowsBeta(a model.AppEntry) bool {
+	const name = "T3 Code (Beta)"
+	return registeredOrSharedInstaller(a, "electron_meta") &&
+		(a.DisplayName == name || a.DisplayName == name+" "+a.Version) && a.PEProductName == name &&
+		strings.EqualFold(a.ExeName, name+".exe") && a.Publisher == "T3 Tools" && a.SignerSubject == "T3 Tools Inc" &&
+		a.Source.Kind == "github_release" && strings.EqualFold(a.Source.GitHubRepo, "pingdotgg/t3code") &&
+		a.Source.WingetID == "" && a.Source.MSIXFamily == "" && !a.CustomLocked && !a.LocationUnavailable && !SourceReviewRequired(a)
+}
+
 type productMatch struct {
 	name, exe, publisher, product, signer string
 	pkg                                   WindowsProduct
 }
 
+const tencentDesktopSigner = "Tencent Technology (Shenzhen) Company Limited"
+
 var windowsProducts = []productMatch{
+	{"workbuddy", "WorkBuddy.exe", tencentDesktopSigner, "WorkBuddy", tencentDesktopSigner, WindowsProduct{"Tencent.WorkBuddy", "download.codebuddy.cn", "/workbuddy/saas/win32-x64-user/", "https://www.workbuddy.cn/"}},
+	{"ima", "ima.copilot.exe", "The ima.copilot Authors", "ima.copilot", tencentDesktopSigner, WindowsProduct{"Tencent.ima-copilot", "app-dl.ima.qq.com", "/win_channel/", "https://ima.qq.com/download"}},
+	{"剪映专业版", "JianyingPro.exe", "Shenzhen Lianmeng Technology", "剪映专业版", "深圳市脸萌科技有限公司", WindowsProduct{"ByteDance.JianyingPro", "lf3-package.vlabstatic.com", "/obj/faceu-packages/", "https://www.capcut.cn/"}},
+	{"python", "python.exe", "Python Software Foundation", "Python", "Python Software Foundation", WindowsProduct{"Python.Python.3.15", "www.python.org", "/ftp/python/", "https://www.python.org/downloads/windows/"}},
+	{"antigravity", "Antigravity.exe", "Google", "Antigravity", "Google LLC", WindowsProduct{"Google.Antigravity", "storage.googleapis.com", "/antigravity-public/antigravity-hub/", "https://antigravity.google/"}},
+	{"tailscale", "tailscale-ipn.exe", "Tailscale Inc.", "Tailscale", "Tailscale Inc.", WindowsProduct{"Tailscale.Tailscale", "pkgs.tailscale.com", "/stable/", "https://tailscale.com/download/windows"}},
 	{"腾讯桌面整理", "DesktopMgr.exe", "Tencent", "桌面整理", "Tencent Technology (Shenzhen) Company Limited", WindowsProduct{"Tencent.DeskGo", "webcdn.m.qq.com", "/spcmgr/download/DeskGo_", "https://guanjia.qq.com/product/zmzl/"}},
 	{"夸克", "quark.exe", "广州市动悦信息技术有限公司", "Quark", "ALIBABA (CHINA) NETWORK TECHNOLOGY CO.,LTD.", WindowsProduct{"Alibaba.Quark", "umcdn.quark.cn", "/download/37212/quarkpc/pcquark@homepage_oficial/", "https://www.quark.cn/"}},
 	{"qq", "QQ.exe", "腾讯科技(深圳)有限公司", "QQ", "Tencent Technology (Shenzhen) Company Limited", WindowsProduct{"Tencent.QQ.NT", "qqdl.gtimg.cn", "/qqfile/QQNT/", "https://im.qq.com/pcqq/index.shtml"}},
@@ -50,12 +76,43 @@ func WindowsCatalogByID(id string) (WindowsProduct, bool) {
 	return WindowsProduct{}, false
 }
 
+var desktopRelease = regexp.MustCompile(`^[1-9][0-9]{0,3}(?:\.(?:0|[1-9][0-9]{0,8})){2,3}$`)
+
+// DesktopCatalogRelease excludes preview suffixes and incomplete build numbers.
+func DesktopCatalogRelease(id, version string) bool {
+	switch id {
+	case "Tencent.WorkBuddy":
+		return desktopRelease.MatchString(version) && strings.Count(version, ".") == 2
+	case "Tencent.ima-copilot", "ByteDance.JianyingPro":
+		return desktopRelease.MatchString(version) && strings.Count(version, ".") == 3
+	}
+	return false
+}
+
 func WindowsCatalogProduct(a model.AppEntry) (WindowsProduct, bool) {
 	if productCatalogProtected(a) || a.Source.GitHubRepo != "" {
 		return WindowsProduct{}, false
 	}
 	name := officialProductKey(a.DisplayName)
 	for _, spec := range windowsProducts {
+		if name != spec.name {
+			continue
+		}
+		switch spec.pkg.ID {
+		case "Tencent.WorkBuddy", "Tencent.ima-copilot", "ByteDance.JianyingPro":
+			if !registeredOrSharedInstaller(a, "product_catalog") || !DesktopCatalogRelease(spec.pkg.ID, a.Version) ||
+				(a.DisplayName != spec.product && !(spec.pkg.ID == "Tencent.WorkBuddy" && a.DisplayName == "WorkBuddy "+a.Version) &&
+					!(spec.pkg.ID == "Tencent.ima-copilot" && a.DisplayName == "ima")) {
+				continue
+			}
+		}
+		if spec.pkg.ID == "Python.Python.3.15" && (!registeredOrSharedInstaller(a, "product_catalog") ||
+			!Python315Release(a.Version) || a.DisplayName != "Python "+a.Version+" (64-bit)") {
+			continue
+		}
+		if (spec.pkg.ID == "Google.Antigravity" || spec.pkg.ID == "Tailscale.Tailscale") && a.InstallKind != model.InstallKindInstaller {
+			continue
+		}
 		if spec.pkg.ID == "Tencent.QQ.NT" && !strings.HasPrefix(a.Version, "9.9.") {
 			continue
 		}
@@ -63,7 +120,7 @@ func WindowsCatalogProduct(a model.AppEntry) (WindowsProduct, bool) {
 		// This exception identifies a download candidate only. The installer
 		// always requires the complete, validated certificate name.
 		legacyQuark := spec.pkg.ID == "Alibaba.Quark" && strings.EqualFold(a.SignerSubject, "ALIBABA (CHINA) NETWORK TECHNOLOGY CO.")
-		if name != spec.name || !strings.EqualFold(spec.exe, a.ExeName) || !strings.EqualFold(spec.publisher, a.Publisher) ||
+		if !strings.EqualFold(spec.exe, a.ExeName) || !strings.EqualFold(spec.publisher, a.Publisher) ||
 			(spec.product != "" && !strings.EqualFold(spec.product, a.PEProductName)) ||
 			(spec.signer != "" && !legacyQuark && !strings.EqualFold(spec.signer, a.SignerSubject)) ||
 			(a.Source.WingetID != "" && !strings.EqualFold(a.Source.WingetID, spec.pkg.ID)) {
@@ -77,11 +134,16 @@ func WindowsCatalogProduct(a model.AppEntry) (WindowsProduct, bool) {
 func productCatalogProtected(a model.AppEntry) bool {
 	src := a.Source
 	resolved := strings.ToLower(strings.TrimSpace(src.ResolvedBy))
-	return a.CustomLocked || a.LocationUnavailable || src.MSIXFamily != "" || a.InstallKind == model.InstallKindMSIX ||
+	return SourceReviewRequired(a) || a.CustomLocked || a.LocationUnavailable || src.MSIXFamily != "" || a.InstallKind == model.InstallKindMSIX ||
 		strings.HasPrefix(resolved, "manual") || strings.HasPrefix(resolved, "ai") ||
 		resolved == "winget_registration" || slices.Contains(a.ExactSignals, "install_channel:winget") ||
 		src.Kind == "cloud_share" || src.ShareCode != "" || resolved == "watcher_event" || src.DownloadPageURL != ""
 }
+
+var python315Stable = regexp.MustCompile(`^3\.15\.(?:0|[1-9][0-9]{0,2})$`)
+
+// Python315Release excludes prereleases and side-by-side interpreter series.
+func Python315Release(version string) bool { return python315Stable.MatchString(version) }
 
 var psBuildVersion = regexp.MustCompile(`^([0-9]+\.[0-9]+\.[0-9]+) SHA: [0-9a-fA-F]{40}(?:\+[0-9a-fA-F]{40})?$`)
 

@@ -5,8 +5,7 @@ package selfupdate
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"debug/pe"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,9 +14,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,14 +60,16 @@ type SelfUpdateState struct {
 }
 
 type Manager struct {
-	mu      sync.RWMutex
-	checkMu sync.Mutex
-	apiBase string
-	webBase string
-	repo    string
-	proxyFn func() (*url.URL, error) // 测试可注入模拟代理
-	state   SelfUpdateState
-	last    *SelfUpdateInfo
+	mu           sync.RWMutex
+	checkMu      sync.Mutex
+	apiBase      string
+	webBase      string
+	repo         string
+	proxyFn      func() (*url.URL, error) // 测试可注入模拟代理
+	state        SelfUpdateState
+	last         *SelfUpdateInfo
+	updateCtx    context.Context
+	updateCancel context.CancelFunc
 }
 
 func NewManager() *Manager {
@@ -97,14 +97,19 @@ func (m *Manager) GetState() SelfUpdateState {
 	return cp
 }
 
-// CleanupOldBinary 在每次启动时静默清理上一次自更新遗留的 .old / .new 临时可执行文件
 func CleanupOldBinary() {
+	cleanupPreviousUpdate(runningUpdateTarget(), os.Remove)
+}
+
+func runningUpdateTarget() string {
 	exePath, err := os.Executable()
-	if err != nil || exePath == "" {
-		return
+	if err != nil {
+		return ""
 	}
-	_ = os.Remove(exePath + ".old")
-	_ = os.Remove(exePath + ".new")
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		return resolved
+	}
+	return exePath
 }
 
 type namedClient struct {
@@ -250,6 +255,9 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 	}
 
 	latest := normalizeVer(rel.TagName)
+	if err := validReleaseVersions(latest, cur); err != nil {
+		return SelfUpdateInfo{}, err
+	}
 	var exeName, exeURL, exeDigest, sumsURL string
 	var exeSize int64
 	for _, a := range rel.Assets {
@@ -272,7 +280,7 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 		}
 	}
 
-	hasUpdate := latest != "" && CompareSemVer(latest, cur) > 0
+	hasUpdate := CompareSemVer(latest, cur) > 0
 	note := "当前已是最新版本"
 	if hasUpdate {
 		note = fmt.Sprintf("发现新版本 v%s，支持一键下载校验并自动重启更新", latest)
@@ -361,6 +369,9 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 	}
 
 	latest := normalizeVer(tag)
+	if err := validReleaseVersions(latest, cur); err != nil {
+		return SelfUpdateInfo{}, err
+	}
 	releaseURL := loc
 	if strings.HasPrefix(releaseURL, "/") {
 		releaseURL = webBase + releaseURL
@@ -370,7 +381,7 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, tag)
 	expectedSHA, _ := fetchExpectedSHA256(ctx, baseClient, sumsURL, assetName, "")
 	downloadURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, tag, assetName)
-	hasUpdate := latest != "" && CompareSemVer(latest, cur) > 0
+	hasUpdate := CompareSemVer(latest, cur) > 0
 	note := "当前已是最新版本"
 	if hasUpdate {
 		note = fmt.Sprintf("发现新版本 v%s，支持一键下载校验并自动重启更新", latest)
@@ -432,7 +443,7 @@ func (m *Manager) StartUpdate(ghToken string, onReadyToQuit func()) (SelfUpdateS
 		return m.GetState(), err
 	}
 	m.mu.Lock()
-	if updating(m.state.Stage) || m.state.Stage == "checking" || m.last == nil || m.last.AssetName != info.AssetName || m.last.ExpectedSHA256 != info.ExpectedSHA256 {
+	if m.updateCtx != nil || updating(m.state.Stage) || m.state.Stage == "checking" || m.last == nil || m.last.AssetName != info.AssetName || m.last.ExpectedSHA256 != info.ExpectedSHA256 {
 		st := m.state
 		m.mu.Unlock()
 		return st, errors.New("更新状态已改变，请重新检查")
@@ -444,199 +455,134 @@ func (m *Manager) StartUpdate(ghToken string, onReadyToQuit func()) (SelfUpdateS
 		TotalBytes: info.AssetSize,
 		Info:       info,
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.updateCtx, m.updateCancel = ctx, cancel
 	snap := m.state
 	m.mu.Unlock()
 
-	go m.runUpdatePipeline(*info, ghToken, onReadyToQuit)
+	go func() {
+		defer m.finishUpdate(ctx)
+		m.runUpdatePipeline(ctx, *info, ghToken, onReadyToQuit)
+	}()
 	return snap, nil
 }
 
-func (m *Manager) runUpdatePipeline(info SelfUpdateInfo, ghToken string, onReadyToQuit func()) {
-	exePath, err := os.Executable()
-	if err != nil {
-		m.setError("无法定位当前程序路径：" + err.Error())
+func (m *Manager) runUpdatePipeline(updateCtx context.Context, info SelfUpdateInfo, ghToken string, onReadyToQuit func()) {
+	exe := runningUpdateTarget()
+	if exe == "" {
+		m.setError("无法定位当前程序路径")
 		return
 	}
-	if resolved, rErr := filepath.EvalSymlinks(exePath); rErr == nil {
-		exePath = resolved
+	stage, err := os.MkdirTemp(filepath.Dir(exe), updateStagePrefix)
+	if err != nil {
+		m.setError("无法创建更新暂存目录：" + err.Error())
+		return
 	}
-	newPath := exePath + ".new"
-	oldPath := exePath + ".old"
-	_ = os.Remove(newPath)
-
-	// 1. 流式下载新版本可执行文件（自动在系统代理与直连之间回退重试）
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	preserveStage := false
+	defer func() {
+		if !preserveStage {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	staged := filepath.Join(stage, "candidate.exe")
+	ctx, cancel := context.WithTimeout(updateCtx, 6*time.Minute)
 	defer cancel()
-	attempts := m.buildAttemptClients(6 * time.Minute)
-	var downloaded int64
-	var actualSHA string
 	var dlErr error
 	var detectedProxy string
-	for idx, att := range attempts {
-		if att.proxyAddr != "" {
-			detectedProxy = att.proxyAddr
+	for i, attempt := range m.buildAttemptClients(6 * time.Minute) {
+		if ctx.Err() != nil {
+			dlErr = ctx.Err()
+			break
 		}
-		if idx > 0 {
-			m.updateStage("downloading", 5, fmt.Sprintf("切换直连通道重试下载 AppSync v%s...", info.LatestVersion))
-			time.Sleep(800 * time.Millisecond)
+		if attempt.proxyAddr != "" {
+			detectedProxy = attempt.proxyAddr
 		}
-		downloaded, actualSHA, dlErr = m.downloadUpdateFile(ctx, att.client, info, ghToken, newPath)
+		if i > 0 {
+			m.updateStage("downloading", 5, "尝试通过直连通道重新下载 AppSync…")
+		}
+		dlErr = m.downloadUpdateFile(ctx, attempt.client, info, ghToken, staged)
 		if dlErr == nil {
 			break
 		}
-		_ = os.Remove(newPath)
+		_ = os.Remove(staged)
 	}
 	if dlErr != nil {
 		m.setError("下载更新包失败：" + formatFriendlyNetError(dlErr, detectedProxy))
 		return
 	}
 
-	// 2. 完整性校验（PE MZ 文件头 + 合理体积 + SHA-256）
-	m.updateStage("verifying", 92, "正在校验安装包完整性和 SHA-256 哈希...")
-	if downloaded < 1<<20 {
-		_ = os.Remove(newPath)
-		m.setError("下载文件体积异常（不足 1MB），已出于安全中止更新")
+	m.updateStage("verifying", 92, "正在校验安装包格式和 SHA-256…")
+	nextSHA, err := validateWindowsUpdate(ctx, staged, info.ExpectedSHA256)
+	if err != nil {
+		m.setError(err.Error())
 		return
 	}
-	if !hasPEHeader(newPath) {
-		_ = os.Remove(newPath)
-		m.setError("下载文件不是有效的 Windows 可执行程序，已中止更新")
+	priorSHA, err := updateFileSHA256(ctx, exe)
+	if err != nil {
+		m.setError("无法校验旧版：" + err.Error())
 		return
 	}
-	if !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
-		_ = os.Remove(newPath)
-		m.setError("SHA-256 校验不匹配，下载包可能损坏，已拒绝替换")
+	if err := m.startReplacement(ctx, "校验通过，正在替换程序文件…"); err != nil {
+		m.setError(err.Error())
 		return
 	}
-
-	// 3. Windows 运行中 .exe 原子替换（先将自身重命名为 .old，再将 .new 移入原路径）
-	m.updateStage("applying", 96, "校验通过，正在原地替换程序文件...")
-	_ = os.Remove(oldPath)
-	if err := os.Rename(exePath, oldPath); err != nil {
-		_ = os.Remove(newPath)
-		m.setError("替换旧程序失败（请检查杀软拦截或目录权限）：" + err.Error())
+	handoff, err := reserveUpdateHandoff(exe, stage)
+	if err != nil {
+		m.setError(err.Error())
 		return
 	}
-	if err := os.Rename(newPath, exePath); err != nil {
-		if restoreErr := os.Rename(oldPath, exePath); restoreErr != nil {
-			m.setError("写入失败，旧程序保留在 " + oldPath + "，请退出后恢复：" + restoreErr.Error())
+	if err := applyWindowsReplacement(handoff, staged); err != nil {
+		if _, restoreErr := os.Lstat(handoff.backup()); os.IsNotExist(restoreErr) {
+			handoff.discardPending()
+		} else {
+			preserveStage = true
+		}
+		m.setError(err.Error())
+		return
+	}
+	if err := startWindowsRestart(handoff, priorSHA, nextSHA); err != nil {
+		if restoreErr := restoreWindowsReplacement(handoff, staged); restoreErr != nil {
+			preserveStage = true
+			m.setError("重启安排失败，旧版备份保存在 " + handoff.backup() + "：" + restoreErr.Error())
 			return
 		}
-		_ = os.Remove(newPath)
-		m.setError("写入新程序失败，已自动回滚旧版：" + err.Error())
+		handoff.discardPending()
+		m.setError("无法安排重启，已恢复旧版：" + err.Error())
 		return
 	}
-
-	// 4. 分离式等待旧进程完全退出后再拉起新版 AppSync（传入旧 PID，确保旧窗口彻底关闭、单实例锁彻底释放后再打开新版，绝不出现新旧双窗口并存）
-	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启...", info.LatestVersion))
-	if err := scheduleDetachedRelaunch(exePath, os.Getpid()); err != nil {
-		m.setError("新版本已写入，但无法安排重启。请退出后重新打开 AppSync。")
-		return
-	}
-	time.Sleep(250 * time.Millisecond)
+	preserveStage = true
+	m.updateStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启…", info.LatestVersion))
 	if onReadyToQuit != nil {
 		go onReadyToQuit()
-		// 兜底硬退出：防止 Wails/WebView2 退出消息在托盘或弹窗阻塞导致旧窗口僵死不关
 		time.Sleep(1200 * time.Millisecond)
-		os.Exit(0)
-	} else {
-		os.Exit(0)
 	}
+	// Use the same callback-safe Windows exit path as the desktop entrypoint.
+	syscall.ExitProcess(0)
 }
 
-func (m *Manager) downloadUpdateFile(ctx context.Context, client *http.Client, info SelfUpdateInfo, ghToken, newPath string) (int64, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
+func validateWindowsUpdate(ctx context.Context, path, expectedSHA string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1<<20 {
+		return "", errors.New("下载文件体积或类型异常，已中止更新")
+	}
+	binary, err := pe.Open(path)
 	if err != nil {
-		return 0, "", err
+		return "", errors.New("下载文件不是有效的 Windows 可执行程序")
 	}
-	req.Header.Set("User-Agent", "AppSync-SelfUpdater/"+info.CurrentVersion)
-	req.Header.Set("Accept", "application/octet-stream")
-	if strings.TrimSpace(ghToken) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(ghToken))
+	defer binary.Close()
+	machines := map[string]uint16{"amd64": pe.IMAGE_FILE_MACHINE_AMD64, "arm64": pe.IMAGE_FILE_MACHINE_ARM64, "386": pe.IMAGE_FILE_MACHINE_I386}
+	if binary.Machine != machines[runtime.GOARCH] || binary.OptionalHeader == nil ||
+		binary.Characteristics&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 || binary.Characteristics&pe.IMAGE_FILE_DLL != 0 {
+		return "", errors.New("下载文件的可执行格式或架构与本机版本不符")
 	}
-
-	resp, err := client.Do(req)
+	actualSHA, err := updateFileSHA256(ctx, path)
 	if err != nil {
-		return 0, "", err
+		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return 0, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	if !strings.EqualFold(actualSHA, expectedSHA) {
+		return "", errors.New("SHA-256 校验不匹配，已拒绝替换")
 	}
-
-	total := resp.ContentLength
-	if total <= 0 {
-		total = info.AssetSize
-	}
-
-	outFile, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return 0, "", fmt.Errorf("写入更新文件失败（请确认所在目录有写权限）: %w", err)
-	}
-
-	hasher := sha256.New()
-	buf := make([]byte, 64*1024)
-	var downloaded int64
-	lastTick := time.Now()
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := outFile.Write(buf[:n]); wErr != nil {
-				outFile.Close()
-				return 0, "", wErr
-			}
-			_, _ = hasher.Write(buf[:n])
-			downloaded += int64(n)
-			if time.Since(lastTick) >= 120*time.Millisecond {
-				lastTick = time.Now()
-				pct := 15
-				if total > 0 {
-					pct = int(downloaded * 85 / total)
-					if pct < 2 {
-						pct = 2
-					}
-					if pct > 88 {
-						pct = 88
-					}
-				}
-				m.mu.Lock()
-				m.state.Stage = "downloading"
-				m.state.Progress = pct
-				m.state.Downloaded = downloaded
-				m.state.TotalBytes = total
-				m.state.Message = fmt.Sprintf("正在下载 AppSync v%s（%.1f / %.1f MB）",
-					info.LatestVersion, float64(downloaded)/(1024*1024), float64(max64(total, downloaded))/(1024*1024))
-				m.mu.Unlock()
-			}
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			outFile.Close()
-			return 0, "", rErr
-		}
-	}
-	if err := outFile.Close(); err != nil {
-		return 0, "", err
-	}
-	return downloaded, hex.EncodeToString(hasher.Sum(nil)), nil
-}
-
-func scheduleDetachedRelaunch(exePath string, oldPID int) error {
-	safeExe := strings.ReplaceAll(exePath, "'", "''")
-	safeDir := strings.ReplaceAll(filepath.Dir(exePath), "'", "''")
-	// 轮询等待旧进程彻底退出（最多 8 秒），确保旧窗口、托盘图标与单实例互斥锁完全释放后再拉起新版
-	ps := fmt.Sprintf(
-		"$deadline=(Get-Date).AddSeconds(8); while((Get-Date) -lt $deadline){ if(-not (Get-Process -Id %d -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 150 }; Start-Sleep -Milliseconds 200; Start-Process -FilePath '%s' -WorkingDirectory '%s'",
-		oldPID, safeExe, safeDir,
-	)
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
-	}
-	return cmd.Start()
+	return actualSHA, nil
 }
 
 func (m *Manager) setUpToDate(info SelfUpdateInfo) {
@@ -652,31 +598,24 @@ func (m *Manager) setUpToDate(info SelfUpdateInfo) {
 
 func (m *Manager) setError(msg string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.updateCtx != nil && m.updateCtx.Err() == context.Canceled {
+		return
+	}
 	m.state.Stage = "error"
 	m.state.Error = msg
 	m.state.Message = msg
-	m.mu.Unlock()
 }
 
 func (m *Manager) updateStage(stage string, progress int, msg string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.updateCtx != nil && m.updateCtx.Err() == context.Canceled {
+		return
+	}
 	m.state.Stage = stage
 	m.state.Progress = progress
 	m.state.Message = msg
-	m.mu.Unlock()
-}
-
-func hasPEHeader(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	var hdr [2]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return false
-	}
-	return hdr[0] == 'M' && hdr[1] == 'Z'
 }
 
 func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, targetAsset, ghToken string) (string, error) {
@@ -718,73 +657,6 @@ func parseSHA256Sums(content, targetAsset string) string {
 		}
 	}
 	return ""
-}
-
-func normalizeVer(v string) string {
-	v = strings.TrimSpace(v)
-	v = strings.TrimPrefix(v, "v")
-	v = strings.TrimPrefix(v, "V")
-	return v
-}
-
-// CompareSemVer 比较语义化版本号：a > b 返回 1，a < b 返回 -1，相等返回 0
-func CompareSemVer(a, b string) int {
-	pa := parseVerParts(a)
-	pb := parseVerParts(b)
-	n := len(pa)
-	if len(pb) > n {
-		n = len(pb)
-	}
-	for i := 0; i < n; i++ {
-		var va, vb int
-		if i < len(pa) {
-			va = pa[i]
-		}
-		if i < len(pb) {
-			vb = pb[i]
-		}
-		if va > vb {
-			return 1
-		}
-		if va < vb {
-			return -1
-		}
-	}
-	// The stable release supersedes a preview of the same numeric version.
-	coreA, _, _ := strings.Cut(a, "+")
-	coreB, _, _ := strings.Cut(b, "+")
-	preA, preB := strings.Contains(coreA, "-"), strings.Contains(coreB, "-")
-	if preA != preB {
-		if preA {
-			return -1
-		}
-		return 1
-	}
-	return 0
-}
-
-func parseVerParts(v string) []int {
-	v = normalizeVer(v)
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		v = v[:idx]
-	}
-	raw := strings.Split(v, ".")
-	out := make([]int, 0, len(raw))
-	for _, p := range raw {
-		n, err := strconv.Atoi(strings.TrimSpace(p))
-		if err != nil {
-			n = 0
-		}
-		out = append(out, n)
-	}
-	return out
-}
-
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func isLoopbackHost(host string) bool {

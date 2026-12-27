@@ -4,14 +4,10 @@ package watcher
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -20,112 +16,8 @@ import (
 	"github.com/appsync-project/appsync/internal/scanner"
 )
 
-type EventKind string
-
-const (
-	EventDownloadDetected  EventKind = "download_detected"
-	EventPortableExtracted EventKind = "portable_extracted"
-	EventRegistryInstalled EventKind = "registry_installed"
-	EventManualEnrolled    EventKind = "manual_enrolled"
-	EventCloudLinkCaptured EventKind = "cloud_link_captured"
-)
-
-type CapturedEvent struct {
-	ID            string    `json:"id"`
-	Timestamp     string    `json:"timestamp"`
-	Kind          EventKind `json:"kind"`
-	AppName       string    `json:"appName"`
-	FileName      string    `json:"fileName,omitempty"`
-	DisplayPath   string    `json:"displayPath,omitempty"`
-	RawPath       string    `json:"rawPath,omitempty"`
-	SourceURL     string    `json:"sourceUrl,omitempty"`
-	ShareCode     string    `json:"shareCode,omitempty"`
-	SourceDomain  string    `json:"sourceDomain,omitempty"`
-	LinkedArchive string    `json:"linkedArchive,omitempty"`
-	Status        string    `json:"status"`
-}
-
-type WatcherStatus struct {
-	Running             bool            `json:"running"`
-	DownloadsDir        string          `json:"downloadsDir"`
-	ExtraDownloadDirs   []string        `json:"extraDownloadDirs"`
-	PortableDirs        []string        `json:"portableDirs"`
-	EnableCloudLinkClip bool            `json:"enableCloudLinkClip"`
-	StartedAt           string          `json:"startedAt,omitempty"`
-	LastCheckAt         string          `json:"lastCheckAt,omitempty"`
-	TotalCaptured       int             `json:"totalCaptured"`
-	RecentEvents        []CapturedEvent `json:"recentEvents"`
-}
-
-type CloudShareLink struct {
-	Provider   string    `json:"provider"`
-	URL        string    `json:"url"`
-	ShareCode  string    `json:"shareCode"`
-	CapturedAt time.Time `json:"capturedAt"`
-}
-
-type ManualEnrollRecord struct {
-	Entry model.AppEntry       `json:"entry"`
-	Meta  scanner.LocalAppMeta `json:"meta"`
-}
-
-type InspectExeResult struct {
-	RawExePath    string           `json:"rawExePath"`
-	DisplayPath   string           `json:"displayPath"`
-	SuggestedName string           `json:"suggestedName"`
-	Version       string           `json:"version"`
-	Publisher     string           `json:"publisher"`
-	Signer        string           `json:"signer"`
-	ExactSignals  []string         `json:"exactSignals"`
-	Source        model.SourceInfo `json:"source"`
-	AlreadyKnown  bool             `json:"alreadyKnown"`
-}
-
 var macDownloadExts = map[string]bool{
 	".dmg": true, ".pkg": true, ".zip": true, ".app": true,
-}
-
-var cloudURLPatterns = []struct {
-	provider string
-	re       *regexp.Regexp
-}{
-	{"baidu", regexp.MustCompile(`https?://pan\.baidu\.com/s/[A-Za-z0-9_\-]+(?:\?[^\s"'<>]*)?`)},
-	{"quark", regexp.MustCompile(`https?://pan\.quark\.cn/s/[A-Za-z0-9_\-]+(?:\?[^\s"'<>]*)?`)},
-	{"123pan", regexp.MustCompile(`https?://(?:www\.)?(?:123pan|123684|123865|123912)\.(?:com|cn)/s/[A-Za-z0-9_\-]+(?:\?[^\s"'<>]*)?`)},
-	{"alipan", regexp.MustCompile(`https?://(?:www\.)?(?:alipan|aliyundrive)\.com/s/[A-Za-z0-9_\-]+(?:\?[^\s"'<>]*)?`)},
-	{"lanzou", regexp.MustCompile(`https?://[a-z0-9\-]*lanzou[a-z0-9]*\.com/[A-Za-z0-9_\-]+(?:\?[^\s"'<>]*)?`)},
-	{"xunlei", regexp.MustCompile(`https?://pan\.xunlei\.com/s/[A-Za-z0-9_\-]+(?:\?[^\s"'<>]*)?`)},
-}
-
-var (
-	pwdInQueryRe = regexp.MustCompile(`(?i)[?&](?:pwd|code|pass|password)=([A-Za-z0-9]{4,8})`)
-	pwdInTextRe  = regexp.MustCompile(`(?i)(?:提取码|密码|访问码|分享码|提取密码|pwd|code)\s*[:：=]?\s*([A-Za-z0-9]{4,8})`)
-)
-
-func ParseCloudShareFromText(text string) *CloudShareLink {
-	text = strings.TrimSpace(text)
-	if text == "" || len(text) > 2000 {
-		return nil
-	}
-	for _, pat := range cloudURLPatterns {
-		m := pat.re.FindString(text)
-		if m == "" {
-			continue
-		}
-		code := ""
-		if qm := pwdInQueryRe.FindStringSubmatch(m); len(qm) >= 2 {
-			code = qm[1]
-		} else if tm := pwdInTextRe.FindStringSubmatch(text); len(tm) >= 2 {
-			code = tm[1]
-		}
-		return &CloudShareLink{
-			Provider:   pat.provider,
-			URL:        strings.TrimRight(m, ".,;)]}'\""),
-			ShareCode:  code,
-			CapturedAt: time.Now(),
-		}
-	}
-	return nil
 }
 
 type Engine struct {
@@ -141,7 +33,9 @@ type Engine struct {
 	lastCheckAt         string
 	events              []CapturedEvent
 	seenDownloads       map[string]bool
-	seenApps            map[string]bool
+	readOnly            bool
+	storageError        string
+	revision            uint64
 	lastClipURL         string
 }
 
@@ -151,7 +45,6 @@ func NewEngine(dataDir string) *Engine {
 		eventsFile:    filepath.Join(dataDir, "captured-events.json"),
 		downloadsDir:  filepath.Join(home, "Downloads"),
 		seenDownloads: make(map[string]bool),
-		seenApps:      make(map[string]bool),
 	}
 	e.loadEvents()
 	return e
@@ -210,181 +103,90 @@ func (e *Engine) UpdateOptions(portableDirs, extraDownloadDirs []string, enableC
 	e.portableDirs = append([]string(nil), portableDirs...)
 	e.extraDownloadDirs = append([]string(nil), extraDownloadDirs...)
 	e.enableCloudLinkClip = enableCloudClip
-}
-
-func (e *Engine) statusLocked() WatcherStatus {
-	cp := make([]CapturedEvent, len(e.events))
-	copy(cp, e.events)
-	return WatcherStatus{
-		Running:             e.running,
-		DownloadsDir:        e.downloadsDir,
-		ExtraDownloadDirs:   append([]string(nil), e.extraDownloadDirs...),
-		PortableDirs:        append([]string(nil), e.portableDirs...),
-		EnableCloudLinkClip: e.enableCloudLinkClip,
-		StartedAt:           e.startedAt,
-		LastCheckAt:         e.lastCheckAt,
-		TotalCaptured:       len(e.events),
-		RecentEvents:        cp,
+	e.revision++
+	if e.running {
+		e.snapshotBaselineLocked()
 	}
 }
 
 func (e *Engine) snapshotBaselineLocked() {
-	for _, dir := range append([]string{e.downloadsDir}, e.extraDownloadDirs...) {
-		entries, _ := os.ReadDir(dir)
-		for _, it := range entries {
-			e.seenDownloads[filepath.Join(dir, it.Name())] = true
+	e.seenDownloads = macDownloadPaths(append([]string{e.downloadsDir}, e.extraDownloadDirs...), nil, nil)
+}
+
+func macDownloadPaths(dirs []string, old map[string]bool, onNew func(string)) map[string]bool {
+	next := make(map[string]bool)
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
 		}
-	}
-	for _, dir := range []string{"/Applications", filepath.Join(filepath.Dir(e.downloadsDir), "Applications")} {
-		entries, _ := os.ReadDir(dir)
-		for _, it := range entries {
-			if strings.HasSuffix(strings.ToLower(it.Name()), ".app") {
-				e.seenApps[filepath.Join(dir, it.Name())] = true
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			for key := range old {
+				if filepath.Dir(key) == filepath.Clean(dir) {
+					next[key] = true
+				}
 			}
+			continue
+		}
+		for _, entry := range entries {
+			if !macDownloadExts[strings.ToLower(filepath.Ext(entry.Name()))] {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			if !old[path] && !next[path] && onNew != nil {
+				onNew(path)
+			}
+			next[path] = true
 		}
 	}
+	return next
 }
 
 func (e *Engine) pollOnce(ctx context.Context) {
-	e.mu.Lock()
-	dlDirs := append([]string{e.downloadsDir}, e.extraDownloadDirs...)
-	clipOn := e.enableCloudLinkClip
-	e.lastCheckAt = model.NowRFC3339()
-	e.mu.Unlock()
-
-	if clipOn {
-		if out, err := exec.CommandContext(ctx, "pbpaste").Output(); err == nil {
-			if link := ParseCloudShareFromText(string(out)); link != nil {
-				e.mu.Lock()
-				isNew := link.URL != e.lastClipURL
-				if isNew {
-					e.lastClipURL = link.URL
-				}
-				e.mu.Unlock()
-				if isNew {
-					e.RecordEvent(CapturedEvent{
-						Kind:         EventCloudLinkCaptured,
-						AppName:      "网盘分享链接",
-						SourceURL:    link.URL,
-						ShareCode:    link.ShareCode,
-						SourceDomain: link.Provider,
-						Status:       "new",
-					})
-				}
-			}
-		}
-	}
-
-	for _, dir := range dlDirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, it := range entries {
-			full := filepath.Join(dir, it.Name())
-			ext := strings.ToLower(filepath.Ext(it.Name()))
-			if !macDownloadExts[ext] {
-				continue
-			}
-			e.mu.Lock()
-			seen := e.seenDownloads[full]
-			if !seen {
-				e.seenDownloads[full] = true
-			}
-			e.mu.Unlock()
-			if seen {
-				continue
-			}
-			srcURL := readWhereFrom(ctx, full)
-			domain := ""
-			if u, err := url.Parse(srcURL); err == nil {
-				domain = u.Host
-			}
-			e.RecordEvent(CapturedEvent{
-				Kind:         EventDownloadDetected,
-				AppName:      strings.TrimSuffix(it.Name(), filepath.Ext(it.Name())),
-				FileName:     it.Name(),
-				DisplayPath:  scanner.SanitizePath(full),
-				RawPath:      full,
-				SourceURL:    srcURL,
-				SourceDomain: domain,
-				Status:       "new",
-			})
-		}
-	}
-}
-
-func (e *Engine) RecordEvent(ev CapturedEvent) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if ev.ID == "" {
-		ev.ID = fmt.Sprintf("ev-%d", time.Now().UnixNano())
-	}
-	if ev.Timestamp == "" {
-		ev.Timestamp = model.NowRFC3339()
-	}
-	if ev.Status == "" {
-		ev.Status = "new"
-	}
-	e.events = append([]CapturedEvent{ev}, e.events...)
-	if len(e.events) > 80 {
-		e.events = e.events[:80]
-	}
-	e.saveEventsLocked()
-}
-
-func (e *Engine) DismissEvent(id string) WatcherStatus {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for i := range e.events {
-		if e.events[i].ID == id {
-			e.events = append(e.events[:i], e.events[i+1:]...)
-			break
-		}
-	}
-	e.saveEventsLocked()
-	return e.statusLocked()
-}
-
-func (e *Engine) MarkEventEnrolled(id string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for i := range e.events {
-		if e.events[i].ID == id {
-			e.events[i].Status = "enrolled"
-			break
-		}
-	}
-	e.saveEventsLocked()
-}
-
-func (e *Engine) FindCapturedSourceForApp(appName, rawDir string) (string, string) {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	lowName := strings.ToLower(strings.TrimSpace(appName))
-	for _, ev := range e.events {
-		if ev.Status == "dismissed" || ev.Kind == EventCloudLinkCaptured || ev.SourceURL == "" || ev.ShareCode != "" || ParseCloudShareFromText(ev.SourceURL) != nil {
-			continue
-		}
-		if lowName != "" && strings.EqualFold(strings.TrimSpace(ev.AppName), lowName) {
-			return ev.SourceURL, ev.ShareCode
-		}
-	}
-	return "", ""
-}
-
-func (e *Engine) loadEvents() {
-	raw, err := os.ReadFile(e.eventsFile)
-	if err != nil {
+	if !e.running || ctx.Err() != nil {
+		e.mu.RUnlock()
 		return
 	}
-	_ = json.Unmarshal(raw, &e.events)
-}
+	dirs := append([]string{e.downloadsDir}, e.extraDownloadDirs...)
+	rev, clip, previous := e.revision, e.enableCloudLinkClip, e.seenDownloads
+	e.mu.RUnlock()
 
-func (e *Engine) saveEventsLocked() {
-	_ = os.MkdirAll(filepath.Dir(e.eventsFile), 0o755)
-	if data, err := json.MarshalIndent(e.events, "", "  "); err == nil {
-		_ = os.WriteFile(e.eventsFile, data, 0o600)
+	var events []CapturedEvent
+	var link *CloudShareLink
+	if clip {
+		child, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if out, err := exec.CommandContext(child, "pbpaste").Output(); err == nil {
+			link = ParseCloudShareFromText(string(out))
+		}
+		cancel()
+	}
+	next := macDownloadPaths(dirs, previous, func(path string) {
+		name := filepath.Base(path)
+		if ctx.Err() != nil {
+			return
+		}
+		events = append(events, CapturedEvent{Kind: EventDownloadDetected,
+			AppName: strings.TrimSuffix(name, filepath.Ext(name)), FileName: name,
+			DisplayPath: scanner.SanitizePath(path), SourceURL: readWhereFrom(ctx, path)})
+	})
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.running || ctx.Err() != nil || rev != e.revision {
+		return
+	}
+	e.seenDownloads = next
+	e.lastCheckAt = model.NowRFC3339()
+	if link != nil && link.URL != e.lastClipURL {
+		e.lastClipURL = link.URL
+		events = append(events, CapturedEvent{Kind: EventCloudLinkCaptured,
+			AppName: "网盘分享链接", SourceURL: link.URL, ShareCode: link.ShareCode})
+	}
+	for _, ev := range events {
+		e.recordLocked(ev)
+	}
+	if len(events) > 0 {
+		e.saveEventsLocked()
 	}
 }
 
@@ -401,65 +203,7 @@ func PickExeDialog(ctx context.Context) (string, error) {
 }
 
 func InspectExeForEnroll(ctx context.Context, appPath string) (*InspectExeResult, error) {
-	appPath = strings.TrimRight(strings.TrimSpace(appPath), "/")
-	if appPath == "" {
-		return nil, errors.New("未选择应用程序")
-	}
-	if _, err := os.Stat(appPath); err != nil {
-		return nil, err
-	}
-	name := strings.TrimSuffix(filepath.Base(appPath), ".app")
-	src := model.SourceInfo{Kind: "unknown"}
-	var signals []string
-	if u := readWhereFrom(ctx, appPath); u != "" {
-		signals = append(signals, "mac_wherefrom")
-		src.Kind = "official_web"
-		src.DownloadPageURL = u
-		src.Confidence = 0.85
-		src.ResolvedBy = "mac_wherefrom"
-	}
-	return &InspectExeResult{
-		RawExePath:    appPath,
-		DisplayPath:   scanner.SanitizePath(appPath),
-		SuggestedName: name,
-		ExactSignals:  signals,
-		Source:        src,
-	}, nil
-}
-
-func BuildManualRecord(insp *InspectExeResult, customName string) ManualEnrollRecord {
-	name := strings.TrimSpace(customName)
-	if name == "" {
-		name = insp.SuggestedName
-	}
-	now := model.NowRFC3339()
-	appID := "mac.manual." + strings.ToLower(strings.ReplaceAll(name, " ", ""))
-	entry := model.AppEntry{
-		AppID:           appID,
-		DisplayName:     name,
-		Version:         insp.Version,
-		Publisher:       insp.Publisher,
-		InstallKind:     model.InstallKindPortable,
-		DiscoverySource: "manual_enrolled",
-		ActuallyUsed:    true,
-		InstallPath:     scanner.SanitizePath(insp.RawExePath),
-		ExeName:         filepath.Base(insp.RawExePath),
-		PedigreeTier:    model.Tier2Clues,
-		SourceStatus:    model.SourceNeedsAI,
-		ExactSignals:    insp.ExactSignals,
-		Source:          insp.Source,
-		UserState:       model.StateTracked,
-		LastSeenAt:      now,
-	}
-	meta := scanner.LocalAppMeta{
-		AppID:         appID,
-		DisplayName:   name,
-		Publisher:     insp.Publisher,
-		InstallKind:   model.InstallKindPortable,
-		RawInstallDir: insp.RawExePath,
-		RawExePath:    insp.RawExePath,
-	}
-	return ManualEnrollRecord{Entry: entry, Meta: meta}
+	return inspectEntry(ctx, strings.TrimRight(strings.TrimSpace(appPath), "/"))
 }
 
 func IsContextMenuInstalled() bool { return false }

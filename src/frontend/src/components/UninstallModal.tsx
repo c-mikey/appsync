@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { Browser } from "@wailsio/runtime";
 import {
   AlertTriangle,
   CheckCircle2,
   Database,
+  ExternalLink,
   FileCode2,
   Folder,
   Link2,
@@ -13,21 +15,26 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { Sheet } from "./Sheet";
+import { afterUninstaller, productTitle } from "../workflow";
 import type {
   AppEntry,
   CleanResult,
   LeftoverItem,
   LeftoverScanResult,
+  ScanResult,
   UninstallPlan,
 } from "../types";
 
 interface Props {
   app: AppEntry;
+  onRefresh: () => Promise<ScanResult>;
+  isMac: boolean;
   onClose: () => void;
-  onCompleted: (summaryText: string) => void;
+  onCompleted: (summaryText: string, incomplete?: boolean) => void;
 }
 
-type Stage = "loading" | "plan" | "uninstalling" | "scanning" | "review_error" | "leftovers" | "cleaning" | "done";
+type Stage = "loading" | "plan" | "uninstalling" | "scanning" | "review_error" | "restart" | "leftovers" | "cleaning" | "done";
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "—";
@@ -37,7 +44,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function UninstallModal({ app, onClose, onCompleted }: Props) {
+export function UninstallModal({ app, isMac, onRefresh, onClose, onCompleted }: Props) {
   const [stage, setStage] = useState<Stage>("loading");
   const [plan, setPlan] = useState<UninstallPlan | null>(null);
   const [statusNote, setStatusNote] = useState<string>("");
@@ -45,6 +52,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
   const [scanResult, setScanResult] = useState<LeftoverScanResult | null>(null);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [cleanResult, setCleanResult] = useState<CleanResult | null>(null);
+  const [previouslyRemoved, setPreviouslyRemoved] = useState(0);
   const [reviewRefresh, setReviewRefresh] = useState(0);
   const storeOnly = plan?.recommendedFlow === "msix_only";
   const unavailable = plan?.recommendedFlow === "unavailable";
@@ -53,6 +61,11 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
   const portable = plan?.recommendedFlow === "portable_direct_scan";
   const macBundle = plan?.recommendedFlow === "standard_then_scan" && !plan.uninstallCmd;
   const cleanupIncomplete = (cleanResult?.failedCount ?? 0) > 0;
+  const removed = previouslyRemoved + (cleanResult?.deletedCount ?? 0);
+  const content = React.useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (content.current) content.current.scrollTop = 0;
+  }, [stage, errorMsg]);
 
   useEffect(() => {
     let active = true;
@@ -60,7 +73,19 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
       try {
         await Promise.resolve();
         if (!active) return;
-        if (reviewRefresh > 0) await api.scanLocalApps();
+        if (reviewRefresh > 0) {
+          const latest = await onRefresh();
+          if (!active) return;
+          if (!latest.manifest.apps.some(entry => entry.appId === app.appId)) {
+            setPlan({
+              appId: app.appId, displayName: app.displayName, installKind: app.installKind,
+              recommendedFlow: "unavailable", hasUninstaller: false,
+              unavailableReason: "最新清单中没有找到原来的应用。AppSync 没有执行卸载或清理。",
+            });
+            setStage("plan");
+            return;
+          }
+        }
         if (!active) return;
         const p = await api.getUninstallPlan(app.appId);
         if (!active) return;
@@ -93,6 +118,11 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
     try {
       const res = await api.scanAppLeftovers(app.appId, confirmationId);
       setScanResult(res);
+      if (cleanResult) {
+        setPreviouslyRemoved(removed);
+        setCleanResult(null);
+      }
+      if (stage === "review_error" && !portable) setStatusNote("已复核卸载状态。请核对下方清理项目。");
       const init: Record<string, boolean> = {};
       res.items.forEach((it) => {
         init[it.id] = it.preSelected;
@@ -101,7 +131,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
       setStage("leftovers");
     } catch (e: unknown) {
       setErrorMsg(`无法扫描待清理项目：${String(e)}`);
-      setStage(portable ? "plan" : "review_error");
+      setStage(portable && confirmationId ? "plan" : "review_error");
     }
   }
 
@@ -113,12 +143,18 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
     setStage("uninstalling");
     try {
       const res = await api.runStandardUninstall(app.appId, confirmationId);
-      if (!res.success || res.skipped) {
+      const next = afterUninstaller(res, storeOnly);
+      if (next === "review_error" || next === "restart") {
+        setStatusNote(res.message || "卸载结果暂未确认");
+        setStage(next);
+        return;
+      }
+      if (next === "plan") {
         setErrorMsg(res.message || "卸载未完成");
         setStage("plan");
         return;
       }
-      if (storeOnly) {
+      if (next === "finished") {
         onCompleted(res.message || `已卸载 ${app.displayName}`);
         return;
       }
@@ -141,7 +177,8 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
       setStage("done");
     } catch (e: unknown) {
       setErrorMsg(`无法清理所选项目：${String(e)}`);
-      setStage("leftovers");
+      setSelected({});
+      setStage("review_error");
     }
   }
 
@@ -155,23 +192,17 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
     [chosenItems]
   );
 
-  const dialog = React.useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
-    return () => el.close();
-  }, []);
   const inProgress = ["uninstalling","scanning","cleaning"].includes(stage);
   const dismiss = () => {
     if (inProgress) return;
-    if (stage === "done") onCompleted(`已清理 ${cleanResult?.deletedCount ?? 0} 项，${cleanResult?.failedCount ?? 0} 项未完成`);
+    if (stage === "done") onCompleted(`${app.displayName} 已清理 ${removed} 项${cleanupIncomplete ? "，" + cleanResult?.failedCount + " 项未完成" : ""}`, cleanupIncomplete);
+    else if (stage === "restart" || stage === "review_error") onCompleted(stage === "restart" ? "需要重启 Windows 后再确认卸载结果" : "未完成复核，已停止清理", true);
+    else if (removed > 0) onCompleted(`已清理 ${removed} 项，未再清理其他项目`);
     else if (statusNote) onCompleted(statusNote);
     else onClose();
   };
   return (
-    <dialog ref={dialog} className="m-auto w-[min(92vw,672px)] rounded-[22px] bg-transparent p-0 backdrop:bg-black/35 backdrop:backdrop-blur-md"
-      aria-labelledby="uninstall-title" style={{color:"var(--ink-primary)", boxShadow: "var(--shadow-float)"}}
-      onCancel={event => { event.preventDefault(); dismiss(); }}>
+    <Sheet label={"卸载与清理 " + app.displayName} width={672} onClose={dismiss} busy={inProgress}>
       <div
         className="apple-glass animate-quicklook flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-[22px]"
         style={{ background: "var(--bg-surface)" }}
@@ -181,16 +212,16 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
           className="flex items-center justify-between border-b px-6 py-4"
           style={{ borderColor: "var(--border-hairline)" }}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <div
               className="flex h-9 w-9 items-center justify-center rounded-xl"
               style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
             >
               <Trash2 className="h-4 w-4" />
             </div>
-            <div>
-              <h3 id="uninstall-title" className="text-[15px] font-semibold" style={{ color: "var(--ink-primary)" }}>
-                {canScanLeftovers ? "深度卸载与清理" : "卸载应用"} · {plan?.displayName || app.displayName}
+            <div className="min-w-0">
+              <h3 id="uninstall-title" className="truncate text-[15px] font-semibold" title={plan?.displayName || app.displayName}>
+                {canScanLeftovers ? "卸载与清理" : "卸载应用"} · {productTitle(plan?.displayName || app.displayName, plan?.version || app.version)}
               </h3>
               {canScanLeftovers && (
                 <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
@@ -212,7 +243,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
         </div>
 
         {/* 内容区 */}
-        <div className="flex-1 overflow-auto p-6">
+        <div ref={content} className="min-h-0 flex-1 overflow-auto p-6" aria-live="polite">
           {errorMsg && (
             <div
               className="mb-4 flex items-start gap-2 rounded-xl border p-3 text-xs"
@@ -223,7 +254,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
               }}
             >
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{errorMsg}</span>
+              <span role="alert">{errorMsg}</span>
             </div>
           )}
 
@@ -238,6 +269,12 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
 
           {stage === "plan" && plan && (
             <div className="space-y-4">
+              {plan.quietUninstaller && (
+                <p role="status" className="flex items-start gap-2 rounded-xl bg-[var(--warn-soft)] px-3.5 py-3 text-xs leading-relaxed text-[var(--ink-primary)]">
+                  <AlertTriangle size={16} className="shrink-0 text-[var(--warn)]" />
+                  此软件的卸载命令可能跳过确认窗口。请先保存工作并退出软件，确认后将直接开始卸载。
+                </p>
+              )}
               <div
                 className="rounded-2xl border p-4 text-xs"
                 style={{
@@ -248,29 +285,27 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                      软件形态
+                      安装方式
                     </span>
                     <div className="mt-0.5 font-medium" style={{ color: "var(--ink-primary)" }}>
                       {plan.installKind === "installer"
                         ? plan.installScope === "user"
                           ? "当前用户安装"
-                          : plan.installScope === "machine" ? "全机安装" : "安装版"
+                          : plan.installScope === "machine" ? "所有用户安装" : "安装版"
                         : plan.installKind === "msix"
-                        ? (macBundle ? "App Store 应用" : "Windows 打包应用")
+                        ? (isMac ? "App Store 应用" : "Windows 打包应用")
                         : plan.installKind === "pkg_manager"
                         ? "包管理器安装"
-                        : unavailable
-                        ? "安装方式未确认"
-                        : "应用程序 / 便携版"}
+                        : plan.installKind === "portable" ? "便携版" : "安装方式未确认"}
                     </div>
                   </div>
-                  {!unavailable && (
+                  {(!unavailable || plan.installDir) && (
                     <div>
                       <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                        {storeOnly ? "包家庭标识" : "安装目录"}
+                        {storeOnly ? "应用包标识" : "安装目录"}
                       </span>
                       <div
-                        className="mt-0.5 truncate font-mono text-[11px]"
+                        className="mt-0.5 select-text break-all text-xs"
                         style={{ color: "var(--ink-secondary)" }}
                         title={storeOnly ? plan.msixFamily : plan.installDir}
                       >
@@ -286,20 +321,18 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                   )}
                 </div>
                 {plan.uninstallCmd && (
-                  <div
+                  <details
                     className="mt-3 border-t pt-2.5"
                     style={{ borderColor: "var(--border-hairline)" }}
                   >
-                    <span className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                      官方卸载命令
-                    </span>
+                    <summary className="cursor-pointer py-1 text-xs text-[var(--ink-secondary)]">查看将执行的卸载命令</summary>
                     <div
-                      className="mt-1 break-all rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
+                      className="mt-1 select-text break-all rounded-lg px-2.5 py-1.5 font-mono text-[11px]"
                       style={{ background: "var(--bg-surface)", color: "var(--ink-secondary)" }}
                     >
                       {plan.uninstallCmd}
                     </div>
-                  </div>
+                  </details>
                 )}
               </div>
 
@@ -320,16 +353,11 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                     className="mt-1.5 list-disc space-y-1 pl-5 text-[11px]"
                     style={{ color: "var(--ink-secondary)" }}
                   >
-                    <li>文件将移入回收站或废纸篓。请保留仍需使用的配置与文档。</li>
+                    <li>{macBundle ? "应用将移入废纸篓。" : portable ? "勾选并确认后，整个软件目录将移入回收站。" : "卸载程序可能会移除软件数据。之后只会将你勾选的残留文件移入回收站。"}请保留仍需使用的配置与文档。</li>
                     {!portable && !macBundle && <li>清理 Windows 注册表前会导出并检查备份，备份未通过时保留原项。</li>}
                     {portable && <li>便携软件可能把配置保存在程序旁边。请先退出软件，再核对目录内容。</li>}
                   </ul>
                 </div>
-              )}
-              {plan.quietUninstaller && (
-                <p className="text-xs" style={{ color: "var(--warn)" }}>
-                  软件仅登记了静默卸载命令。点击后将直接执行，软件可能不会弹出卸载窗口。
-                </p>
               )}
               {storeOnly && (
                 <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
@@ -337,12 +365,28 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                 </p>
               )}
               {unavailable && (
-                <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-                  {plan.installKind === "pkg_manager"
+                <div className="space-y-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                  <p>{plan.unavailableReason || (plan.installKind === "pkg_manager"
                     ? "请在安装此应用的包管理器中卸载。"
-                    : "此应用目前没有可确认的独立卸载方式。"}
-                </p>
+                    : "此应用目前没有可确认的独立卸载方式。")}</p>
+                  {plan.canOpenInstalledApps && !isMac && (
+                    <button type="button" className="apple-press inline-flex items-center gap-1.5 py-1 font-medium text-[var(--accent)]"
+                      onClick={() => void Browser.OpenURL("ms-settings:appsfeatures").catch(() => setErrorMsg("无法打开 Windows 设置。请手动打开「设置」→「应用」→「已安装的应用」。"))}>
+                      在 Windows 设置中查看已安装的应用 <ExternalLink size={13} />
+                    </button>
+                  )}
+                </div>
               )}
+            </div>
+          )}
+
+          {(stage === "restart" || stage === "review_error") && (
+            <div className="space-y-2 text-xs leading-relaxed">
+              <h3 className="text-sm font-semibold">{stage === "restart" ? "需要重启 Windows" : "先确认软件状态，再清理"}</h3>
+              {statusNote && <p>{statusNote}</p>}
+              <p className="text-[var(--ink-secondary)]">{stage === "restart"
+                ? "AppSync 不会替你重启或继续清理。重启后请刷新本机软件。"
+                : "重新核对只会检查当前状态并生成新的清理清单，不会再次运行卸载程序或自动删除文件。"}</p>
             </div>
           )}
 
@@ -359,7 +403,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                   ? "移入后会复核原应用位置。"
                   : plan?.quietUninstaller
                   ? "卸载程序退出后会复核软件状态。"
-                  : "请在软件卸载窗口中完成操作。退出后会复核软件状态。"}
+                  : "如有卸载窗口，请按提示完成。程序退出后会复核软件状态。"}
               </p>
             </div>
           )}
@@ -456,7 +500,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                         onChange={(e) =>
                           setSelected((prev) => ({ ...prev, [it.id]: e.target.checked }))
                         }
-                        className="mt-1 accent-[#FF3B30]"
+                        className="mt-1 accent-[var(--danger-fill)]"
                       />
                       <div className="mt-0.5">
                         <LeftoverIcon kind={it.kind} />
@@ -464,12 +508,12 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span
-                            className="truncate font-mono text-xs"
+                            className="min-w-0 select-text break-all text-xs"
                             style={{ color: "var(--ink-primary)" }}
                             title={it.path}
                           >
                             {it.path}
-                            {it.valueName ? ` -> [${it.valueName}]` : ""}
+                            {it.valueName ? " · " + it.valueName : ""}
                           </span>
                           <span
                             className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
@@ -524,13 +568,13 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                 )}
                 <div className="text-xs">
                   <div className="text-sm font-semibold" style={{ color: cleanupIncomplete ? "var(--warn)" : "var(--ok)" }}>
-                    已清理 {cleanResult.deletedCount} 项
+                    本次已清理 {cleanResult.deletedCount} 项
                     {cleanupIncomplete ? `，${cleanResult.failedCount} 项未完成` : ""}
                     {cleanResult.freedBytes > 0 ? `，已移动约 ${formatBytes(cleanResult.freedBytes)} 的文件` : ""}
                   </div>
                   {cleanResult.regBackupDir && (
                     <div
-                      className="mt-1 flex items-center gap-1"
+                      className="mt-1 flex select-text items-center gap-1 break-all"
                       style={{ color: "var(--ink-secondary)" }}
                     >
                       <RotateCcw className="h-3 w-3" />
@@ -554,11 +598,11 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                     style={{ borderColor: "var(--border-hairline)" }}
                   >
                     <span
-                      className="truncate font-mono"
+                      className="select-text break-all"
                       style={{ color: "var(--ink-primary)" }}
                       title={d.path}
                     >
-                      {d.path}
+                      {d.path}{d.valueName && " · " + d.valueName}
                     </span>
                     <span
                       className="break-words font-medium"
@@ -594,11 +638,11 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                 >
                   {unavailable ? "关闭" : "取消"}
                 </button>
-                {!unavailable && (portable || plan.hasUninstaller) && !plan.confirmationId && (
+                {(portable || plan.hasUninstaller || plan.canOpenInstalledApps) && !plan.confirmationId && (
                   <button
                     onClick={refreshReview}
                     className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white"
-                    style={{ background: "var(--accent)" }}
+                    style={{ background: "var(--accent-fill)" }}
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     重新核对卸载方案
@@ -608,7 +652,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                   <button
                     onClick={() => scanCleanup(undefined, plan.confirmationId)}
                     className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white"
-                    style={{ background: "var(--danger)" }}
+                    style={{ background: "var(--danger-fill)" }}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     核对便携软件目录
@@ -618,28 +662,29 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                   <button
                     onClick={handleStartStandardUninstall}
                     className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white"
-                    style={{ background: "var(--danger)" }}
+                    style={{ background: "var(--danger-fill)" }}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    {storeOnly ? "卸载应用" : macBundle ? "移入废纸篓" : plan.quietUninstaller ? "执行静默卸载" : "启动标准卸载"}
+                    {storeOnly ? "卸载应用" : macBundle ? "移入废纸篓" : plan.quietUninstaller ? "确认直接卸载" : "启动标准卸载"}
                   </button>
                 )}
               </div>
           )}
 
           {stage === "plan" && !plan && (
-            <button onClick={refreshReview} className="apple-press ml-auto rounded-full px-4 py-1.5 text-xs font-semibold text-white" style={{ background: "var(--accent)" }}>
+            <button onClick={refreshReview} className="apple-press ml-auto rounded-full px-4 py-1.5 text-xs font-semibold text-white" style={{ background: "var(--accent-fill)" }}>
               重新核对卸载方案
             </button>
           )}
 
+          {stage === "restart" && <button className="apple-press ml-auto px-4 py-1.5 text-xs font-semibold" onClick={dismiss}>关闭</button>}
           {stage === "review_error" && (
             <div className="ml-auto flex items-center gap-3">
-              <button onClick={() => onCompleted(statusNote)} className="px-3 py-1.5 text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-                刷新软件清单
+              <button onClick={dismiss} className="px-3 py-1.5 text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                暂不清理
               </button>
-              <button onClick={() => scanCleanup(statusNote)} className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold text-white" style={{ background: "var(--accent)" }}>
-                重新扫描
+              <button onClick={() => scanCleanup(statusNote)} className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold text-white" style={{ background: "var(--accent-fill)" }}>
+                重新核对
               </button>
             </div>
           )}
@@ -650,17 +695,8 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                 已勾选 {chosenItems.length} 项{chosenSize > 0 ? `（约 ${formatBytes(chosenSize)}）` : ""}
               </span>
               <div className="flex gap-2">
-                {errorMsg && (
-                  <button
-                    onClick={() => scanCleanup(statusNote)}
-                    className="px-2 text-xs font-medium"
-                    style={{ color: "var(--accent)" }}
-                  >
-                    重新扫描
-                  </button>
-                )}
                 <button
-                  onClick={() => onCompleted(`已更新 ${app.displayName} 状态`)}
+                  onClick={() => onCompleted(removed ? "已清理 " + removed + " 项" : statusNote || "未清理任何项目")}
                   className="apple-press rounded-full border px-4 py-1.5 text-xs font-medium"
                   style={{
                     borderColor: "var(--border-strong)",
@@ -675,7 +711,7 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
                     onClick={handleCleanSelected}
                     disabled={chosenItems.length === 0}
                     className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
-                    style={{ background: "var(--danger)" }}
+                    style={{ background: "var(--danger-fill)" }}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     清理所选项目 ({chosenItems.length})
@@ -687,25 +723,20 @@ export function UninstallModal({ app, onClose, onCompleted }: Props) {
 
           {stage === "done" && (
             <>
-              <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
-                请核对上方每一项的操作结果
-              </span>
-              <button
-                onClick={() =>
-                  onCompleted(
-                    `${app.displayName} 已清理 ${cleanResult?.deletedCount ?? 0} 项${cleanupIncomplete ? `，${cleanResult?.failedCount} 项未完成` : ""}`
-                  )
-                }
-                className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold text-white"
-                style={{ background: "var(--ok)" }}
-              >
-                完成并刷新软件清单
-              </button>
+              <span className="text-xs text-[var(--ink-secondary)]">{cleanupIncomplete ? "未完成的项目需要重新核对" : "已清理 " + removed + " 项"}</span>
+              <div className="flex items-center gap-2">
+                <button onClick={dismiss} className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold"
+                  style={cleanupIncomplete ? undefined : { background: "var(--accent-fill)", color: "white" }}>
+                  {cleanupIncomplete ? "关闭并刷新" : "完成并刷新软件清单"}
+                </button>
+                {cleanupIncomplete && <button className="apple-press rounded-full bg-[var(--accent-fill)] px-4 py-1.5 text-xs font-semibold text-white"
+                  onClick={() => scanCleanup("请重新勾选需要清理的项目。")}>重新核对</button>}
+              </div>
             </>
           )}
         </div>
       </div>
-    </dialog>
+    </Sheet>
   );
 }
 

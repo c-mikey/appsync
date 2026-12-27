@@ -1,6 +1,104 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { previewRelease, installAction, canInstall, matchesMissing, installationOrigin, downloadSource, channelLabel, working, batchSummary, needsConsent, missingPriority, peerIconKey, sourceHint, selectedInstallItems, installReviewRequiresRefresh, verifiedInstalledApp } from "../src/workflow.ts";
+import {
+  afterUninstaller, batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRefresh, comparisonRequestAction, createShareStatusLoader, downloadSource,
+  includePairedDevice, inventoryCaption, matchesLocal, taskOutcome, installAction, installationOrigin, installReviewRequiresRefresh, matchesMissing, missingPriority, needsConsent,
+  packageScanNotice, peerIconKey, preserveComparisonFreshness, previewRelease, productTitle, readPreference, sameInstallBatch, savePreference, selectedInstallItems,
+  pairingCode, pairingPIN, retainSelections, retrySelection, settlingInstallBatch, sourceHint, verifiedInstalledApp, working, softwareUpdateSummary, updateInventoryKey, readableVersion,
+} from "../src/workflow.ts";
+
+test("a successful pair exposes the device menu before its inventory finishes loading", () => {
+  const reply = { success: true, machineId: "b", machineName: "Office", appCount: 12, mode: "lan_direct" };
+  const original = [{ machineId: "a", isCurrent: true }];
+  const list = includePairedDevice(original, reply);
+  assert.equal(list.length, 2);
+  assert.equal(list[1].machineName, "Office");
+  assert.equal(list[1].appCount, 12);
+  assert.equal(list[1].refreshMode, undefined);
+  assert.equal(original.length, 1);
+  assert.equal(includePairedDevice(list, reply), list);
+  assert.equal(includePairedDevice(original, {...reply, success: false}), original);
+  assert.equal(includePairedDevice(original, {...reply, mode: "public_relay"})[1].refreshMode, "relay");
+});
+
+test("refresh only promises a remote scan when a direct route exists", () => {
+  assert.equal(comparisonRefresh("direct").live, true);
+  assert.equal(comparisonRefresh("direct").hint, "");
+  for (const mode of ["cloud", "relay", "incoming", "saved", undefined]) {
+    assert.equal(comparisonRefresh(mode).live, false);
+    assert.equal(comparisonRefresh(mode).label, "刷新本机");
+  }
+  assert.match(comparisonRefresh("relay").hint, /公网配对码/);
+  assert.match(comparisonRefresh("incoming").hint, /对方开启共享/);
+  assert.match(comparisonRefresh("cloud").hint, /同步云仓/);
+});
+
+test("package coverage distinguishes both sides and clears after recovery", () => {
+  assert.equal(packageScanNotice(false, false), "");
+  assert.match(packageScanNotice(true, false), /^本机.*不完整/);
+  assert.match(packageScanNotice(false, true), /^对方电脑.*不完整/);
+  assert.match(packageScanNotice(true, true), /^两台电脑.*不完整/);
+  const partial = {remoteMachineId:"test",remoteUpdatedAt:"now",remoteStoreScanIncomplete:true,freshness:"live"};
+  const complete = {...partial, remoteStoreScanIncomplete:false, freshness:"cached"};
+  assert.equal(preserveComparisonFreshness(complete, partial).remoteStoreScanIncomplete, false);
+});
+
+test("product labels show the recorded version once without losing an edition or architecture", () => {
+  assert.equal(productTitle("Antigravity 2.42.0", "2.42.0"), "Antigravity");
+  assert.equal(productTitle("WinRAR 4.10 (64 位)", "4.10.0"), "WinRAR (64 位)");
+  assert.equal(productTitle("CAD快速看图v6.5.3.105", "6.5.3.105"), "CAD快速看图");
+  assert.equal(productTitle("Python 3.15.1 (64-bit)", "3.15.1"), "Python (64-bit)");
+  assert.equal(productTitle("T3 Code (Beta) 0.1.18", "v0.1.18"), "T3 Code (Beta)");
+  for (const [name, version] of [["Adobe Photoshop 2025", "2025"], ["Dev1.2.3", "1.2.3"],
+    ["Editor 1.2", "1.2.1"], ["App 1.2 Beta", "1.2"], ["Editor 0.0.0", "0.0.0"], ["7-Zip 24.09", ""]]) {
+    assert.equal(productTitle(name, version), name);
+  }
+  assert.equal(matchesLocal({displayName: "Antigravity", version: "2.42.0"}, "2.42.0"), true);
+});
+
+test("software updates distinguish skipped packages, timeouts and actual checks", () => {
+  const empty = { checkedCount: 0, skippedLocked: 2, updatesFound: 0, results: {} };
+  assert.match(softwareUpdateSummary(empty).message, /没有可自动检查的软件.*跳过 2 款/);
+  const partial = { ...empty, checkedCount: 3, results: { first: {failed:true}, next: {}, last: {} } };
+  const summary = softwareUpdateSummary(partial);
+  assert.equal(summary.completed, 2);
+  assert.equal(summary.failures, 1);
+  assert.doesNotMatch(summary.message, /未发现新版|已是最新/);
+  assert.match(softwareUpdateSummary({ ...partial, updatesFound: 1 }).message, /有新版 1 款.*1 款检查失败/);
+  assert.match(softwareUpdateSummary({ ...partial, results: {} }).message, /已检查 3 款，未发现新版/);
+  assert.equal(readableVersion("0.0.0.0"), "版本未知");
+});
+
+test("a repeated inventory check ignores usage, invalidates changed update targets", () => {
+  const a = { appId: "a", displayName: "A", source: { githubRepo: "vendor/A" }, version: "1" };
+  const b = { appId: "b", displayName: "B", version: "3" };
+  const key = updateInventoryKey([a,b]);
+  assert.equal(key, updateInventoryKey([b, { ...a, lastSeenAt: "now", actuallyUsed: true }]));
+  for (const difference of [{source: {}}, {version:"2"}, {customLocked:true}, {locationUnavailable:true}, {installPath:"other"}]) {
+    assert.notEqual(key, updateInventoryKey([{...a,...difference},b]));
+  }
+});
+
+test("preference failures do not interrupt startup or a successful comparison", t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true, get() { throw new Error("storage blocked"); },
+  });
+  assert.equal(readPreference("appsync_theme"), null);
+  assert.doesNotThrow(() => savePreference("appsync_guide_seen", "1"));
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true, value: {
+      getItem: key => key === "appsync_remote" ? "old-pc" : null,
+      setItem() { throw new Error("quota exceeded"); },
+    },
+  });
+  assert.equal(readPreference("appsync_remote"), "old-pc");
+  assert.doesNotThrow(() => savePreference("appsync_remote", "new-pc"));
+});
 
 test("confirm makes the install method and preview consent explicit", () => {
   assert.equal(previewRelease({tag:"v0.3.11-platform-preview.1"}),true);
@@ -69,7 +167,84 @@ test("deployment navigation follows the verified local ID even with a different 
 });
 const app = {displayName: "Sip", source: {githubRepo: "joeseesun/sip", wingetId:"Test.Sip"}};
 const missing = {displayName: "Sip", status:"missing_on_local", remoteApp:app, installChannel:"github_release"};
+
+test("re-review is scoped to the same peer and the exact uncompleted items", () => {
+  const a = {...missing,appId:"a",remoteVersion:"0.5.6"};
+  const b = {...a,appId:"b"};
+  const c = {...a,appId:"c"};
+  const source = {machine:"peer",items:[a,b,c]};
+  const current = {remoteMachineId:"peer",items:[a,b,c]};
+  const batch = {tasks:[{appId:"a",status:"done"},{appId:"b",status:"cancelled"},{appId:"c",status:"failed"}]};
+  assert.deepEqual(retrySelection(batch,source,current),[b,c]);
+  for (const items of [[a,b], [a,b,b], [b,{...c,remoteVersion:"0.5.7"}],
+      [b,{...c,remoteApp:{...app,source:{githubRepo:"other/repo"}}}], [b,{...c,installTargetPath:"D:/other"}],
+      [b,{...c,installBlockedReason:"locked"}], [b,{...c,installChannel:"website"}]]) {
+    assert.deepEqual(retrySelection(batch,source,{ ...current, items }),[]);
+  }
+  assert.deepEqual(retrySelection(batch,source,{...current,remoteMachineId:"other"}),[]);
+  assert.deepEqual(retrySelection({...batch,running:true},source,current),[]);
+  assert.deepEqual(retrySelection({...batch,refreshError:"error"},source,current),[]);
+  assert.deepEqual(retrySelection({...batch,tasks:[...batch.tasks,{appId:"d",status:"unverified"}]},source,current),[]);
+  assert.deepEqual(retrySelection(batch,null,current),[]);
+});
+
+test("manual installation observations never count as verified deployment", () => {
+  for (const status of ["opened_store","opened_browser"]) {
+    const before = { tasks:[{appId:"remote",status}], succeeded:0, total:1 };
+    const task = { ...before.tasks[0],detectedAppId:"local",detectedVersion:"6.0" };
+    const after = { ...before, tasks:[task] };
+    assert.equal(sameInstallBatch(before,after),false);
+    assert.equal(taskOutcome(before),"manual");
+    assert.equal(taskOutcome(after),"detected");
+    assert.equal(batchSummary(after),"本机已识别 1");
+    assert.equal(verifiedInstalledApp(task,[{appId:"local"}]),undefined);
+    assert.equal(taskOutcome({...after,tasks:[{...task,status:"unverified"}]}),"review");
+  }
+});
 const older = {...missing, status:"outdated_local", localApp:app};
+
+test("refresh only retains the same actionable product and the same installation plan", () => {
+  const first = {...missing, appId:"sip", remoteVersion:"1.2", installTargetPath:"D:/Apps"};
+  const same = {...first, remoteApp:{...app,lastSeenAt:"2026-12-27"}};
+  const other = {...first, appId:"other"};
+  assert.deepEqual(retainSelections([first], [other, same]), [same]);
+  for (const change of [
+    {installChannel:"website"}, {installChannel:"lan_peer"}, {installBlockedReason:"offline"},
+    {installTargetPath:"C:/Apps"}, {remoteVersion:"1.3"}, {localApp:app},
+    {remoteApp:{...app,customLocked:true}}, {remoteApp:{...app,signerSubject:"new signer"}},
+    {remoteApp:{...app,source:{githubRepo:"vendor/other"}}}, {remoteApp:{...app,backupAsset:{sha256:"changed"}}},
+  ]) assert.deepEqual(retainSelections([first], [{...first,...change}]), []);
+  assert.ok(!canBatchInstall({...first, installChannel:"website"}));
+  assert.deepEqual(retainSelections([first], []), []);
+});
+
+test("pairing distinguishes a PIN from a share code and preserves the LAN device payload", () => {
+  assert.equal(pairingPIN(" ００１-２３４ "), "001234");
+  assert.equal(pairingPIN("12 345 6"), "123456");
+  for (const bad of ["12345","123-4567","abcdef","1e0006",""]) assert.equal(pairingPIN(bad),"");
+  assert.equal(pairingCode(" APPSYNC-LAN:aB_C-dE89 "), "APPSYNC-LAN:aB_C-dE89");
+  assert.equal(pairingCode("8492-JADE-Fox"), "8492-jade-fox");
+  for (const bad of ["123456","123-456","APPSYNC-LAN:","APPSYNC-LAN:a#b","app-name"]) assert.equal(pairingCode(bad),"");
+});
+
+test("receipts, metadata and management cannot stand in for original installation evidence", () => {
+  for (const signal of ["package_receipt:app_store", "install_channel:app_store", "install_channel:homebrew", "manager_registration:homebrew_cask"]) {
+    assert.match(installationOrigin({exactSignals:[signal]}), /安装渠道未记录/);
+  }
+  const clue = {source:{kind:"metadata_web", resolvedBy:"electron_meta", homepageUrl:"https://example.org/"}};
+  assert.match(downloadSource(clue).prefix,/待核验/);
+  assert.match(sourceHint(clue),/待核验/);
+});
+
+test("a delayed uninstall is rechecked without launching twice or authorizing cleanup on reboot", () => {
+  assert.equal(afterUninstaller({success:true,exitCode:0},false),"scan");
+  assert.equal(afterUninstaller({success:true,exitCode:0},true),"finished");
+  assert.equal(afterUninstaller({success:false,reviewPending:true,exitCode:0},false),"review_error");
+  assert.equal(afterUninstaller({success:false,reviewPending:true,exitCode:0},true),"plan");
+  assert.equal(afterUninstaller({success:true,skipped:true},false),"plan");
+  assert.equal(afterUninstaller({success:false,exitCode:1602},false),"plan");
+  for (const exitCode of [1641,3010]) assert.equal(afterUninstaller({success:true,reviewPending:true,exitCode},false),"restart");
+});
 test("only absent applications can be selected, irrespective of version or search", () => {
   assert.equal(matchesMissing(missing, " JOESEESUN "), true);
   assert.equal(matchesMissing(missing, "other"), false);
@@ -102,4 +277,102 @@ test("manual steps and cancellations are terminal but cannot be counted as verif
   assert.equal(tasks.some(working), false);
   assert.equal(working({status:"installing"}),true);
   assert.equal(batchSummary({tasks}), "已验证 1 · 需手动安装 1 · 待复核 1 · 失败 1 · 已取消 1");
+});
+
+test("inventory changes queue behind a live refresh and switching devices stays responsive", () => {
+  const live = { machineId: "laptop", mode: "live" };
+  assert.equal(comparisonRequestAction(live, "laptop", "inventory"), "queue");
+  assert.equal(comparisonRequestAction(live, "laptop", "live"), "keep");
+  assert.equal(comparisonRequestAction(live, "laptop", "select"), "keep");
+  assert.equal(comparisonRequestAction(live, "desktop", "select"), "start");
+  assert.equal(comparisonRequestAction({ ...live, mode: "select" }, "laptop", "live"), "start");
+  assert.equal(comparisonRequestAction(null, "laptop", "inventory"), "start");
+});
+
+test("reconciling installed apps retains the live result or fallback warning for the same peer snapshot", () => {
+  const cached = { remoteMachineId: "laptop", remoteUpdatedAt: "2026-12-26", freshness: "cached", items: [] };
+  const live = { ...cached, freshness: "live", items: [{ appId: "newly-installed" }] };
+  assert.deepEqual(preserveComparisonFreshness(cached, live), { ...cached, freshness: "live", refreshError: undefined });
+  const fallback = { ...cached, refreshError: "peer offline" };
+  assert.deepEqual(preserveComparisonFreshness(cached, fallback), fallback);
+  const anotherDevice = { ...cached, remoteMachineId: "desktop" };
+  const anotherSnapshot = { ...cached, remoteUpdatedAt: "2026-12-27" };
+  assert.equal(preserveComparisonFreshness(anotherDevice, live), anotherDevice);
+  assert.equal(preserveComparisonFreshness(anotherSnapshot, live), anotherSnapshot);
+});
+
+test("closing LAN share invalidates a pending status poll", async () => {
+  const open = { hosting: true };
+  const closed = { hosting: false };
+  let finishPoll;
+  let finishStop;
+  let reads = 0;
+  const published = [];
+  const status = createShareStatusLoader(() => {
+    reads++;
+    return new Promise(resolve => { finishPoll = resolve; });
+  }, next => published.push(next));
+  const poll = status.poll(() => true);
+  const stop = status.update(() => new Promise(resolve => { finishStop = resolve; }));
+  await status.poll(() => true);
+  assert.equal(reads, 1);
+  assert.equal(await status.update(() => assert.fail("share changes must not overlap")), undefined);
+  finishStop(closed);
+  await stop;
+  finishPoll(open);
+  await poll;
+  assert.deepEqual(published, [closed]);
+
+  const laterPoll = status.poll(() => true);
+  finishPoll(closed);
+  await laterPoll;
+  assert.deepEqual(published, [closed, closed]);
+});
+
+test("completed task rows can precede batch cleanup and unchanged polls preserve the previous state", () => {
+  const settling = { running: true, startedAt: "start", total: 1, completed: 1, succeeded: 1, failed: 0,
+    tasks: [{ appId: "app", status: "done", progress: 100, verifiedAppId: "local-app" }] };
+  const finished = { ...settling, running: false, finishedAt: "finish" };
+  assert.equal(settlingInstallBatch(settling), true);
+  assert.equal(settlingInstallBatch({ ...settling, completed: 0 }), false);
+  assert.equal(settlingInstallBatch(finished), false);
+  assert.equal(sameInstallBatch(settling, structuredClone(settling)), true);
+  assert.equal(sameInstallBatch(settling, finished), false);
+  assert.equal(sameInstallBatch(finished, { ...finished, refreshError: "blocked" }), false);
+  assert.equal(sameInstallBatch(settling, { ...settling, tasks: [{ ...settling.tasks[0], message: "updated" }] }), false);
+  assert.equal(sameInstallBatch(settling, { ...settling, tasks: [{ ...settling.tasks[0], verifiedAppId: "other" }] }), false);
+});
+
+test("Store and manual pages are explicit handoffs and never batch actions", () => {
+  const item = { ...missing, installChannel: "microsoft_store" };
+  assert.equal(canInstall(item), true);
+  assert.equal(canBatchInstall(item), false);
+  assert.equal(missingPriority(item), 1);
+  assert.match(channelLabel(item, false), /Microsoft Store/);
+  assert.match(installAction({kind:"microsoft_store"},false), /价格/);
+  const store = {status:"opened_store"};
+  assert.equal(working(store), false);
+  const batch = {total:1,succeeded:0,failed:0,tasks:[store]};
+  assert.equal(taskOutcome(batch), "manual");
+  assert.equal(batchSummary(batch), "需手动安装 1");
+  assert.equal(taskOutcome({...batch, tasks:[{status:"cancelled"}]}), "cancelled");
+  assert.equal(taskOutcome({...batch, tasks:[{status:"failed"}]}), "failed");
+  assert.equal(taskOutcome({...batch, tasks:[{status:"unverified"}]}), "review");
+  assert.equal(taskOutcome({...batch,succeeded:1,tasks:[{status:"done"}],refreshError:"scan failed"}), "review");
+  assert.equal(taskOutcome({...batch,succeeded:1,tasks:[{status:"done"}]}), "verified");
+});
+
+test("list captions show the installation type, hide link details and preserve useful search terms", () => {
+  const sample = {displayName:"A",installKind:"portable",publisher:"Vendor",source:{kind:"official_web",homepageUrl:"https://www.example.org/download?campaign=hidden"}};
+  assert.equal(inventoryCaption(sample),"便携版 · 产品网站 · example.org");
+  assert.equal(inventoryCaption({...sample,installKind:"pkg_manager",source:{wingetId:"brew:obsidian"}}),"包管理器 · Homebrew · obsidian");
+  assert.ok(matchesLocal(sample," EXAMPLE.org "));
+  assert.ok(matchesMissing({...missing,remoteApp:sample},"EXAMPLE.ORG"));
+  assert.match(inventoryCaption({...sample,source:{kind:"app_store",msixFamily:"example"}}),/Mac App Store/);
+  assert.match(inventoryCaption({...sample,source:{kind:"metadata_web",homepageUrl:sample.source.homepageUrl}}),/待核验/);
+  assert.match(inventoryCaption({...sample,source:{kind:"unknown",resolvedBy:"review_required"}}),/待确认/);
+  const cloud = {...sample,source:{kind:"cloud_share",downloadPageUrl:"https://example.org/secret",shareCode:"test-code"}};
+  assert.doesNotMatch(inventoryCaption(cloud),/secret|test-code/);
+  assert.equal(matchesLocal(cloud,"secret"),false);
+  assert.ok(!matchesLocal(cloud,"test-code"));
 });

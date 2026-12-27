@@ -37,7 +37,7 @@ func MarshalPeerBundle(manifest model.MachineManifest, icons map[string]string) 
 	manifest = syncer.ShareableManifest(manifest)
 	return json.Marshal(PeerBundle{
 		Manifest: manifest,
-		Icons:    manifestIcons(manifest, icons),
+		Icons:    ManifestIcons(manifest, icons),
 	})
 }
 
@@ -49,7 +49,7 @@ func UnmarshalPeerBundle(raw []byte) (*PeerBundle, error) {
 			return nil, fmt.Errorf("对方设备标识无效")
 		}
 		bundle.Manifest = syncer.ShareableManifest(bundle.Manifest)
-		bundle.Icons = manifestIcons(bundle.Manifest, bundle.Icons)
+		bundle.Icons = ManifestIcons(bundle.Manifest, bundle.Icons)
 		return &bundle, nil
 	}
 	var legacy model.MachineManifest

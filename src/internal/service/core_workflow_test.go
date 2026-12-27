@@ -3,6 +3,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -12,10 +13,116 @@ import (
 	"testing"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/installer"
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
+	"github.com/appsync-project/appsync/internal/syncer"
 	"github.com/appsync-project/appsync/internal/uninstaller"
 )
+
+func TestPortableBatchReusesOnlyVerifiedCurrentFiles(t *testing.T) {
+	app := model.AppEntry{AppID: "portable.tool", Version: "1.2", InstallKind: model.InstallKindPortable,
+		ExactSignals: []string{"product", "verified_deployment:private_vault"}}
+	s := testService(t, app)
+	previous := s.lastScan
+	path := filepath.Join(t.TempDir(), "tool.exe")
+	if err := os.WriteFile(path, []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.localMeta[app.AppID] = scanner.LocalAppMeta{RawExePath: path, InstallKind: app.InstallKind}
+	state := installer.InstallBatchState{Total: 1, Succeeded: 1, Completed: 1, Tasks: []installer.InstallTask{{
+		Status: installer.StatusDone, Channel: "lan_peer", VerifiedAppID: app.AppID, ExpectedVersion: app.Version, TargetPath: path,
+	}}}
+	if s.reuseVerifiedPortableScan(state) {
+		t.Fatal("skipped rescan despite missing receipt")
+	}
+	if err := s.recordDeployment(app, path, "lan_peer", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(s.lastScan.Manifest.Apps[0].ExactSignals, "verified_deployment:lan_peer") || s.sourceRevision[app.AppID] != 0 {
+		t.Fatal("receipt was delayed or invalidated the source revision")
+	}
+	if !s.reuseVerifiedPortableScan(state) || !slices.Equal(s.lastScan.Manifest.Apps[0].ExactSignals, []string{"product", "verified_deployment:lan_peer"}) ||
+		!slices.Equal(previous.Manifest.Apps[0].ExactSignals, []string{"product", "verified_deployment:private_vault"}) {
+		t.Fatal("receipts were not published in a separate current snapshot")
+	}
+	state.Tasks[0].Status = installer.StatusUnverified
+	if s.reuseVerifiedPortableScan(state) {
+		t.Fatal("unverified batch bypassed final scan")
+	}
+	state.Tasks[0].Status = installer.StatusDone
+	if err := os.WriteFile(path, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s.reuseVerifiedPortableScan(state) {
+		t.Fatal("a changed file bypassed final scan")
+	}
+}
+
+func TestShareSummaryReadsOnlyPublishedInventory(t *testing.T) {
+	s := testService(t)
+	s.lastScan = nil
+	if id, _, count := s.shareSummary(); id != "" || count != 0 || s.lastScan != nil {
+		t.Fatal("status polling started an inventory scan")
+	}
+	s.lastScan = &model.ScanResult{Manifest: model.MachineManifest{MachineID: "local", MachineName: "Desk",
+		Apps: []model.AppEntry{{AppID: "hidden"}, {AppID: "shared"}}}, SharedAppIDs: []string{"shared"}}
+	if id, name, count := s.shareSummary(); id != "local" || name != "Desk" || count != 1 {
+		t.Fatalf("incorrect discovery data: %s %s %d", id, name, count)
+	}
+}
+
+func TestLegacyPeerInboxAppDoesNotReturnThroughCache(t *testing.T) {
+	s := testService(t)
+	const inboxID = "msix.microsoft.windowscalculator_8wekyb3d8bbwe"
+	const portableID = "portable.calculator"
+	manifest := model.MachineManifest{OS: "windows", MachineID: "peer-legacy", Apps: []model.AppEntry{
+		{AppID: inboxID, DisplayName: "Calculator", Version: "2.0", InstallKind: model.InstallKindMSIX,
+			Source: model.SourceInfo{MSIXFamily: "Microsoft.WindowsCalculator_8wekyb3d8bbwe", HomepageURL: "https://example.org/inbox"}},
+		{AppID: portableID, DisplayName: "Calculator", Version: "2.0", InstallKind: model.InstallKindPortable,
+			Source: model.SourceInfo{HomepageURL: "https://example.org/portable"}},
+	}}
+	path, err := syncer.SaveLocalManifest(s.peerCacheDir(), manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawIcon, err := os.ReadFile(filepath.Join("..", "..", "frontend", "src", "assets", "appicon.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	icon := "data:image/png;base64," + base64.StdEncoding.EncodeToString(rawIcon)
+	s.savePeerIcons(manifest.MachineID, map[string]string{inboxID: icon, portableID: icon})
+	s.peerIcons = make(map[string]map[string]string)
+	s.loadAllPeerIconsFromDisk()
+	icons := s.GetAppIcons()
+	if icons[peerIconKey(manifest.MachineID, inboxID)] != "" || icons[peerIconKey(manifest.MachineID, portableID)] != icon {
+		t.Fatalf("legacy cache returned unexpected icons: %d entries", len(icons))
+	}
+	devices, err := s.ListSyncedMachines()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(devices, func(device syncer.MachineSummary) bool {
+		return device.MachineID == manifest.MachineID && device.AppCount == 1
+	}) {
+		t.Fatalf("legacy app count includes inbox apps: %+v", devices)
+	}
+	diff, err := s.CompareWithMachine(manifest.MachineID)
+	if err != nil || diff == nil || diff.MissingCount != 1 || len(diff.Items) != 1 || diff.Items[0].AppID != portableID {
+		t.Fatalf("unexpected legacy comparison: %+v, %v", diff, err)
+	}
+	if review, err := s.PrepareInstall(t.Context(), manifest.MachineID, []string{inboxID}, ""); err == nil || review != nil {
+		t.Fatal("excluded inbox app reached install review")
+	}
+	review, err := s.PrepareInstall(t.Context(), manifest.MachineID, []string{portableID}, "")
+	if err != nil || review == nil || len(review.Items) != 1 || review.Items[0].Channel != "website" || review.Items[0].Reason != "" {
+		t.Fatalf("portable app could not reach install review: %+v, %v", review, err)
+	}
+	// Reading the old cache does not rewrite or delete the original manifest.
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Contains(raw, []byte(inboxID)) {
+		t.Fatalf("legacy manifest was modified: %v", err)
+	}
+}
 
 func TestPeerIconIsolationReplacementAndDiskValidation(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "frontend", "src", "assets", "appicon.png"))
@@ -133,7 +240,7 @@ func TestCrossDeviceReviewRejectsExistingSoftware(t *testing.T) {
 	for _, status := range []model.DiffStatus{model.DiffOutdatedLocal, model.DiffSynced, model.DiffMissingOnLocal} {
 		stale := model.DiffItem{AppID: a.AppID, Status: status, LocalApp: &a, RemoteApp: &a, InstallChannel: "website"}
 		s.confirmedDiffs = map[string]model.DiffResult{"peer": {Items: []model.DiffItem{stale}}}
-		if _, err := s.PrepareInstall("peer", []string{a.AppID}, ""); err == nil {
+		if _, err := s.PrepareInstall(t.Context(), "peer", []string{a.AppID}, ""); err == nil {
 			t.Fatalf("accepted %s", status)
 		}
 	}
@@ -229,11 +336,34 @@ func TestReceiptBoundToVerifiedEntry(t *testing.T) {
 	}
 	a := model.AppEntry{AppID: "app.example", Version: "1.2"}
 	s.localMeta[a.AppID] = scanner.LocalAppMeta{RawExePath: path}
-	s.recordDeployment(a, path, "github_release")
+	if err := s.recordDeployment(a, path, "github_release", strings.Repeat("0", 64)); err == nil {
+		t.Fatal("accepted a replacement between staging and deployment")
+	}
+	if rows, err := s.readDeployments(); err != nil || len(rows) != 0 {
+		t.Fatal("unexpected receipt", rows, err)
+	}
+	if err := s.recordDeployment(a, path, "github_release", ""); err != nil {
+		t.Fatal(err)
+	}
 	apps := []model.AppEntry{a}
 	s.applyDeployments(apps, s.localMeta)
 	if !slices.Contains(apps[0].ExactSignals, "verified_deployment:github_release") {
 		t.Fatal("lost installation record")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	apps[0] = a
+	s.applyDeployments(apps, s.localMeta)
+	if len(apps[0].ExactSignals) > 0 {
+		t.Fatal("same size and timestamp did not identify the replacement")
 	}
 	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
 		t.Fatal(err)
@@ -265,5 +395,66 @@ func TestOldCatalogGuessCannotAuthorizeUpgrade(t *testing.T) {
 	discardStaleCatalogSource(&app)
 	if app.Source.WingetID == "" {
 		t.Fatal("user choice lost")
+	}
+}
+
+func TestDeploymentRequiresProductEvidence(t *testing.T) {
+	want := model.AppEntry{AppID: "portable.a", DisplayName: "Editor", ExeName: "Editor.exe", PEProductName: "My Editor", Version: "2.0.0", Publisher: "Company", SignerSubject: "Publisher LLC", InstallKind: model.InstallKindPortable}
+	got := want
+	got.AppID, got.DisplayName = "portable.b", "My Editor"
+	if !matchesDeployedProduct(want, got, true) {
+		t.Fatal("product moved to a new folder")
+	}
+	for name, change := range map[string]func(*model.AppEntry){
+		"product":        func(a *model.AppEntry) { a.PEProductName = "Other Suite" },
+		"entry":          func(a *model.AppEntry) { a.ExeName = "Helper.exe" },
+		"publisher":      func(a *model.AppEntry) { a.Publisher = "Someone Else" },
+		"signer":         func(a *model.AppEntry) { a.SignerSubject = "Someone Else" },
+		"missing signer": func(a *model.AppEntry) { a.SignerSubject = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			other := want
+			change(&other)
+			if matchesDeployedProduct(want, other, true) {
+				t.Fatal("same ID and version accepted a different product")
+			}
+		})
+	}
+	plain := model.AppEntry{AppID: "portable.unknown", DisplayName: "Editor", ExeName: "Editor.exe", Version: "2.0.0"}
+	if matchesDeployedProduct(plain, plain, true) {
+		t.Fatal("weak ID and identical filename proved product identity")
+	}
+}
+
+func TestFindDeployedEntryRejectsConflictingObservations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Editor.exe")
+	if err := os.WriteFile(path, []byte("application"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	app := model.AppEntry{AppID: "Editor.Id", DisplayName: "Editor", ExeName: "Editor.exe", Publisher: "Example", PEProductName: "Editor", Version: "3.0", InstallKind: model.InstallKindPortable}
+	task := installer.InstallTask{TargetPath: path, Channel: "lan_peer", ExpectedVersion: "3.0.0"}
+	metadata := map[string]scanner.LocalAppMeta{app.AppID: {RawExePath: path, ExeVersion: "3.0.0.0"}}
+	lookup := func(rows ...model.AppEntry) error {
+		_, _, err := findDeployedEntry(t.Context(), rows, metadata, app, &task, "", installer.CatalogPackage{})
+		return err
+	}
+	if err := lookup(app); err != nil {
+		t.Fatal(err)
+	}
+	if err := lookup(app, app); err == nil {
+		t.Fatal("multiple entries accepted")
+	}
+	wrong := app
+	wrong.Version = "2.9"
+	if err := lookup(wrong); err == nil {
+		t.Fatal("scanned version mismatch")
+	}
+	metadata[app.AppID] = scanner.LocalAppMeta{RawExePath: path, ExeVersion: "2.9"}
+	if err := lookup(app); err == nil {
+		t.Fatal("entry version mismatch")
+	}
+	metadata[app.AppID] = scanner.LocalAppMeta{RawExePath: path, ExeVersion: "3.0", Manual: true}
+	if err := lookup(app); err == nil {
+		t.Fatal("manual record substituted for live scan")
 	}
 }

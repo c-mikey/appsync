@@ -9,37 +9,18 @@ import { Create as $Create } from "@wailsio/runtime";
 // @ts-ignore: Unused imports
 import * as model$0 from "../model/models.js";
 
-/**
- * CapturedEvent 后台监听记下的一条软件来源事件（用于「装后记账，不用猜」）
- */
 export class CapturedEvent {
     "id": string;
     "timestamp": string;
     "kind": EventKind;
     "appName": string;
     "fileName"?: string;
-
-    /**
-     * 脱敏路径
-     */
     "displayPath"?: string;
-
-    /**
-     * 仅存本机 .localdata，绝不同步 Git
-     */
     "rawPath"?: string;
     "sourceUrl"?: string;
-
-    /**
-     * 网盘提取码/密码
-     */
     "shareCode"?: string;
     "sourceDomain"?: string;
     "linkedArchive"?: string;
-
-    /**
-     * new | enrolled | dismissed
-     */
     "status": string;
 
     /** Creates a new CapturedEvent instance. */
@@ -72,45 +53,21 @@ export class CapturedEvent {
     }
 }
 
-/**
- * EventKind 后台监听捕获的事件类型
- */
 export enum EventKind {
     /**
      * The Go zero value for the underlying type of the enum.
      */
     $zero = "",
 
-    /**
-     * 下载目录落新安装包/压缩包
-     */
     EventDownloadDetected = "download_detected",
-
-    /**
-     * 绿色目录新解压出文件夹（关联下载源）
-     */
     EventPortableExtracted = "portable_extracted",
-
-    /**
-     * 卸载注册表新增已装软件
-     */
     EventRegistryInstalled = "registry_installed",
-
-    /**
-     * 用户手动/右键收录的绿色软件
-     */
     EventManualEnrolled = "manual_enrolled",
-
-    /**
-     * 剪贴板定向捕获到网盘分享链接+提取码
-     */
     EventCloudLinkCaptured = "cloud_link_captured",
 };
 
-/**
- * InspectExeResult 手动选中或右键收录某 .exe 时自动提取出的身世预览（绝不让用户手贴网址）
- */
 export class InspectExeResult {
+    "confirmationId": string;
     "rawExePath": string;
     "displayPath": string;
     "suggestedName": string;
@@ -123,6 +80,9 @@ export class InspectExeResult {
 
     /** Creates a new InspectExeResult instance. */
     constructor($$source: Partial<InspectExeResult> = {}) {
+        if (!("confirmationId" in $$source)) {
+            this["confirmationId"] = "";
+        }
         if (!("rawExePath" in $$source)) {
             this["rawExePath"] = "";
         }
@@ -158,23 +118,21 @@ export class InspectExeResult {
      * Creates a new InspectExeResult instance from a string or object.
      */
     static createFrom($$source: any = {}): InspectExeResult {
-        const $$createField6_0 = $$createType0;
-        const $$createField7_0 = $$createType1;
+        const $$createField7_0 = $$createType0;
+        const $$createField8_0 = $$createType1;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("exactSignals" in $$parsedSource) {
-            $$parsedSource["exactSignals"] = $$createField6_0($$parsedSource["exactSignals"]);
+            $$parsedSource["exactSignals"] = $$createField7_0($$parsedSource["exactSignals"]);
         }
         if ("source" in $$parsedSource) {
-            $$parsedSource["source"] = $$createField7_0($$parsedSource["source"]);
+            $$parsedSource["source"] = $$createField8_0($$parsedSource["source"]);
         }
         return new InspectExeResult($$parsedSource as Partial<InspectExeResult>);
     }
 }
 
-/**
- * WatcherStatus 后台实时监听运行状态
- */
 export class WatcherStatus {
+    "storageError"?: string;
     "running": boolean;
     "downloadsDir": string;
     "extraDownloadDirs": string[];
@@ -216,18 +174,18 @@ export class WatcherStatus {
      * Creates a new WatcherStatus instance from a string or object.
      */
     static createFrom($$source: any = {}): WatcherStatus {
-        const $$createField2_0 = $$createType0;
         const $$createField3_0 = $$createType0;
-        const $$createField8_0 = $$createType3;
+        const $$createField4_0 = $$createType0;
+        const $$createField9_0 = $$createType3;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("extraDownloadDirs" in $$parsedSource) {
-            $$parsedSource["extraDownloadDirs"] = $$createField2_0($$parsedSource["extraDownloadDirs"]);
+            $$parsedSource["extraDownloadDirs"] = $$createField3_0($$parsedSource["extraDownloadDirs"]);
         }
         if ("portableDirs" in $$parsedSource) {
-            $$parsedSource["portableDirs"] = $$createField3_0($$parsedSource["portableDirs"]);
+            $$parsedSource["portableDirs"] = $$createField4_0($$parsedSource["portableDirs"]);
         }
         if ("recentEvents" in $$parsedSource) {
-            $$parsedSource["recentEvents"] = $$createField8_0($$parsedSource["recentEvents"]);
+            $$parsedSource["recentEvents"] = $$createField9_0($$parsedSource["recentEvents"]);
         }
         return new WatcherStatus($$parsedSource as Partial<WatcherStatus>);
     }

@@ -14,7 +14,7 @@ import (
 func sameCleanupContext(a, b scanner.LocalAppMeta) bool {
 	return a.AppID == b.AppID && a.DisplayName == b.DisplayName && a.Publisher == b.Publisher &&
 		a.Manual == b.Manual && a.InstallKind == b.InstallKind && a.ExeVersion == b.ExeVersion &&
-		a.RawInstallDir == b.RawInstallDir && a.RawExePath == b.RawExePath && a.RegKeyPath == b.RegKeyPath &&
+		a.RawInstallDir == b.RawInstallDir && a.RawExePath == b.RawExePath && a.RegKeyPath == b.RegKeyPath && a.BundleUpgradeCode == b.BundleUpgradeCode &&
 		a.UninstallString == b.UninstallString && a.QuietUninstallString == b.QuietUninstallString && a.MSIXFamily == b.MSIXFamily
 }
 

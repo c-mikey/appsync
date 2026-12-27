@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 
@@ -10,8 +11,9 @@ import (
 type productPageRule struct {
 	names, products, publishers, signers []string
 	exe, url                             string
+	exePattern                           *regexp.Regexp
 	allowMissingProduct, registryOnly    bool
-	requireSigner                        bool
+	requireSigner, allowUnknownInstall   bool
 }
 
 var (
@@ -28,6 +30,21 @@ var (
 // Product pages are curated independently of package manifests and deployment
 // receipts. Keys are normalized spellings of known application metadata.
 var verifiedProductPages = []productPageRule{
+	{names: []string{"rufus"}, products: []string{"rufus"}, publishers: []string{"akeoconsulting"}, signers: []string{"akeoconsulting"},
+		exePattern: regexp.MustCompile(`^rufus(?:-\d+(?:\.\d+){1,2}(?:p|_x86|_arm64)?)?\.exe$`),
+		url:        "https://rufus.ie/en/", requireSigner: true, allowUnknownInstall: true},
+	{names: []string{"sumatrapdf"}, products: []string{"sumatrapdf"}, publishers: []string{"krzysztofkowalczyk"}, signers: []string{"krzysztofkowalczyk"},
+		exePattern: regexp.MustCompile(`^sumatrapdf(?:-\d+(?:\.\d+){1,2}(?:-(?:32|64|arm64))?)?\.exe$`),
+		url:        "https://www.sumatrapdfreader.org/download-free-pdf-viewer", requireSigner: true, allowUnknownInstall: true},
+	{names: []string{"everything"}, products: []string{"everything"}, publishers: []string{"voidtools"}, signers: []string{"voidtools", "davidcarpenter"},
+		exe: "everything.exe", url: "https://www.voidtools.com/downloads/", requireSigner: true, allowUnknownInstall: true},
+	{names: []string{"notepadplusplus"}, products: []string{"notepadplusplus"}, publishers: []string{"donhodonhfreefr", "donho", "notepadteam"}, signers: []string{"notepadplusplus"},
+		exe: "notepad++.exe", url: "https://github.com/notepad-plus-plus/notepad-plus-plus/releases", requireSigner: true, allowUnknownInstall: true},
+	{names: []string{"tcpview"}, products: []string{"tcpview"}, publishers: []string{"sysinternalswwwsysinternalscom"}, signers: microsoftCompany,
+		exePattern: regexp.MustCompile(`^tcpview(?:64)?\.exe$`),
+		url:        "https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview", requireSigner: true, allowUnknownInstall: true},
+	{names: []string{"deepseekharness"}, products: []string{"deepseekharness"}, publishers: []string{"hangzhoudeepseekartificialintelligencecoltd"},
+		signers: []string{"hangzhoudeepseekartificialintelligencecoltd"}, exe: "deepseek harness.exe", url: "https://www.deepseek.com/harness/", requireSigner: true},
 	{names: []string{"photoshop"}, products: []string{"photoshop"}, publishers: adobeCompanies, signers: adobeCompanies,
 		exe: "photoshop.exe", url: "https://www.adobe.com/products/photoshop.html"},
 	{names: []string{"illustrator"}, products: []string{"illustrator"}, publishers: adobeCompanies, signers: adobeCompanies,
@@ -46,6 +63,16 @@ var verifiedProductPages = []productPageRule{
 		exe: "d5lite.exe", url: "https://www.d5render.com/d5-lite", allowMissingProduct: true},
 	{names: []string{"pureref"}, products: []string{"pureref"}, publishers: []string{"idyllicpixel"}, signers: []string{"idyllicpixel"},
 		exe: "pureref.exe", url: "https://www.pureref.com/download.php"},
+	{names: []string{"python"}, products: []string{"python"}, publishers: []string{"pythonsoftwarefoundation"}, signers: []string{"pythonsoftwarefoundation"},
+		exe: "python.exe", url: "https://www.python.org/downloads/windows/"},
+	{names: []string{"cad快速看图"}, products: []string{"cad快速看图"}, publishers: []string{"北京鸿鹄云图科技股份有限公司"},
+		signers: []string{"北京鸿鹄云图科技股份有限公司"}, exe: "cadreader.exe", url: "https://cad.everdrawing.com/", requireSigner: true},
+	{names: []string{"剪映专业版"}, products: []string{"剪映专业版"}, publishers: []string{"shenzhenlianmengtechnology"},
+		signers: []string{"深圳市脸萌科技有限公司"}, exe: "jianyingpro.exe", url: "https://www.capcut.cn/", requireSigner: true},
+	{names: []string{"看图王2345", "2345看图王"}, products: []string{"2345看图王"}, publishers: []string{"2345移动科技"},
+		signers: []string{"shanghai2345mobiletechnologycoltd"}, exe: "2345picviewer.exe", url: "https://pic.2345.cc/", requireSigner: true},
+	{names: []string{"腾讯电脑管家"}, products: []string{"腾讯电脑管家"}, publishers: []string{"腾讯科技深圳有限公司"},
+		signers: tencentSigners, exe: "qqpctray.exe", url: "https://guanjia.qq.com/", requireSigner: true},
 	{names: []string{"snipaste"}, products: []string{"snipaste"}, publishers: []string{"leliu"}, signers: []string{"leliu"},
 		exe: "snipaste.exe", url: "https://www.snipaste.com/"},
 	{names: []string{"rhino", "rhino6", "rhino7", "rhino8", "rhinoceros"}, products: []string{"rhinoceros"},
@@ -99,7 +126,7 @@ var verifiedProductPages = []productPageRule{
 // ApplyVerifiedProductPage offers an official website for a corroborated
 // Windows product when no other source evidence is available.
 func ApplyVerifiedProductPage(a *model.AppEntry) bool {
-	if a == nil || !canOfferProductPage(*a) {
+	if a == nil || !canOfferProductPageForInstallKind(*a, true) {
 		return false
 	}
 	exe := strings.ToLower(strings.TrimSpace(a.ExeName))
@@ -116,9 +143,14 @@ func ApplyVerifiedProductPage(a *model.AppEntry) bool {
 		name = officialProductKey(name)
 	}
 	publisher, signer := normalizeKey(a.Publisher), normalizeKey(a.SignerSubject)
+	if strings.EqualFold(strings.TrimSpace(a.SignerSubject), "Notepad++") {
+		signer = "notepadplusplus"
+	}
+	unknownInstall := a.InstallKind == model.InstallKindUnknown || a.InstallKind == ""
 	verifiedSigner := slices.Contains(a.ClueSignals, "valid_signature") || slices.Contains(a.ClueSignals, "verified_product_signer")
 	for _, rule := range verifiedProductPages {
-		if exe != rule.exe || !slices.Contains(rule.names, name) || (rule.registryOnly && a.DiscoverySource != "registry") {
+		exeMatches := (rule.exe != "" && exe == rule.exe) || (rule.exePattern != nil && rule.exePattern.MatchString(exe))
+		if !exeMatches || !slices.Contains(rule.names, name) || (unknownInstall && !rule.allowUnknownInstall) || (rule.registryOnly && a.DiscoverySource != "registry") {
 			continue
 		}
 		if product == "" {
@@ -143,14 +175,23 @@ func ApplyVerifiedProductPage(a *model.AppEntry) bool {
 }
 
 func canOfferProductPage(a model.AppEntry) bool {
-	if a.CustomLocked || a.LocationUnavailable || a.BackupAsset != nil || a.PortableShareAvailable ||
+	return canOfferProductPageForInstallKind(a, false)
+}
+
+func canOfferProductPageForInstallKind(a model.AppEntry, allowUnknownInstall bool) bool {
+	knownInstall := a.InstallKind == model.InstallKindInstaller || a.InstallKind == model.InstallKindPortable
+	unknownInstall := a.InstallKind == model.InstallKindUnknown || a.InstallKind == ""
+	if SourceReviewRequired(a) || a.CustomLocked || a.LocationUnavailable || a.BackupAsset != nil || a.PortableShareAvailable ||
 		a.UserState == model.StateIgnored || strings.HasPrefix(a.DiscoverySource, "manual") ||
-		(a.InstallKind != model.InstallKindInstaller && a.InstallKind != model.InstallKindPortable) {
+		(!knownInstall && !(allowUnknownInstall && unknownInstall)) {
 		return false
 	}
 	source := a.Source
 	if source.Kind == "unknown" {
 		source.Kind = ""
+	}
+	if source.Kind == MetadataWebsiteKind && isWebsiteMetadataProvenance(source.ResolvedBy) {
+		source.Kind, source.HomepageURL, source.DownloadPageURL, source.ResolvedBy = "", "", "", ""
 	}
 	if source != (model.SourceInfo{}) {
 		return false

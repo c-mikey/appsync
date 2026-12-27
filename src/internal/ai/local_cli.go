@@ -119,7 +119,7 @@ func (p *LocalCLIProvider) HealthCheck(ctx context.Context) HealthStatus {
 	if path == "" {
 		detail := "尚未填写自定义 CLI 命令"
 		if binName != "" {
-			detail = fmt.Sprintf("未检测到 %s（可点击一键安装）", binName)
+			detail = fmt.Sprintf("未检测到 %s", binName)
 		}
 		return HealthStatus{
 			Kind:      p.kind,
@@ -129,22 +129,13 @@ func (p *LocalCLIProvider) HealthCheck(ctx context.Context) HealthStatus {
 			Detail:    detail,
 		}
 	}
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, path, "--version")
-	cmd.Env = buildEnhancedEnv(filepath.Dir(path))
-	hideWindow(cmd)
-	out, err := cmd.CombinedOutput()
-	ver := firstLine(string(out))
-	if err != nil && ver == "" {
-		ver = "已安装（点击「测试连接」验证登录与额度）"
-	}
+	// Detection is read-only. Only an explicit test or lookup may execute the tool.
 	return HealthStatus{
 		Kind:      p.kind,
 		Category:  "cli",
 		Name:      p.name,
 		Available: true,
-		Detail:    ver,
+		Detail:    "已找到命令，尚未测试登录状态",
 		PathOrURL: path,
 	}
 }
@@ -176,7 +167,7 @@ func (p *LocalCLIProvider) TestConnection(ctx context.Context) ConnectionTestRes
 		Name:      p.name,
 		LatencyMs: elapsed,
 		Reply:     reply,
-		Message:   fmt.Sprintf("已真实连通 %s（耗时 %dms），可直接复用本机订阅！", p.name, elapsed),
+		Message:   fmt.Sprintf("%s 已响应，用时 %d ms", p.name, elapsed),
 		TestedAt:  now,
 	}
 }
@@ -204,16 +195,24 @@ func (p *LocalCLIProvider) runPrompt(ctx context.Context, prompt string, timeout
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	program, prefix, err := launchPath(p.kind, path)
+	if err != nil {
+		return "", err
+	}
+	tmpDir, err := os.MkdirTemp("", "appsync-lookup-*")
+	if err != nil {
+		return "", fmt.Errorf("无法创建查源临时目录: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
 	var cmd *exec.Cmd
 	var outFile string
+	command := func(args ...string) *exec.Cmd {
+		return exec.CommandContext(cctx, program, append(prefix, args...)...)
+	}
 
 	switch p.kind {
 	case ProviderCodexCLI:
-		tmpDir, err := os.MkdirTemp("", "appsync-codex-*")
-		if err == nil {
-			defer os.RemoveAll(tmpDir)
-			outFile = filepath.Join(tmpDir, "last_message.txt")
-		}
+		outFile = filepath.Join(tmpDir, "last_message.txt")
 		args := []string{
 			"exec",
 			"--sandbox", "read-only",
@@ -225,45 +224,48 @@ func (p *LocalCLIProvider) runPrompt(ctx context.Context, prompt string, timeout
 			args = append(args, "-o", outFile)
 		}
 		args = append(args, prompt)
-		cmd = exec.CommandContext(cctx, path, args...)
+		cmd = command(args...)
 
 	case ProviderClaudeCLI:
-		cmd = exec.CommandContext(cctx, path, "-p", prompt, "--output-format", "text")
+		cmd = command("-p", prompt, "--output-format", "text")
 
 	case ProviderKimiCLI:
 		// Kimi CLI 支持 --print / -c 非交互输出模式
-		cmd = exec.CommandContext(cctx, path, "--print", "-c", prompt)
+		cmd = command("--print", "-c", prompt)
 
 	case ProviderQwenCLI:
 		// Qwen Code CLI（基于 Gemini CLI 生态，支持 -p 非交互单轮）
-		cmd = exec.CommandContext(cctx, path, "-p", prompt)
+		cmd = command("-p", prompt)
 
 	case ProviderCodeBuddyCLI:
 		// 腾讯云 CodeBuddy CLI 支持 -p 非交互单轮
-		cmd = exec.CommandContext(cctx, path, "-p", prompt)
+		cmd = command("-p", prompt)
 
 	case ProviderGeminiCLI:
-		cmd = exec.CommandContext(cctx, path, "-p", prompt)
+		cmd = command("-p", prompt)
 
 	case ProviderOpenCodeCLI:
-		cmd = exec.CommandContext(cctx, path, "run", prompt)
+		cmd = command("run", prompt)
 
 	case ProviderCustomCLI:
 		args := buildCustomArgs(p.customTemplate, prompt)
-		cmd = exec.CommandContext(cctx, path, args...)
+		cmd = command(args...)
 
 	default:
 		return "", errors.New("不支持的本地 Agent CLI 类型")
 	}
 
-	cmd.Env = buildEnhancedEnv(filepath.Dir(path))
+	cmd.Dir = tmpDir
+	cmd.Env = buildEnhancedEnv(filepath.Dir(program), filepath.Dir(path))
 	hideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		errText := firstNonEmptyLine(stderr.String(), stdout.String())
-		return "", fmt.Errorf("调用 %s 返回错误: %v（%s）", binName, err, errText)
+		if cctx.Err() != nil {
+			return "", cctx.Err()
+		}
+		return "", fmt.Errorf("%s 未完成请求，请检查是否已登录、命令参数和服务额度 (%v)", binName, err)
 	}
 
 	rawOutput := stdout.String()
@@ -296,16 +298,6 @@ func buildCustomArgs(tmpl, prompt string) []string {
 	return parts
 }
 
-// DetectBestLocalProvider 自动探测并优先选中本机已安装可用的本地 Agent CLI
-func DetectBestLocalProvider() ProviderKind {
-	for _, p := range AllBuiltinCLIProviders() {
-		if _, path := p.resolveBinary(); path != "" {
-			return p.kind
-		}
-	}
-	return ProviderOpenAICompat
-}
-
 func firstLine(s string) string {
 	for _, line := range strings.Split(strings.TrimSpace(s), "\n") {
 		l := strings.TrimSpace(line)
@@ -314,13 +306,6 @@ func firstLine(s string) string {
 		}
 	}
 	return ""
-}
-
-func firstNonEmptyLine(a, b string) string {
-	if l := firstLine(a); l != "" {
-		return l
-	}
-	return firstLine(b)
 }
 
 var jsonBlockRe = regexp.MustCompile(`(?s)\{.*\}`)

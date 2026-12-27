@@ -4,13 +4,9 @@ package watcher
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,61 +16,12 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// EventKind 后台监听捕获的事件类型
-type EventKind string
-
-const (
-	EventDownloadDetected  EventKind = "download_detected"   // 下载目录落新安装包/压缩包
-	EventPortableExtracted EventKind = "portable_extracted"  // 绿色目录新解压出文件夹（关联下载源）
-	EventRegistryInstalled EventKind = "registry_installed"  // 卸载注册表新增已装软件
-	EventManualEnrolled    EventKind = "manual_enrolled"     // 用户手动/右键收录的绿色软件
-	EventCloudLinkCaptured EventKind = "cloud_link_captured" // 剪贴板定向捕获到网盘分享链接+提取码
-)
-
-// CapturedEvent 后台监听记下的一条软件来源事件（用于「装后记账，不用猜」）
-type CapturedEvent struct {
-	ID            string    `json:"id"`
-	Timestamp     string    `json:"timestamp"`
-	Kind          EventKind `json:"kind"`
-	AppName       string    `json:"appName"`
-	FileName      string    `json:"fileName,omitempty"`
-	DisplayPath   string    `json:"displayPath,omitempty"` // 脱敏路径
-	RawPath       string    `json:"rawPath,omitempty"`     // 仅存本机 .localdata，绝不同步 Git
-	SourceURL     string    `json:"sourceUrl,omitempty"`
-	ShareCode     string    `json:"shareCode,omitempty"` // 网盘提取码/密码
-	SourceDomain  string    `json:"sourceDomain,omitempty"`
-	LinkedArchive string    `json:"linkedArchive,omitempty"`
-	Status        string    `json:"status"` // new | enrolled | dismissed
-}
-
-// WatcherStatus 后台实时监听运行状态
-type WatcherStatus struct {
-	Running             bool            `json:"running"`
-	DownloadsDir        string          `json:"downloadsDir"`
-	ExtraDownloadDirs   []string        `json:"extraDownloadDirs"`
-	PortableDirs        []string        `json:"portableDirs"`
-	EnableCloudLinkClip bool            `json:"enableCloudLinkClip"`
-	StartedAt           string          `json:"startedAt,omitempty"`
-	LastCheckAt         string          `json:"lastCheckAt,omitempty"`
-	TotalCaptured       int             `json:"totalCaptured"`
-	RecentEvents        []CapturedEvent `json:"recentEvents"`
-}
-
-type recentDownloadMemo struct {
-	FileName  string
-	StemNorm  string
-	SourceURL string
-	ShareCode string
-	Domain    string
-	SeenAt    time.Time
-}
-
 var targetDownloadExts = map[string]bool{
 	".exe": true, ".msi": true, ".msix": true,
 	".zip": true, ".7z": true, ".rar": true,
 }
 
-// Engine 低功耗事件监听引擎（盯住多下载目录 ADS + 浏览器历史反查 + 网盘链接/提取码记忆 + 新解压绿色目录 + 新装软件）
+// Engine keeps download observations local. It never reads browser history.
 type Engine struct {
 	mu                  sync.RWMutex
 	eventsFile          string
@@ -90,7 +37,9 @@ type Engine struct {
 	seenDownloads       map[string]bool
 	seenPortDirs        map[string]bool
 	seenRegApps         map[string]string
-	recentDls           []recentDownloadMemo
+	readOnly            bool
+	storageError        string
+	revision            uint64
 
 	lastClipURL string
 }
@@ -187,89 +136,11 @@ func (e *Engine) UpdateOptions(portableDirs, extraDownloadDirs []string, enableC
 	e.portableDirs = append([]string(nil), portableDirs...)
 	e.extraDownloadDirs = append([]string(nil), extraDownloadDirs...)
 	e.enableCloudLinkClip = enableCloudClip
-	for _, pdir := range portableDirs {
-		if entries, err := os.ReadDir(pdir); err == nil {
-			for _, ent := range entries {
-				if ent.IsDir() {
-					e.seenPortDirs[strings.ToLower(filepath.Join(pdir, ent.Name()))] = true
-				}
-			}
-		}
+	e.revision++
+	if e.running {
+		e.seenDownloads = watchPaths(e.allDownloadDirsLocked(), false, nil, nil)
+		e.seenPortDirs = watchPaths(e.portableDirs, true, nil, nil)
 	}
-	for _, ddir := range extraDownloadDirs {
-		if entries, err := os.ReadDir(ddir); err == nil {
-			for _, ent := range entries {
-				if !ent.IsDir() {
-					e.seenDownloads[strings.ToLower(filepath.Join(ddir, ent.Name()))] = true
-				}
-			}
-		}
-	}
-}
-
-func (e *Engine) RecordEvent(ev CapturedEvent) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if ev.ID == "" {
-		ev.ID = fmt.Sprintf("ev_%d", time.Now().UnixNano())
-	}
-	if ev.Timestamp == "" {
-		ev.Timestamp = model.NowRFC3339()
-	}
-	if ev.Status == "" {
-		ev.Status = "new"
-	}
-	e.events = append([]CapturedEvent{ev}, e.events...)
-	if len(e.events) > 200 {
-		e.events = e.events[:200]
-	}
-	e.saveEventsLocked()
-}
-
-func (e *Engine) DismissEvent(id string) WatcherStatus {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for i := range e.events {
-		if e.events[i].ID == id {
-			e.events = append(e.events[:i], e.events[i+1:]...)
-			break
-		}
-	}
-	e.saveEventsLocked()
-	return e.statusLocked()
-}
-
-func (e *Engine) MarkEventEnrolled(id string) WatcherStatus {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for i := range e.events {
-		if e.events[i].ID == id {
-			e.events[i].Status = "enrolled"
-			break
-		}
-	}
-	e.saveEventsLocked()
-	return e.statusLocked()
-}
-
-// FindCapturedSourceForApp 查询历史监听事件库，返回捕获到的来源 URL 与网盘提取码
-func (e *Engine) FindCapturedSourceForApp(appName, rawInstallDir string) (string, string) {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	nameNorm := normSimple(appName)
-	dirLow := strings.ToLower(strings.TrimRight(filepath.Clean(rawInstallDir), `\/`))
-	for _, ev := range e.events {
-		if ev.Status == "dismissed" || ev.Kind == EventCloudLinkCaptured || ev.SourceURL == "" || ev.ShareCode != "" || ParseCloudShareFromText(ev.SourceURL) != nil {
-			continue
-		}
-		if rawInstallDir != "" && dirLow != "" && ev.RawPath != "" && strings.EqualFold(filepath.Clean(ev.RawPath), dirLow) {
-			return ev.SourceURL, ev.ShareCode
-		}
-		if nameNorm != "" && len(nameNorm) >= 3 && normSimple(ev.AppName) == nameNorm {
-			return ev.SourceURL, ev.ShareCode
-		}
-	}
-	return "", ""
 }
 
 func (e *Engine) allDownloadDirsLocked() []string {
@@ -282,244 +153,120 @@ func (e *Engine) allDownloadDirsLocked() []string {
 }
 
 func (e *Engine) snapshotBaselineLocked() {
-	e.seenDownloads = make(map[string]bool)
-	for _, ddir := range e.allDownloadDirsLocked() {
-		if entries, err := os.ReadDir(ddir); err == nil {
-			for _, ent := range entries {
-				if !ent.IsDir() {
-					e.seenDownloads[strings.ToLower(filepath.Join(ddir, ent.Name()))] = true
-				}
-			}
-		}
-	}
-	e.seenPortDirs = make(map[string]bool)
-	for _, pdir := range e.portableDirs {
-		if entries, err := os.ReadDir(pdir); err == nil {
-			for _, ent := range entries {
-				if ent.IsDir() {
-					e.seenPortDirs[strings.ToLower(filepath.Join(pdir, ent.Name()))] = true
-				}
-			}
-		}
-	}
+	e.seenDownloads = watchPaths(e.allDownloadDirsLocked(), false, nil, nil)
+	e.seenPortDirs = watchPaths(e.portableDirs, true, nil, nil)
 	e.seenRegApps = snapshotUninstallNames()
+}
+
+// Keep only the current set so removing and later adding a file with the
+// same name generates a new event. A temporarily missing drive keeps its baseline.
+func watchPaths(dirs []string, folders bool, old map[string]bool, onNew func(string)) map[string]bool {
+	next := make(map[string]bool)
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			for key := range old {
+				if strings.EqualFold(filepath.Dir(key), filepath.Clean(dir)) {
+					next[key] = true
+				}
+			}
+			continue
+		}
+		for _, entry := range entries {
+			if folders != entry.IsDir() || (!folders && !targetDownloadExts[strings.ToLower(filepath.Ext(entry.Name()))]) {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			key := strings.ToLower(path)
+			if next[key] {
+				continue
+			}
+			if !old[key] && onNew != nil {
+				if !folders {
+					info, err := entry.Info()
+					if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+						continue
+					}
+				}
+				onNew(path)
+			}
+			next[key] = true
+		}
+	}
+	return next
 }
 
 func (e *Engine) loop(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	var seq uintptr
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			e.pollOnce()
+			e.pollOnce(ctx, &seq)
 		}
 	}
 }
 
-func (e *Engine) pollOnce() {
+func (e *Engine) pollOnce(ctx context.Context, seq *uintptr) {
+	e.mu.RLock()
+	if !e.running || ctx.Err() != nil {
+		e.mu.RUnlock()
+		return
+	}
+	rev, clip := e.revision, e.enableCloudLinkClip
+	dirs, roots := e.allDownloadDirsLocked(), e.portableDirs
+	downloads, portable, registry := e.seenDownloads, e.seenPortDirs, e.seenRegApps
+	e.mu.RUnlock()
+
+	var events []CapturedEvent
+	var link *CloudShareLink
+	if clip {
+		link = ParseCloudShareFromText(changedClipboard(ctx, seq))
+	}
+	downloads = watchPaths(dirs, false, downloads, func(path string) {
+		name := filepath.Base(path)
+		events = append(events, CapturedEvent{Kind: EventDownloadDetected,
+			AppName: strings.TrimSuffix(name, filepath.Ext(name)), FileName: name,
+			DisplayPath: scanner.SanitizePath(path), SourceURL: scanner.ReadZoneIdentifierURL(path)})
+	})
+	portable = watchPaths(roots, true, portable, func(path string) {
+		events = append(events, CapturedEvent{Kind: EventPortableExtracted, AppName: filepath.Base(path),
+			DisplayPath: scanner.SanitizePath(path)})
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	registered := snapshotUninstallNames()
+	for key, name := range registered {
+		if _, ok := registry[key]; !ok {
+			events = append(events, CapturedEvent{Kind: EventRegistryInstalled, AppName: name})
+		}
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
-
-	now := time.Now()
-	e.lastCheckAt = now.Format(time.RFC3339)
-
-	// 清理超过 30 分钟的短时下载与网盘链接记忆缓存
-	kept := e.recentDls[:0]
-	for _, m := range e.recentDls {
-		if now.Sub(m.SeenAt) <= 30*time.Minute {
-			kept = append(kept, m)
-		}
+	if !e.running || ctx.Err() != nil || rev != e.revision {
+		return
 	}
-	e.recentDls = kept
-
-	changed := false
-
-	// 0. 可选：定向捕获剪贴板中的主流网盘分享链接+提取码（严格白名单，绝不存储其他任何剪贴板内容）
-	if e.enableCloudLinkClip {
-		clipText := ReadClipboardTextSafely(context.Background())
-		if cl := ParseCloudShareFromText(clipText); cl != nil && cl.URL != e.lastClipURL {
-			e.lastClipURL = cl.URL
-			// 剪贴板事件仅供用户手动查阅，不作为任何下载的来源。
-			label := strings.ToUpper(cl.Provider) + " 网盘分享链接"
-			e.events = append([]CapturedEvent{{
-				ID:           fmt.Sprintf("ev_%d", time.Now().UnixNano()),
-				Timestamp:    now.Format(time.RFC3339),
-				Kind:         EventCloudLinkCaptured,
-				AppName:      label,
-				SourceURL:    cl.URL,
-				ShareCode:    cl.ShareCode,
-				SourceDomain: extractDomain(cl.URL),
-				Status:       "new",
-			}}, e.events...)
-			changed = true
-		}
+	e.seenDownloads, e.seenPortDirs, e.seenRegApps = downloads, portable, registered
+	e.lastCheckAt = model.NowRFC3339()
+	if link != nil && link.URL != e.lastClipURL {
+		e.lastClipURL = link.URL
+		events = append(events, CapturedEvent{Kind: EventCloudLinkCaptured, AppName: "网盘分享链接",
+			SourceURL: link.URL, ShareCode: link.ShareCode})
 	}
-
-	// 1. 盯住所有下载目录新落盘文件（默认 Downloads + 网盘/迅雷/IDM/微信目录）
-	for _, ddir := range e.allDownloadDirsLocked() {
-		entries, err := os.ReadDir(ddir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
-			}
-			name := ent.Name()
-			fullPath := filepath.Join(ddir, name)
-			lowKey := strings.ToLower(fullPath)
-			if e.seenDownloads[lowKey] {
-				continue
-			}
-			ext := strings.ToLower(filepath.Ext(name))
-			if !targetDownloadExts[ext] {
-				continue
-			}
-			info, err := ent.Info()
-			if err != nil || info.Size() == 0 {
-				continue
-			}
-			e.seenDownloads[lowKey] = true
-			srcURL := scanner.ReadZoneIdentifierURL(fullPath)
-			shareCode := ""
-			// 若文件缺失 ADS，依次尝试 Edge/Chrome 下载历史 tab_url 补救
-			if srcURL == "" {
-				if histURL := LookupBrowserDownloadOrigin(context.Background(), name); histURL != "" {
-					srcURL = histURL
-					if cl := ParseCloudShareFromText(histURL); cl != nil {
-						shareCode = cl.ShareCode
-					}
-				}
-			}
-			domain := extractDomain(srcURL)
-			stem := strings.TrimSuffix(name, filepath.Ext(name))
-
-			e.recentDls = append(e.recentDls, recentDownloadMemo{
-				FileName:  name,
-				StemNorm:  normSimple(stem),
-				SourceURL: srcURL,
-				ShareCode: shareCode,
-				Domain:    domain,
-				SeenAt:    now,
-			})
-
-			e.events = append([]CapturedEvent{{
-				ID:           fmt.Sprintf("ev_%d", time.Now().UnixNano()),
-				Timestamp:    now.Format(time.RFC3339),
-				Kind:         EventDownloadDetected,
-				AppName:      stem,
-				FileName:     name,
-				DisplayPath:  scanner.SanitizePath(fullPath),
-				RawPath:      fullPath,
-				SourceURL:    srcURL,
-				ShareCode:    shareCode,
-				SourceDomain: domain,
-				Status:       "new",
-			}}, e.events...)
-			changed = true
-		}
+	for _, ev := range events {
+		e.recordLocked(ev)
 	}
-
-	// 2. 盯住绿色软件目录新解压出的文件夹，并用短时缓存把刚下载的压缩包来源与提取码自动贴上去
-	for _, pdir := range e.portableDirs {
-		entries, err := os.ReadDir(pdir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range entries {
-			if !ent.IsDir() {
-				continue
-			}
-			fullDir := filepath.Join(pdir, ent.Name())
-			key := strings.ToLower(fullDir)
-			if e.seenPortDirs[key] {
-				continue
-			}
-			e.seenPortDirs[key] = true
-
-			dirNorm := normSimple(ent.Name())
-			srcURL, shareCode, domain, linked := matchRecentDownload(e.recentDls, dirNorm)
-			if srcURL == "" {
-				srcURL = findFirstADSInDir(fullDir)
-				domain = extractDomain(srcURL)
-			}
-
-			e.events = append([]CapturedEvent{{
-				ID:            fmt.Sprintf("ev_%d", time.Now().UnixNano()),
-				Timestamp:     now.Format(time.RFC3339),
-				Kind:          EventPortableExtracted,
-				AppName:       ent.Name(),
-				DisplayPath:   scanner.SanitizePath(fullDir),
-				RawPath:       fullDir,
-				SourceURL:     srcURL,
-				ShareCode:     shareCode,
-				SourceDomain:  domain,
-				LinkedArchive: linked,
-				Status:        "new",
-			}}, e.events...)
-			changed = true
-		}
-	}
-
-	// 3. 盯住卸载注册表新增条目（发现新装软件时自动关联刚刚下载的安装包来源与提取码）
-	curReg := snapshotUninstallNames()
-	for lowName, displayName := range curReg {
-		if _, existed := e.seenRegApps[lowName]; existed {
-			continue
-		}
-		e.seenRegApps[lowName] = displayName
-		srcURL, shareCode, domain, linked := matchRecentDownload(e.recentDls, normSimple(displayName))
-		e.events = append([]CapturedEvent{{
-			ID:            fmt.Sprintf("ev_%d", time.Now().UnixNano()),
-			Timestamp:     now.Format(time.RFC3339),
-			Kind:          EventRegistryInstalled,
-			AppName:       displayName,
-			SourceURL:     srcURL,
-			ShareCode:     shareCode,
-			SourceDomain:  domain,
-			LinkedArchive: linked,
-			Status:        "new",
-		}}, e.events...)
-		changed = true
-	}
-
-	if changed {
-		if len(e.events) > 200 {
-			e.events = e.events[:200]
-		}
+	if len(events) > 0 {
 		e.saveEventsLocked()
 	}
-}
-
-func matchRecentDownload(memos []recentDownloadMemo, targetNorm string) (string, string, string, string) {
-	if len(memos) == 0 {
-		return "", "", "", ""
-	}
-	for i := len(memos) - 1; i >= 0; i-- {
-		m := memos[i]
-		if targetNorm != "" && m.StemNorm != "" &&
-			len(targetNorm) >= 3 && (targetNorm == m.StemNorm || (strings.HasPrefix(m.StemNorm, targetNorm) && m.StemNorm[len(targetNorm)] >= '0' && m.StemNorm[len(targetNorm)] <= '9')) {
-			return m.SourceURL, m.ShareCode, m.Domain, m.FileName
-		}
-	}
-	return "", "", "", ""
-}
-
-func findFirstADSInDir(dir string) string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-	for _, ent := range entries {
-		if !ent.IsDir() && strings.EqualFold(filepath.Ext(ent.Name()), ".exe") {
-			if u := scanner.ReadZoneIdentifierURL(filepath.Join(dir, ent.Name())); u != "" {
-				return u
-			}
-		}
-	}
-	return ""
 }
 
 func snapshotUninstallNames() map[string]string {
@@ -545,74 +292,14 @@ func snapshotUninstallNames() map[string]string {
 				continue
 			}
 			dn, _, err := sk.GetStringValue("DisplayName")
+			component, _, _ := sk.GetIntegerValue("SystemComponent")
+			parent, _, _ := sk.GetStringValue("ParentKeyName")
 			sk.Close()
 			dn = strings.TrimSpace(dn)
-			if err == nil && dn != "" {
+			if err == nil && dn != "" && component == 0 && parent == "" {
 				res[strings.ToLower(dn)] = dn
 			}
 		}
 	}
 	return res
-}
-
-func (e *Engine) statusLocked() WatcherStatus {
-	recent := make([]CapturedEvent, 0, len(e.events))
-	for _, ev := range e.events {
-		if ev.Status != "dismissed" {
-			recent = append(recent, ev)
-		}
-	}
-	sort.SliceStable(recent, func(i, j int) bool {
-		return recent[i].Timestamp > recent[j].Timestamp
-	})
-	if len(recent) > 50 {
-		recent = recent[:50]
-	}
-	return WatcherStatus{
-		Running:             e.running,
-		DownloadsDir:        scanner.SanitizePath(e.downloadsDir),
-		ExtraDownloadDirs:   append([]string(nil), e.extraDownloadDirs...),
-		PortableDirs:        append([]string(nil), e.portableDirs...),
-		EnableCloudLinkClip: e.enableCloudLinkClip,
-		StartedAt:           e.startedAt,
-		LastCheckAt:         e.lastCheckAt,
-		TotalCaptured:       len(recent),
-		RecentEvents:        recent,
-	}
-}
-
-func (e *Engine) loadEvents() {
-	raw, err := os.ReadFile(e.eventsFile)
-	if err != nil {
-		return
-	}
-	_ = json.Unmarshal(raw, &e.events)
-}
-
-func (e *Engine) saveEventsLocked() {
-	_ = os.MkdirAll(filepath.Dir(e.eventsFile), 0o755)
-	if data, err := json.MarshalIndent(e.events, "", "  "); err == nil {
-		_ = os.WriteFile(e.eventsFile, data, 0o600)
-	}
-}
-
-func extractDomain(rawURL string) string {
-	if rawURL == "" {
-		return ""
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(u.Hostname())
-}
-
-func normSimple(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0x4e00 && r <= 0x9fff) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }

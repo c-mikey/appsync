@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/netutil"
+	"golang.org/x/sys/windows/registry"
 )
 
 func (j installJob) getCatalogPackage() (string, func(), error) {
@@ -38,15 +38,13 @@ func (j installJob) getCatalogPackage() (string, func(), error) {
 		cleanup()
 		return "", nil, err
 	}
-	locked, err := lockVerifiedPackage(file, pkg.Digest)
+	locked, err := lockVerifiedPackage(j.ctx, file, pkg.Digest)
 	if err != nil {
 		cleanup()
 		return "", nil, err
 	}
-	signer, err := verifiedSigner(j.ctx, file)
-	if err == nil && !catalogSignerMatches(pkg.ID, signer) {
-		err = errors.New("安装包签名与预期厂商不符，已停止")
-	}
+	j.progress(j.channel, StatusVerifying, 84, "文件摘要已核对，正在验证 Windows 数字签名。大型安装包可能需要几分钟")
+	signer, err := verifyCatalogFile(j.ctx, file, pkg)
 	if err != nil {
 		locked.Close()
 		cleanup()
@@ -54,6 +52,93 @@ func (j installJob) getCatalogPackage() (string, func(), error) {
 	}
 	j.change(func(t *InstallTask) { t.Signer = signer })
 	return file, func() { locked.Close(); cleanup() }, nil
+}
+
+func verifyCatalogFile(ctx context.Context, file string, pkg CatalogPackage) (string, error) {
+	info, err := verifiedWindowsFile(ctx, file)
+	if err != nil {
+		return "", err
+	}
+	if !catalogSignerMatches(pkg.ID, info.Signer) {
+		return "", errors.New("安装包签名与预期厂商不符，已停止")
+	}
+	if desktopCatalogID(pkg.ID) && !matchesDesktopInstaller(pkg, info) {
+		return "", errors.New("安装包的产品信息或版本与所选软件不符，已停止")
+	}
+	return info.Signer, nil
+}
+
+func matchesDesktopInstaller(pkg CatalogPackage, info signedWindowsFile) bool {
+	if !pkg.validDownload() || info.FileVersion != pkg.Version || info.ProductVersion != pkg.Version {
+		return false
+	}
+	switch pkg.ID {
+	case "Tencent.WorkBuddy":
+		return info.Product == "WorkBuddy" && info.Company == info.Signer
+	case "Tencent.ima-copilot":
+		return info.Product == "ima installer" && info.Company == "Tencent" && info.Original == "ima_installer.exe"
+	case "ByteDance.JianyingPro":
+		// Localized product names vary by the resource translation. The
+		// original executable name is invariant across these editions.
+		return info.Company == "ByteDance" && info.Original == "JianyingPro"
+	}
+	return false
+}
+
+// Some launchers report an engine or bootstrap version, not the product
+// version. Confirm both the registered launcher and its signed companion.
+func (pkg CatalogPackage) VerifyLauncherVersion(ctx context.Context, t CatalogTarget, binary string) bool {
+	if !pkg.MatchesInstallation(t) || !pkg.validDownload() || !filepath.IsAbs(t.Entry) ||
+		len(filepath.VolumeName(t.Entry)) != 2 || !numericCatalogVersion.MatchString(binary) {
+		return false
+	}
+	dir := filepath.Dir(t.Entry)
+	var companion string
+	switch pkg.ID {
+	case "Tencent.ima-copilot":
+		if !strings.EqualFold(t.Registration, `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ima.copilot`) {
+			return false
+		}
+		key, err := registry.OpenKey(registry.CURRENT_USER, strings.TrimPrefix(t.Registration, `HKCU\`), registry.QUERY_VALUE)
+		if err != nil {
+			return false
+		}
+		engine, _, err := key.GetStringValue("Version")
+		location, _, locErr := key.GetStringValue("InstallLocation")
+		key.Close()
+		if err != nil || locErr != nil || engine != binary || !strings.EqualFold(filepath.Clean(location), dir) {
+			return false
+		}
+		companion = filepath.Join(dir, "uninstall", "ImaUninstall.exe")
+	case "ByteDance.JianyingPro":
+		companion = filepath.Join(dir, pkg.Version, "JianyingPro.exe")
+	default:
+		return false
+	}
+	for _, file := range []string{t.Entry, companion} {
+		real, err := filepath.EvalSymlinks(file)
+		if err != nil || !strings.EqualFold(real, file) {
+			return false
+		}
+		info, err := verifiedWindowsFile(ctx, file)
+		if err != nil || !catalogSignerMatches(pkg.ID, info.Signer) {
+			return false
+		}
+		if file == t.Entry {
+			if info.ProductVersion != binary {
+				return false
+			}
+			continue
+		}
+		if info.FileVersion != pkg.Version || !strings.EqualFold(info.Original, filepath.Base(file)) {
+			return false
+		}
+		if pkg.ID == "Tencent.ima-copilot" {
+			return info.Company == "Tencent" && info.ProductVersion == pkg.Version
+		}
+		return info.Company == "ByteDance" && info.Product == "JianyingPro"
+	}
+	return false
 }
 
 func (j installJob) downloadCatalogFile(pkg CatalogPackage, file string) error {
@@ -93,10 +178,7 @@ func (j installJob) downloadCatalogWithClients(pkg CatalogPackage, file string, 
 			}
 			// saveResponse creates this file exclusively in an isolated job
 			// directory. Never append to a partial file or retry a bad digest.
-			// os.PathError also implements net.Error. Do not treat an existing
-			// target or any filesystem failure as an interrupted connection.
-			var networkErr *net.OpError
-			if errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &networkErr) {
+			if errors.Is(err, errInterruptedDownload) {
 				if i+1 == len(clients) || os.Remove(file) != nil {
 					return errors.New("下载中断，未能取得完整安装包，请稍后重试")
 				}

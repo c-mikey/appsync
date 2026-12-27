@@ -3,6 +3,7 @@
 package installer
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -33,6 +34,10 @@ type manualPackageError struct {
 
 const maxDownloadSize = 3 << 30
 
+// Only body read failures can authorize removing a newly created partial
+// file. A path error or an unexpected digest must never trigger a retry.
+var errInterruptedDownload = errors.New("下载中断，未能取得完整文件")
+
 func (e *manualPackageError) Error() string { return e.reason }
 func (e *manualPackageError) Unwrap() error { return e.cause }
 
@@ -58,7 +63,11 @@ func defaultInstallChannel(app model.AppEntry) string {
 }
 
 func automaticSource(app model.AppEntry) bool {
-	return !app.CustomLocked && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(app.Source.ResolvedBy)), "ai")
+	return !app.CustomLocked && !unconfirmedSource(app.Source)
+}
+
+func unconfirmedSource(src model.SourceInfo) bool {
+	return src.Kind == scanner.MetadataWebsiteKind || strings.HasPrefix(strings.ToLower(strings.TrimSpace(src.ResolvedBy)), "ai")
 }
 
 func (j installJob) sourceCanAutoInstall() bool {
@@ -79,6 +88,11 @@ func installationIssue(err error) installResult {
 
 // ManualDownloadPage is shared by the listing, confirmation and launch paths.
 func ManualDownloadPage(src model.SourceInfo) string {
+	// An unverified registration URL or AI suggestion is a clue for the
+	// owner to inspect, not a download instruction for a second computer.
+	if unconfirmedSource(src) {
+		return ""
+	}
 	for _, candidate := range []string{src.DownloadPageURL, src.HomepageURL} {
 		u, err := url.Parse(strings.TrimSpace(candidate))
 		if err != nil || u == nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
@@ -147,12 +161,9 @@ func (j installJob) getPackage(channel, name, rawURL, want string, expectedSize 
 	}
 	file := filepath.Join(dir, name)
 	j.progress(channel, StatusDownloading, 20, "正在下载 "+name)
-	resp, err := netutil.DoGitHubAssetRequest(j.ctx, 10*time.Minute, rawURL, headers)
-	if err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	sum, err := j.saveResponse(resp, file, expectedSize)
+	sum, err := j.downloadRelease(channel, file, expectedSize, func() (*http.Response, error) {
+		return netutil.DoGitHubAssetRequest(j.ctx, 10*time.Minute, rawURL, headers)
+	})
 	if err != nil {
 		cleanup()
 		return "", nil, err
@@ -164,6 +175,26 @@ func (j installJob) getPackage(channel, name, rawURL, want string, expectedSize 
 	}
 	j.change(func(task *InstallTask) { task.SHA256 = sum })
 	return file, cleanup, nil
+}
+
+func (j installJob) downloadRelease(channel, file string, size int64, request func() (*http.Response, error)) (string, error) {
+	for attempt := 0; ; attempt++ {
+		if err := j.ctx.Err(); err != nil {
+			return "", err
+		}
+		resp, err := request()
+		if err != nil {
+			return "", err
+		}
+		sum, err := j.saveResponse(resp, file, size)
+		if j.ctx.Err() != nil {
+			return "", j.ctx.Err()
+		}
+		if attempt > 0 || !errors.Is(err, errInterruptedDownload) || os.Remove(file) != nil {
+			return sum, err
+		}
+		j.progress(channel, StatusDownloading, 20, "连接中断，正在重新下载 "+filepath.Base(file))
+	}
 }
 
 func validPackageName(name string) bool {
@@ -180,30 +211,52 @@ func checkPackageDigest(want, actual string) error {
 	return nil
 }
 
-func (j installJob) getPeerPackage(p *peer.PairedPeerInfo) (string, func(), error) {
+// PreflightPeerEntry pins the selected machine's current executable before
+// asking the user to confirm. No program files are downloaded here.
+func PreflightPeerEntry(ctx context.Context, app model.AppEntry, p *peer.PairedPeerInfo) (string, error) {
+	if p == nil || p.MachineID == "" || app.AppID == "" {
+		return "", errors.New("缺少直传授权，请在对方开启共享后重新配对")
+	}
+	j := installJob{ctx: ctx, app: app, version: strings.TrimSpace(app.Version)}
+	resp, err := j.requestPeerPackage(p, http.MethodHead, 20*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	values := resp.Header.Values("X-AppSync-Entry-SHA256")
+	if len(values) != 1 || len(values[0]) != 64 || netutil.SHA256Hex(values[0]) == "" {
+		return "", errors.New("对方未返回有效的主程序摘要，请更新对方的 AppSync 后重新核对")
+	}
+	return netutil.SHA256Hex(values[0]), nil
+}
+
+func (j installJob) requestPeerPackage(p *peer.PairedPeerInfo, method string, timeout time.Duration) (*http.Response, error) {
 	if !j.app.PortableShareAvailable || j.app.InstallKind != model.InstallKindPortable {
-		return "", nil, &manualPackageError{reason: "该软件尚未确认可在配对设备上直传"}
+		return nil, &manualPackageError{reason: "该软件尚未确认可在配对设备上直传"}
 	}
 	if j.version == "" || strings.TrimSpace(j.app.Version) != j.version {
-		return "", nil, &manualPackageError{reason: "直传需要与对方清单相同的确认版本，请刷新后重新确认"}
+		return nil, &manualPackageError{reason: "直传需要与对方清单相同的确认版本，请刷新后重新确认"}
 	}
 	if p == nil || !p.Durable || p.BaseURL == "" || p.AuthToken == "" {
-		return "", nil, &manualPackageError{reason: "未找到可用的局域网直传授权，请重新配对"}
+		return nil, &manualPackageError{reason: "未找到可用的局域网直传授权，请重新配对"}
 	}
 	endpoint, err := url.Parse(p.BaseURL)
 	if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || endpoint.RawQuery != "" ||
 		endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") || !isDirectPeerIP(net.ParseIP(endpoint.Hostname())) {
-		return "", nil, errors.New("配对设备的局域网地址无效")
+		return nil, errors.New("配对设备的局域网地址无效")
 	}
 	endpoint.Path = "/api/portable-zip"
 	endpoint.RawQuery = url.Values{"appId": {j.app.AppID}, "version": {j.version}}.Encode()
-	req, err := http.NewRequestWithContext(j.ctx, http.MethodGet, endpoint.String(), nil)
+	req, err := http.NewRequestWithContext(j.ctx, method, endpoint.String(), nil)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	req.Header.Set("X-AppSync-Token", p.AuthToken)
+	if p.MachineID != "" {
+		req.Header.Set("X-AppSync-Machine-ID", p.MachineID)
+	}
 	client := &http.Client{
-		Timeout:   10 * time.Minute,
+		Timeout:   timeout,
 		Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -211,23 +264,46 @@ func (j installJob) getPeerPackage(p *peer.PairedPeerInfo) (string, func(), erro
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("无法连接配对设备，请检查共享状态：%w", err)
+		if j.ctx.Err() != nil {
+			return nil, j.ctx.Err()
+		}
+		return nil, errors.New("无法连接配对电脑，请在对方开启共享后重试")
 	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		resp.Body.Close()
-		return "", nil, &manualPackageError{reason: "配对设备的直传授权已失效，请重新配对"}
+		return nil, &manualPackageError{reason: "配对设备的直传授权已失效，请重新配对"}
 	case http.StatusConflict, http.StatusForbidden:
 		resp.Body.Close()
-		return "", nil, &manualPackageError{reason: "对方版本或软件共享范围已变更，请刷新并重新确认"}
+		return nil, &manualPackageError{reason: "对方版本或软件共享范围已变更，请刷新并重新确认"}
+	case http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		resp.Body.Close()
+		return nil, &manualPackageError{reason: "对方版本不支持直传文件核对，请先更新对方的 AppSync"}
+	case http.StatusUnprocessableEntity:
+		resp.Body.Close()
+		return nil, &manualPackageError{reason: "对方无法提供完整的程序入口，请刷新清单或使用发布者提供的安装包"}
 	case http.StatusOK:
 	default:
 		resp.Body.Close()
-		return "", nil, fmt.Errorf("配对设备直传失败 HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("配对设备直传失败 HTTP %d", resp.StatusCode)
+	}
+	ids := resp.Header.Values("X-AppSync-Machine-ID")
+	if (len(ids) != 0 || method == http.MethodHead || j.peerEntryDigest != "") &&
+		(len(ids) != 1 || strings.TrimSpace(ids[0]) != p.MachineID || p.MachineID == "") {
+		resp.Body.Close()
+		return nil, &manualPackageError{reason: "无法核实配对电脑，请确认两端已更新并重新配对"}
 	}
 	if versions := resp.Header.Values("X-AppSync-App-Version"); len(versions) != 1 || strings.TrimSpace(versions[0]) != j.version {
 		resp.Body.Close()
-		return "", nil, &manualPackageError{reason: "配对设备未确认所选版本，请刷新并重新确认"}
+		return nil, &manualPackageError{reason: "配对设备未确认所选版本，请刷新并重新确认"}
+	}
+	return resp, nil
+}
+
+func (j installJob) getPeerPackage(p *peer.PairedPeerInfo) (string, func(), error) {
+	resp, err := j.requestPeerPackage(p, http.MethodGet, 10*time.Minute)
+	if err != nil {
+		return "", nil, err
 	}
 	dir, cleanup, err := j.newDownloadDir()
 	if err != nil {
@@ -250,6 +326,9 @@ func isDirectPeerIP(ip net.IP) bool {
 }
 
 func (j installJob) transferPeerPackage(p *peer.PairedPeerInfo) installResult {
+	if j.peerEntryDigest == "" || netutil.SHA256Hex(j.peerEntryDigest) != j.peerEntryDigest {
+		return installResult{status: StatusUnverified, message: "直传主程序尚未核对，请返回安装确认页重试"}
+	}
 	j.progress("lan_peer", StatusResolving, 10, "正在向配对设备核对软件版本")
 	file, cleanup, err := j.getPeerPackage(p)
 	if err != nil {
@@ -313,11 +392,15 @@ func (j installJob) saveResponse(resp *http.Response, dest string, expectedSize 
 			break
 		}
 		if readErr != nil {
-			return "", readErr
+			if j.ctx.Err() != nil {
+				return "", j.ctx.Err()
+			}
+			return "", errInterruptedDownload
 		}
 	}
-	if written == 0 || (resp.ContentLength >= 0 && written != resp.ContentLength) {
-		return "", errors.New("下载附件不完整")
+	if written == 0 || (resp.ContentLength >= 0 && written != resp.ContentLength) ||
+		(expectedSize > 0 && written < expectedSize && resp.ContentLength < 0) {
+		return "", errInterruptedDownload
 	}
 	if expectedSize > 0 && written != expectedSize {
 		return "", errors.New("下载附件大小与发布记录不一致")

@@ -36,6 +36,8 @@ func applyMicrosoft365Pages(apps []model.AppEntry, meta map[string]LocalAppMeta)
 				!sameIdentityValue(comparableVersion(m.ExeVersion), comparableVersion(suite.Version)) {
 				continue
 			}
+			m.SuiteName = suite.DisplayName
+			meta[app.AppID] = m
 			if canOfferProductPage(apps[i]) {
 				apps[i].Source, apps[i].SourceStatus = page, model.SourceIdentified
 			}

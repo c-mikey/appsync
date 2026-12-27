@@ -3,10 +3,14 @@
 import snapshot from "appsync-capture";
 
 export const Window = { IsMaximised: async () => false };
+export const Events = { On: () => () => {} };
 export const Browser = {};
+export const Dialogs = {};
 export const api = {
+  reportWindowReady: async () => {},
   getConfig: async () => ({ machineName: snapshot.scan.manifest.machineName }),
   getLastScan: async () => snapshot.scan,
+  getInstallBatchState: async () => ({ running: false, tasks: [] }),
   listSyncedMachines: async () => snapshot.list,
   compareWithMachine: async id => {
     if (id !== snapshot.diff.remoteMachineId) throw Error("Missing recorded comparison");
@@ -27,7 +31,7 @@ export const api = {
   consumePendingEnrollPath: async () => "",
   isAutoStartEnabled: async () => false,
   getAppVersion: async () => "",
-  getShareStatus: async () => ({}),
+  getShareActivity: async () => ({hosting: false, waitingForPeer: false}),
   checkAllUpdates: async () => { throw new Error("Update checks disabled during capture"); },
   checkAppSelfUpdate: async () => null,
 };

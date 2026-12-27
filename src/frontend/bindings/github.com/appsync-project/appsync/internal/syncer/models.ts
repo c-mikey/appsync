@@ -52,6 +52,11 @@ export class MachineSummary {
     "appCount": number;
     "isCurrent": boolean;
 
+    /**
+     * Local UI only. Never written into a shared manifest.
+     */
+    "refreshMode"?: string;
+
     /** Creates a new MachineSummary instance. */
     constructor($$source: Partial<MachineSummary> = {}) {
         if (!("machineId" in $$source)) {

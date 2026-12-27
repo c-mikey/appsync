@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
@@ -22,9 +23,12 @@ type LocalAppMeta struct {
 	PEPublisher          string            `json:"-"`
 	RegisteredLauncher   string            `json:"-"`
 	InactiveEntry        string            `json:"-"`
+	PythonIdleShortcut   bool              `json:"-"`
 	DisplayIcon          string            `json:"-"`
 	StartID              string            `json:"-"`
 	PackageVersion       string            `json:"-"`
+	BundleUpgradeCode    string            `json:"-"`
+	SuiteName            string            `json:"-"`
 	Manual               bool              `json:"manual,omitempty"`
 	ExeVersion           string            `json:"exeVersion,omitempty"`
 	AppID                string            `json:"appId"`
@@ -51,6 +55,7 @@ type candidateApp struct {
 	UninstallString      string
 	QuietUninstallString string
 	RegKeyPath           string
+	BundleUpgradeCode    string
 	WinGetPackageID      string
 	WinGetSourceID       string
 	InstallKind          model.InstallKind
@@ -61,15 +66,36 @@ type candidateApp struct {
 	UserAssistRuns       int
 	RegisteredLauncher   string
 	InactiveEntry        string
+	PythonIdleShortcut   bool
 	InferredEntry        bool
+}
+
+func inWindowsDirectory(key string) bool {
+	systemRoot := firstNonEmpty(os.Getenv("SystemRoot"), `C:\Windows`)
+	return key == windowsPathKey(systemRoot) || pathInside(key, systemRoot)
 }
 
 func isSystemPath(p string) bool {
 	key := windowsPathKey(p)
-	systemRoot := firstNonEmpty(os.Getenv("SystemRoot"), `C:\Windows`)
-	return key == windowsPathKey(systemRoot) || pathInside(key, systemRoot) ||
+	return inWindowsDirectory(key) ||
 		strings.Contains(key+`\`, `\windowsapps\`) ||
 		strings.Contains(key+`\`, `\program files\common files\microsoft shared\`)
+}
+
+// IsWindowsInboxPath checks manual entries, which may bypass Start app discovery.
+// WindowsApps also contains third-party software, so require the package identity.
+func IsWindowsInboxPath(path string) bool {
+	key := windowsPathKey(path)
+	if inWindowsDirectory(key) {
+		return true
+	}
+	_, rest, ok := strings.Cut(key, `\windowsapps\`)
+	if !ok {
+		return false
+	}
+	dir, _, _ := strings.Cut(rest, `\`)
+	parts := strings.Split(dir, "_")
+	return len(parts) == 5 && IsWindowsInboxFamily(parts[0]+"_"+parts[4])
 }
 
 // ScanLocalMachine 执行纯本地离线扫描。
@@ -83,21 +109,29 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	start := time.Now()
 
 	userAssistRuns, muiCache := scanUserAssistAndMuiCache()
-	candidates, shortcutExeSet, shortcutIcons, storeScanErr := discoverWindowsCandidates(ctx, portableDirs, managedPortableRoots, userAssistRuns, muiCache)
-
+	// Packaged apps need no desktop PE lookup. Enumerate them while reading
+	// shortcuts and executable metadata, then merge in deterministic order.
+	var wg sync.WaitGroup
+	var packages []msixPackage
+	var storeScanErr error
+	wg.Go(func() { packages, storeScanErr = scanMSIXPackages(ctx, userAssistRuns) })
+	candidates, shortcutExeSet, shortcutIcons := discoverDesktopCandidates(ctx, portableDirs, managedPortableRoots, muiCache)
 	exeList := make([]string, 0, len(candidates))
 	for _, c := range candidates {
 		if c.ExePath != "" {
 			exeList = append(exeList, c.ExePath)
 		}
 	}
-	peMap := batchOfflinePEAndCertInfo(ctx, exeList)
+	native, fallback := nativePEBatch(ctx, exeList)
+	peMap, verifiedSigners := verifyDesktopMetadata(ctx, candidates, native, fallback, readPowerShellPEMetadata, TrustedWindowsFile)
+	wg.Wait()
+	candidates = appendWindowsPackages(candidates, packages)
 
 	now := model.NowRFC3339()
 	dedupApps := make(map[string]model.AppEntry)
 	localMetaMap := make(map[string]LocalAppMeta)
 
-	for _, c := range candidates {
+	for i, c := range candidates {
 		exeLow := windowsPathKey(c.ExePath)
 		pe := peMap[exeLow]
 		if c.InferredEntry && !matchesRegisteredProduct(c, pe) {
@@ -113,7 +147,12 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if isSelfApp(c.Name, c.ExePath, pe.ProductName) {
 			continue
 		}
-		if c.DiscoverySource == "registry" && c.ExePath != "" && (isComponentExecutable(c.ExePath, pe) || isOSBuiltin(c.Name, pe.ProductName)) {
+		windowsTool := isWindowsComponent(firstNonEmpty(pe.CompanyName, c.Publisher), pe.ProductName, filepath.Base(c.ExePath))
+		if windowsTool && (c.DiscoverySource != "registry" || normalizeKey(c.Publisher) == "microsoftcorporation") {
+			continue
+		}
+		// A third-party registration can point to a Windows executable for its icon.
+		if c.DiscoverySource == "registry" && c.ExePath != "" && (isComponentExecutable(c.ExePath, pe) || windowsTool) {
 			c.ExePath, exeLow, pe = "", "", peMeta{}
 		}
 		if IsFilteredInventoryEntry(model.AppEntry{
@@ -127,7 +166,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if isUninstallerOrHelper(c.ExePath, c.Name) || isUninstallerOrHelper(c.ExePath, pe.ProductName) {
 			continue
 		}
-		if c.DiscoverySource != "registry" && c.DiscoverySource != "msix" && (isOSBuiltin(c.Name, pe.ProductName) || isComponentExecutable(c.ExePath, pe)) {
+		if c.DiscoverySource != "registry" && c.DiscoverySource != "msix" && isComponentExecutable(c.ExePath, pe) {
 			continue
 		}
 		if noiseNameRe.MatchString(pe.ProductName) || noiseNameRe.MatchString(c.Name) {
@@ -158,10 +197,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 
 		version := NormalizeVersion(firstNonEmpty(c.Version, pe.ProductVersion))
 		publisher := firstNonEmpty(c.Publisher, pe.CompanyName)
-		displayName := c.Name
-		if (c.DiscoverySource == "muicache" || c.DiscoverySource == "portable_dir") && strings.TrimSpace(pe.ProductName) != "" {
-			displayName = pe.ProductName
-		}
+		displayName := c.displayName(pe)
 		app := model.AppEntry{
 			DisplayName: displayName, Publisher: publisher, PEProductName: pe.ProductName,
 			DiscoverySource: c.DiscoverySource, SignerSubject: pe.Signer,
@@ -169,7 +205,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		if c.DiscoverySource == "registry" {
 			app.Publisher = c.Publisher
 		}
-		if hasVerifiedCatalogSigner(c.ExePath, app) {
+		if c.ExePath != "" && i < len(verifiedSigners) && verifiedSigners[i] {
 			app.ClueSignals = []string{"verified_product_signer"}
 		}
 		source, exactSignals, clueSignals := windowsSource(c, app, electron, updaterMeta, goMod, zoneURL)
@@ -186,7 +222,7 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 
 		tier := model.Tier3Unknown
 		srcStatus := model.SourceUnresolved
-		if source.Kind != "unknown" {
+		if source.Kind != "unknown" && source.Kind != MetadataWebsiteKind {
 			tier = model.Tier1Exact
 			srcStatus = model.SourceIdentified
 		} else if len(clueSignals) > 0 {
@@ -195,6 +231,11 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 		}
 
 		appID := buildAppID(displayName, publisher, source)
+		// Keep existing app IDs and source overrides stable when enriching
+		// an otherwise generic device shortcut with a signed product label.
+		if label := signedDeviceManagerLabel(c, pe, candidates); label != "" {
+			displayName = label
+		}
 		installPath := c.InstallLocation
 		if installPath == "" && c.ExePath != "" {
 			installPath = filepath.Dir(c.ExePath)
@@ -231,11 +272,12 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 
 		meta := LocalAppMeta{
 			DisplayIcon: c.DisplayIcon, StartID: c.StartID, PackageVersion: c.Version, PEPublisher: pe.CompanyName,
-			RegisteredLauncher: c.RegisteredLauncher, InactiveEntry: c.InactiveEntry,
+			RegisteredLauncher: c.RegisteredLauncher, InactiveEntry: c.InactiveEntry, PythonIdleShortcut: c.PythonIdleShortcut,
 			AppID: appID, DisplayName: displayName, Publisher: strings.TrimSpace(publisher),
 			InstallKind: c.InstallKind, RawInstallDir: installPath, RawExePath: c.ExePath, ExeVersion: NormalizeVersion(pe.ProductVersion),
 			UninstallString: c.UninstallString, QuietUninstallString: c.QuietUninstallString,
 			RegKeyPath: c.RegKeyPath, MSIXFamily: msixFamily,
+			BundleUpgradeCode: c.BundleUpgradeCode,
 		}
 		dedupKey := ""
 		for existingKey, existing := range dedupApps {
@@ -330,13 +372,14 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	return model.ScanResult{
 		Summary: summary,
 		Manifest: model.MachineManifest{
-			SchemaVersion: model.CurrentSchemaVersion,
-			MachineID:     machineID,
-			MachineName:   machineName,
-			OS:            runtime.GOOS,
-			Arch:          runtime.GOARCH,
-			UpdatedAt:     now,
-			Apps:          allEntries,
+			SchemaVersion:       model.CurrentSchemaVersion,
+			MachineID:           machineID,
+			MachineName:         machineName,
+			OS:                  runtime.GOOS,
+			Arch:                runtime.GOARCH,
+			UpdatedAt:           now,
+			StoreScanIncomplete: storeScanErr != nil,
+			Apps:                allEntries,
 		},
 	}, localMetaMap
 }
@@ -362,18 +405,6 @@ func isSelfApp(name, exePath, peProduct string) bool {
 		return true
 	}
 	if strings.EqualFold(strings.TrimSpace(name), "appsync") || strings.EqualFold(strings.TrimSpace(peProduct), "appsync") {
-		return true
-	}
-	return false
-}
-
-func isOSBuiltin(name, peProduct string) bool {
-	prodLow := strings.ToLower(peProduct)
-	if strings.Contains(prodLow, "windows") && strings.Contains(prodLow, "operating system") {
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "internet explorer", "wordpad", "windows media player":
 		return true
 	}
 	return false
@@ -444,16 +475,6 @@ func buildAppID(displayName, publisher string, src model.SourceInfo) string {
 		return pub + "." + name
 	}
 	return "app." + name
-}
-
-func extractSignerCN(subject string) string {
-	for _, part := range strings.Split(subject, ",") {
-		p := strings.TrimSpace(part)
-		if strings.HasPrefix(p, "CN=") {
-			return strings.Trim(strings.TrimPrefix(p, "CN="), `"`)
-		}
-	}
-	return subject
 }
 
 func prefersCandidate(candidate, current model.AppEntry) bool {

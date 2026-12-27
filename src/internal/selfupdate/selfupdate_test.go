@@ -33,6 +33,10 @@ func TestCompareSemVer(t *testing.T) {
 		{"v0.2.0", "0.1.0", 1},
 		{"v0.4.1", "v0.4.1-preview", 1},
 		{"v0.4.1-preview", "0.4.1", -1},
+		{"v0.5.3-preview.3", "0.5.3-preview.2", 1},
+		{"0.5.3-preview.2", "0.5.3-preview.10", -1},
+		{"0.5.3-preview.2+darwin", "v0.5.3-preview.2+win", 0},
+		{"v0.5.3", "v0.5.3-rc.9", 1},
 		{"0.4.1+win-x64", "v0.4.1", 0},
 		{"v0.1.10", "v0.1.2", 1},
 		{"0.1.0", "v0.1.0", 0},
@@ -52,6 +56,21 @@ func TestParseSHA256Sums(t *testing.T) {
 	got := parseSHA256Sums(content, "AppSync-v0.2.0-windows-amd64.exe")
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestInvalidTagDoesNotReportLatestOrAllowUpdate(t *testing.T) {
+	for _, tag := range []string{"", "nightly", "v0.bad.2", "v0.5.3-preview.03", "vv0.5.3"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"tag_name":%q}`, tag)
+		}))
+		m := NewManager()
+		m.apiBase, m.webBase, m.proxyFn = server.URL, server.URL, nil
+		_, err := m.Check(t.Context(), "")
+		server.Close()
+		if err == nil || m.GetState().Stage != "error" || m.last != nil {
+			t.Fatalf("bad version %q was accepted: %v", tag, err)
+		}
 	}
 }
 

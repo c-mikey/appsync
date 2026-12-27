@@ -24,6 +24,7 @@ type rawRegApp struct {
 	UninstallString      string
 	QuietUninstallString string
 	RegKeyPath           string
+	BundleUpgradeCode    string
 	WinGetPackageID      string
 	WinGetSourceID       string
 	InferredEntry        bool
@@ -170,6 +171,10 @@ func scanUninstallRegistry() []rawRegApp {
 			quietUninst := strings.TrimSpace(readRegStr(sk, "QuietUninstallString"))
 			wingetPackageID := readRegStr(sk, "WinGetPackageIdentifier")
 			wingetSourceID := readRegStr(sk, "WinGetSourceIdentifier")
+			var upgradeCode string
+			if codes, _, err := sk.GetStringsValue("BundleUpgradeCode"); err == nil && len(codes) == 1 {
+				upgradeCode = strings.ToUpper(strings.TrimSpace(codes[0]))
+			}
 			sk.Close()
 
 			regHivePrefix := "HKLM"
@@ -215,6 +220,7 @@ func scanUninstallRegistry() []rawRegApp {
 				UninstallString:      uninstStr,
 				QuietUninstallString: quietUninst,
 				RegKeyPath:           fullRegKey,
+				BundleUpgradeCode:    upgradeCode,
 				WinGetPackageID:      wingetPackageID,
 				WinGetSourceID:       wingetSourceID,
 				InferredEntry:        inferredEntry,

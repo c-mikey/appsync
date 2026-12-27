@@ -58,14 +58,15 @@ type SourceInfo struct {
 
 // BackupAsset 指向同一私有仓库 GitHub Releases Assets 的兜底包
 type BackupAsset struct {
-	Version    string `json:"version,omitempty"`
-	ReleaseTag string `json:"releaseTag"`
-	AssetName  string `json:"assetName"`
-	AssetID    int64  `json:"assetId,omitempty"`
-	APIURL     string `json:"apiUrl,omitempty"`
-	SHA256     string `json:"sha256"`
-	SizeBytes  int64  `json:"sizeBytes"`
-	UploadedAt string `json:"uploadedAt"`
+	RepositoryKey string `json:"repositoryKey,omitempty"`
+	Version       string `json:"version,omitempty"`
+	ReleaseTag    string `json:"releaseTag"`
+	AssetName     string `json:"assetName"`
+	AssetID       int64  `json:"assetId,omitempty"`
+	APIURL        string `json:"apiUrl,omitempty"`
+	SHA256        string `json:"sha256"`
+	SizeBytes     int64  `json:"sizeBytes"`
+	UploadedAt    string `json:"uploadedAt"`
 }
 
 // UsageSignals 用于判断软件是否「真正用过」的本地痕迹
@@ -104,13 +105,15 @@ type AppEntry struct {
 
 // MachineManifest 单台设备的软件清单（对应 machines/<machineId>.json）
 type MachineManifest struct {
-	SchemaVersion string     `json:"schemaVersion"`
-	MachineID     string     `json:"machineId"`
-	MachineName   string     `json:"machineName"`
-	OS            string     `json:"os"`
-	Arch          string     `json:"arch"`
-	UpdatedAt     string     `json:"updatedAt"`
-	Apps          []AppEntry `json:"apps"`
+	SchemaVersion string `json:"schemaVersion"`
+	MachineID     string `json:"machineId"`
+	MachineName   string `json:"machineName"`
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
+	UpdatedAt     string `json:"updatedAt"`
+	// Only the absence of package inventory is shared, never the local error.
+	StoreScanIncomplete bool       `json:"storeScanIncomplete,omitempty"`
+	Apps                []AppEntry `json:"apps"`
 }
 
 // ScanSummary 本次本地扫描的汇总统计
@@ -163,22 +166,23 @@ type DiffItem struct {
 
 // DiffResult 两台机器清单对比结果
 type DiffResult struct {
-	LocalMachineID      string     `json:"localMachineId"`
-	LocalMachineName    string     `json:"localMachineName"`
-	RemoteMachineID     string     `json:"remoteMachineId"`
-	RemoteMachineName   string     `json:"remoteMachineName"`
-	ComparedAt          string     `json:"comparedAt"`
-	MissingCount        int        `json:"missingCount"`
-	OutdatedCount       int        `json:"outdatedCount"`
-	LocalOnlyCount      int        `json:"localOnlyCount"`
-	SyncedCount         int        `json:"syncedCount"`
-	LocalNewerCount     int        `json:"localNewerCount"`
-	VersionUnknownCount int        `json:"versionUnknownCount"`
-	AmbiguousCount      int        `json:"ambiguousCount"`
-	Freshness           string     `json:"freshness"`
-	RemoteUpdatedAt     string     `json:"remoteUpdatedAt"`
-	RefreshError        string     `json:"refreshError,omitempty"`
-	Items               []DiffItem `json:"items"`
+	LocalMachineID            string     `json:"localMachineId"`
+	LocalMachineName          string     `json:"localMachineName"`
+	RemoteMachineID           string     `json:"remoteMachineId"`
+	RemoteMachineName         string     `json:"remoteMachineName"`
+	ComparedAt                string     `json:"comparedAt"`
+	MissingCount              int        `json:"missingCount"`
+	OutdatedCount             int        `json:"outdatedCount"`
+	LocalOnlyCount            int        `json:"localOnlyCount"`
+	SyncedCount               int        `json:"syncedCount"`
+	LocalNewerCount           int        `json:"localNewerCount"`
+	VersionUnknownCount       int        `json:"versionUnknownCount"`
+	AmbiguousCount            int        `json:"ambiguousCount"`
+	Freshness                 string     `json:"freshness"`
+	RemoteUpdatedAt           string     `json:"remoteUpdatedAt"`
+	RemoteStoreScanIncomplete bool       `json:"remoteStoreScanIncomplete,omitempty"`
+	RefreshError              string     `json:"refreshError,omitempty"`
+	Items                     []DiffItem `json:"items"`
 }
 
 // NowRFC3339 统一时间戳格式

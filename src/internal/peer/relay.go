@@ -3,13 +3,16 @@ package peer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
@@ -57,6 +60,9 @@ func publishBundleToTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 	if relayBaseURL == "" {
 		relayBaseURL = DefaultPublicRelayURL
 	}
+	if _, err := publicRelayAddress(relayBaseURL); err != nil {
+		return err
+	}
 	rawJSON, err := MarshalPeerBundle(bundle.Manifest, bundle.Icons)
 	if err != nil {
 		return err
@@ -84,12 +90,11 @@ func publishBundleToTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 		return req, nil
 	})
 	if err != nil {
-		return fmt.Errorf("连接零服务器公共中继 (%s) 失败: %w", relayBaseURL, err)
+		return relayTransportError("上传加密清单失败", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("公共中继返回 HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return relayHTTPError("公共中继拒绝发布清单", resp.StatusCode)
 	}
 	return nil
 }
@@ -97,14 +102,57 @@ func publishBundleToTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 // ErrRelayNotFound 表示频道内尚无任何密文消息（用于区分「尚未有对方回传」与网络故障）
 var ErrRelayNotFound = errors.New("未找到该配对码对应的清单（请确认对方电脑已点击「生成公网配对码」且输入无误）")
 
+func publicRelayAddress(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil, errors.New("公共中继地址无效，请输入 HTTP 或 HTTPS 地址")
+	}
+	return u, nil
+}
+
+// Transport errors can include credentials, topic URLs, and proxy addresses.
+// Return only the error class that helps the user decide how to retry.
+func relayTransportError(operation string, err error) error {
+	var dnsErr *net.DNSError
+	var certificateErr *tls.CertificateVerificationError
+	var netErr net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s，操作已取消: %w", operation, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return fmt.Errorf("%s，请求超时: %w", operation, context.DeadlineExceeded)
+	case errors.As(err, &dnsErr):
+		return fmt.Errorf("%s，无法解析中继域名", operation)
+	case errors.As(err, &certificateErr):
+		return fmt.Errorf("%s，中继证书校验失败", operation)
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("%s，中继拒绝连接", operation)
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return fmt.Errorf("%s，中继响应提前结束", operation)
+	default:
+		return fmt.Errorf("%s，请检查网络和中继地址", operation)
+	}
+}
+
+func relayHTTPError(operation string, status int) error {
+	switch status {
+	case http.StatusRequestEntityTooLarge:
+		return fmt.Errorf("%s，清单超过中继大小限制（HTTP %d）", operation, status)
+	case http.StatusTooManyRequests:
+		return fmt.Errorf("%s，中继请求过于频繁，请稍后重试（HTTP %d）", operation, status)
+	default:
+		return fmt.Errorf("%s（HTTP %d）", operation, status)
+	}
+}
+
 func fetchBundleFromTopic(ctx context.Context, relayBaseURL, topic, pairCode string) (*PeerBundle, error) {
 	relayBaseURL = strings.TrimRight(strings.TrimSpace(relayBaseURL), "/")
 	if relayBaseURL == "" {
 		relayBaseURL = DefaultPublicRelayURL
 	}
-	baseParsed, err := url.Parse(relayBaseURL)
+	baseParsed, err := publicRelayAddress(relayBaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("无效的中继地址: %w", err)
+		return nil, err
 	}
 
 	// 读取最近缓存的消息（poll=1 立即返回不阻塞）
@@ -116,16 +164,16 @@ func fetchBundleFromTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 		return http.NewRequestWithContext(rctx, http.MethodGet, endpoint, nil)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("连接公共中继失败: %w", err)
+		return nil, relayTransportError("读取公共中继失败", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("公共中继返回 HTTP %d", resp.StatusCode)
+		return nil, relayHTTPError("公共中继未能返回清单", resp.StatusCode)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
 	if err != nil {
-		return nil, err
+		return nil, relayTransportError("读取公共中继响应失败", err)
 	}
 
 	var latestCipher string
@@ -167,12 +215,12 @@ func fetchBundleFromTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 			return http.NewRequestWithContext(rctx, http.MethodGet, latestAttachmentURL, nil)
 		})
 		if err != nil {
-			return nil, fmt.Errorf("下载加密清单附件失败: %w", err)
+			return nil, relayTransportError("下载加密清单附件失败", err)
 		}
 		attBytes, readErr := io.ReadAll(io.LimitReader(attResp.Body, 25<<20))
 		attResp.Body.Close()
 		if readErr != nil {
-			return nil, fmt.Errorf("读取加密清单附件失败: %w", readErr)
+			return nil, relayTransportError("读取加密清单附件失败", readErr)
 		}
 		if attResp.StatusCode >= 400 {
 			return nil, fmt.Errorf("加密清单附件已过期或不可用（HTTP %d），请让对方重新点击「刷新配对码」", attResp.StatusCode)
@@ -189,7 +237,11 @@ func fetchBundleFromTopic(ctx context.Context, relayBaseURL, topic, pairCode str
 
 	plain, err := DecryptPayload(pairCode, latestCipher)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("无法解开中继快照，请核对当前配对码，或让对方重新生成配对码")
 	}
-	return UnmarshalPeerBundle(plain)
+	bundle, err := UnmarshalPeerBundle(plain)
+	if err != nil {
+		return nil, errors.New("中继清单格式无效，请让对方重新生成配对码")
+	}
+	return bundle, nil
 }

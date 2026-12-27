@@ -20,6 +20,8 @@ func TestMSIXAndUnknownPlansExcludeDirectoryCleanup(t *testing.T) {
 		{"MSIX", "Example.App_abcdefghijklm", "msix_only", model.InstallKindMSIX},
 		{"MSIX without publisher identity", "Example.App", "unavailable", model.InstallKindMSIX},
 		{"system store", "Microsoft.WindowsStore_8wekyb3d8bbwe", "unavailable", model.InstallKindMSIX},
+		{"removable Windows tool", "Microsoft.WindowsCalculator_8wekyb3d8bbwe", "unavailable", model.InstallKindMSIX},
+		{"independent Microsoft app", "Microsoft.Office.OneNote_8wekyb3d8bbwe", "msix_only", model.InstallKindMSIX},
 		{"unclassified executable", "", "unavailable", model.InstallKindUnknown},
 		{"legacy empty kind", "", "unavailable", ""},
 	} {

@@ -6,6 +6,29 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 )
 
+func TestCompareAndShareSkipWindowsInboxApps(t *testing.T) {
+	inbox := model.AppEntry{
+		AppID: "msix.microsoft.windowscalculator_8wekyb3d8bbwe", DisplayName: "Calculator", Version: "2.0",
+		InstallKind: model.InstallKindMSIX, Source: model.SourceInfo{MSIXFamily: "Microsoft.WindowsCalculator_8wekyb3d8bbwe"},
+	}
+	portable := model.AppEntry{AppID: "portable.calculator", DisplayName: inbox.DisplayName, Version: "2.0", InstallKind: model.InstallKindPortable}
+	for _, platform := range []string{"windows", ""} {
+		manifest := model.MachineManifest{OS: platform, Apps: []model.AppEntry{inbox, portable}}
+		shared := ShareableManifest(manifest)
+		if len(shared.Apps) != 1 || shared.Apps[0].AppID != portable.AppID || len(manifest.Apps) != 2 || manifest.Apps[0].AppID != inbox.AppID {
+			t.Fatalf("OS %q lost a portable app or mutated the original: %+v, %+v", platform, shared.Apps, manifest.Apps)
+		}
+		diff := CompareManifests(model.MachineManifest{OS: platform, Apps: []model.AppEntry{inbox}}, manifest)
+		if len(diff.Items) != 1 || diff.MissingCount != 1 || diff.Items[0].AppID != portable.AppID {
+			t.Fatalf("OS %q compared a Windows inbox app: %+v", platform, diff)
+		}
+	}
+	mac := model.MachineManifest{OS: "darwin", Apps: []model.AppEntry{inbox, portable}}
+	if shared := ShareableManifest(mac); len(shared.Apps) != len(mac.Apps) {
+		t.Fatalf("Windows filtering affected a macOS manifest: %+v", shared.Apps)
+	}
+}
+
 func TestTruncatedLegacyCompanyRequiresOtherIdentityEvidence(t *testing.T) {
 	app := model.AppEntry{AppID: "vendor.editor", DisplayName: "Editor", PEProductName: "Editor", ExeName: "Editor.exe", Publisher: "Maker", SignerSubject: "Maker Co."}
 	full := app
@@ -125,6 +148,94 @@ func TestCompareManifestsChecksPublisherBeforeTreatingAnAppAsInstalled(t *testin
 		if diff.OutdatedCount != 1 || diff.AmbiguousCount != 0 || diff.MissingCount != 0 {
 			t.Fatalf("unrelated publisher obscured the corroborated installed product: %+v", diff)
 		}
+	}
+}
+
+func TestCompareManifestsRecognizesCorroboratedNativeProductAcrossVersions(t *testing.T) {
+	localApp := model.AppEntry{
+		AppID: "exampletools.editor", DisplayName: "编辑器 2.1", PEProductName: "Example Editor",
+		Version: "2.1.0", ExeName: "editor.exe", Publisher: "Example Tools Ltd.", SignerSubject: "Example Tools Ltd.",
+	}
+	remoteApp := localApp
+	remoteApp.AppID, remoteApp.DisplayName, remoteApp.Version = "gh.example.editor", "Example Editor 2.2", "2.2.0"
+	remoteApp.Source = model.SourceInfo{Kind: "github_release", GitHubRepo: "example/editor", ResolvedBy: "electron_meta"}
+	local := model.MachineManifest{OS: "windows", Apps: []model.AppEntry{localApp}}
+	remote := model.MachineManifest{OS: "windows", Apps: []model.AppEntry{remoteApp}}
+	if diff := CompareManifests(local, remote); diff.MissingCount != 0 || diff.OutdatedCount != 1 || diff.Items[0].InstallBlockedReason != "" {
+		t.Fatalf("a localized product at a different version was not matched by its executable metadata: %+v", diff)
+	}
+	if !SameStrongIdentity(localApp, remoteApp) || !SameStrongIdentity(remoteApp, localApp) {
+		t.Fatal("the executable product, name and publisher did not establish identity across source changes")
+	}
+	unrelated := remoteApp
+	unrelated.PEProductName = "Example Layout"
+	if SameStrongIdentity(localApp, unrelated) {
+		t.Fatal("an independent product with the same filename was accepted")
+	}
+	remote.Apps[0] = unrelated
+	if diff := CompareManifests(local, remote); diff.AmbiguousCount != 1 || diff.OutdatedCount != 0 {
+		t.Fatalf("a matching filename was treated as confirmed presence: %+v", diff)
+	}
+}
+
+func TestCompareManifestsSourceLinksDoNotConflateDifferentProducts(t *testing.T) {
+	local := model.AppEntry{
+		AppID: "example.viewer", DisplayName: "Example Viewer", Version: "1.0", ExeName: "viewer.exe",
+		Publisher: "Example Tools", PEProductName: "Example Viewer",
+		Source: model.SourceInfo{Kind: "github_release", GitHubRepo: "example/toolkit", ResolvedBy: "electron_meta"},
+	}
+	for _, link := range []model.SourceInfo{
+		local.Source,
+		{Kind: "github_release", GitHubRepo: "example/toolkit", ResolvedBy: "manual_user"},
+		{Kind: "github_release", GitHubRepo: "example/toolkit", ResolvedBy: "registry_url"},
+	} {
+		remote := local
+		remote.AppID, remote.DisplayName, remote.ExeName, remote.PEProductName = "example.editor", "Example Editor", "editor.exe", "Example Editor"
+		remote.Source = link
+		diff := CompareManifests(model.MachineManifest{Apps: []model.AppEntry{local}}, model.MachineManifest{Apps: []model.AppEntry{remote}})
+		if diff.MissingCount != 1 || diff.SyncedCount != 0 || SameStrongIdentity(local, remote) {
+			t.Fatalf("the shared link %q incorrectly established product identity: %+v", link.ResolvedBy, diff)
+		}
+	}
+	remote := local
+	remote.Source = model.SourceInfo{Kind: "github_release", GitHubRepo: "independent/backup", ResolvedBy: "manual_user"}
+	remote.Version = "2.2"
+	if diff := CompareManifests(model.MachineManifest{Apps: []model.AppEntry{local}}, model.MachineManifest{Apps: []model.AppEntry{remote}}); diff.OutdatedCount != 1 {
+		t.Fatalf("a reported user download preference obscured the existing product: %+v", diff)
+	}
+}
+
+func TestCompareManifestsDetectsDuplicateInventoryIDsWithoutTrustingTheSource(t *testing.T) {
+	remote := model.AppEntry{
+		AppID: "gh.vendor.product", DisplayName: "Product", Version: "1.1", ExeName: "product.exe",
+		Source: model.SourceInfo{Kind: "github_release", GitHubRepo: "vendor/product", ResolvedBy: "ai_unconfirmed"},
+	}
+	other := remote
+	other.DisplayName, other.ExeName = "Other Product", "other.exe"
+	diff := CompareManifests(model.MachineManifest{}, model.MachineManifest{Apps: []model.AppEntry{remote, other}})
+	if diff.AmbiguousCount != 2 || diff.MissingCount != 0 {
+		t.Fatalf("discarding an unverified identity claim hid duplicate inventory IDs: %+v", diff)
+	}
+}
+
+func TestCompareManifestsUsesWindowsPackageFamilyAcrossOverrides(t *testing.T) {
+	const family = "Example.Tool_0123456789abc"
+	local := model.AppEntry{
+		AppID: "msix." + family, DisplayName: "工具", Publisher: "Example Tools Ltd.", Version: "1.0.0.0", InstallKind: model.InstallKindMSIX,
+		Source: model.SourceInfo{Kind: "official_web", HomepageURL: "https://example.org/", ResolvedBy: "manual_user"},
+	}
+	remote := model.AppEntry{
+		AppID: "legacy.tool", DisplayName: "Example Tool", Publisher: "Example Tools LLC", Version: "1.1.0.0", InstallKind: model.InstallKindMSIX,
+		Source: model.SourceInfo{Kind: "msix", MSIXFamily: family, ResolvedBy: "msix"},
+	}
+	manifest := model.MachineManifest{OS: "windows", Apps: []model.AppEntry{local}}
+	peer := model.MachineManifest{OS: "windows", Apps: []model.AppEntry{remote}}
+	if diff := CompareManifests(manifest, peer); diff.MissingCount != 0 || diff.AmbiguousCount != 0 || diff.OutdatedCount != 1 {
+		t.Fatalf("a package family overridden by a webpage did not match the installed package: %+v", diff)
+	}
+	peer.Apps[0].Source.MSIXFamily = "Example.Other_0123456789abc"
+	if diff := CompareManifests(manifest, peer); diff.MissingCount != 1 {
+		t.Fatalf("an unrelated family obscured a missing package: %+v", diff)
 	}
 }
 

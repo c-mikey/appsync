@@ -3,6 +3,8 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -27,10 +29,10 @@ func TestReviewBindsSingleUseSelectionToOriginalSnapshot(t *testing.T) {
 	item := diff.Items[0]
 	s.confirmedDiffs = map[string]model.DiffResult{"other": {Items: []model.DiffItem{item}}}
 	ids := []string{app.AppID}
-	if _, err := s.PrepareInstall("other", ids, t.TempDir()); err == nil {
+	if _, err := s.PrepareInstall(t.Context(), "other", ids, t.TempDir()); err == nil {
 		t.Fatal("unconfigured directory accepted")
 	}
-	review, err := s.PrepareInstall("other", ids, "")
+	review, err := s.PrepareInstall(t.Context(), "other", ids, "")
 	if err != nil || len(review.Items) != 1 || review.Items[0].Source != app.Source.HomepageURL {
 		t.Fatalf("unexpected review %+v %v", review, err)
 	}
@@ -50,13 +52,24 @@ func TestReviewBindsSingleUseSelectionToOriginalSnapshot(t *testing.T) {
 	if _, err := s.takeInstallPlan(review.ID, ids); err == nil {
 		t.Fatal("replayed confirmation")
 	}
-	r2, err := s.PrepareInstall("other", ids, "")
+	r2, err := s.PrepareInstall(t.Context(), "other", ids, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.pendingInstall.expires = time.Now().Add(-time.Minute)
 	if _, err := s.takeInstallPlan(r2.ID, ids); err == nil {
 		t.Fatal("expired confirmation")
+	}
+}
+
+func TestCancelledReviewCannotReplaceACurrentConfirmation(t *testing.T) {
+	s := testService(t)
+	old := &installPlan{id: "current"}
+	s.pendingInstall = old
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.PrepareInstall(ctx, "pc", []string{"app"}, ""); !errors.Is(err, context.Canceled) || s.pendingInstall != old {
+		t.Fatal("closing a cancelled request disturbed the current plan", err)
 	}
 }
 

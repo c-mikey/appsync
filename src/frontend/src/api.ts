@@ -2,6 +2,7 @@ import * as AppService from "../bindings/github.com/appsync-project/appsync/inte
 import type {
   AIHealthStatus,
   APIPreset,
+  AppEntry,
   BackupAsset,
   BatchIdentifyState,
   CheckAllUpdatesResult,
@@ -15,6 +16,7 @@ import type {
   InspectExeResult,
   InstallBatchState,
   InstallReview,
+  LANAuthorization,
   LeftoverItem,
   LeftoverScanResult,
   MachineSummary,
@@ -25,6 +27,7 @@ import type {
   ScanResult,
   SelfUpdateInfo,
   SelfUpdateState,
+  ShareActivity,
   ShareStatus,
   StandardUninstallResult,
   UninstallPlan,
@@ -33,6 +36,7 @@ import type {
 
 export const api = {
   getConfig: () => AppService.GetConfig() as unknown as Promise<PublicConfig>,
+  addPortableDirectory: (path: string) => AppService.AddPortableDirectory(path) as unknown as Promise<PublicConfig>,
   saveConfig: (req: SaveConfigRequest) =>
     AppService.SaveConfig(req as never) as unknown as Promise<PublicConfig>,
   getAPIPresets: () => AppService.GetAPIPresets() as unknown as Promise<APIPreset[]>,
@@ -50,7 +54,7 @@ export const api = {
   testAIConnection: (kind?: ProviderKind) =>
     AppService.TestAIConnection((kind || "") as never) as unknown as Promise<ConnectionTestResult>,
   identifyAppWithAI: (appId: string) =>
-    AppService.IdentifyAppWithAI(appId) as unknown as Promise<IdentifyResult>,
+    AppService.IdentifyAppWithAI(appId) as unknown as Promise<IdentifyResult> & { cancel?: () => Promise<void> },
   updateAppSource: (
     appId: string,
     githubRepo: string,
@@ -78,8 +82,6 @@ export const api = {
   syncNow: (confirmedRemoteURL: string) => AppService.SyncNow(confirmedRemoteURL) as unknown as Promise<GitSyncStatus>,
   listSyncedMachines: () =>
     AppService.ListSyncedMachines() as unknown as Promise<MachineSummary[]>,
-  createDemoMachine: () =>
-    AppService.CreateDemoMachine() as unknown as Promise<MachineSummary[]>,
   compareWithMachine: (remoteMachineId: string) =>
     AppService.CompareWithMachine(remoteMachineId) as unknown as Promise<DiffResult>,
   refreshComparison: (machineId: string) => AppService.RefreshComparison(machineId) as unknown as Promise<DiffResult>,
@@ -92,17 +94,21 @@ export const api = {
   cleanAppLeftovers: (appId: string, items: LeftoverItem[]) =>
     AppService.CleanAppLeftovers(appId, items as never) as unknown as Promise<CleanResult>,
   getShareStatus: () => AppService.GetShareStatus() as unknown as Promise<ShareStatus>,
+  getShareActivity: () => AppService.GetShareActivity() as unknown as Promise<ShareActivity>,
+  listLANAuthorizations: () => AppService.ListLANAuthorizations() as unknown as Promise<LANAuthorization[]>,
+  revokeLANPeer: (id: string) => AppService.RevokeLANPeer(id) as unknown as Promise<ShareStatus>,
+  stopPublicPairing: () => AppService.StopPublicPairing() as unknown as Promise<ShareStatus>,
   startLANShare: () => AppService.StartLANShare() as unknown as Promise<ShareStatus>,
   stopLANShare: () => AppService.StopLANShare() as unknown as Promise<ShareStatus>,
   discoverLANPeers: () => AppService.DiscoverLANPeers() as unknown as Promise<DiscoveredPeer[]>,
   createPublicPairCode: (customRelayUrl = "") =>
     AppService.CreatePublicPairCode(customRelayUrl) as unknown as Promise<ShareStatus>,
-  connectByLANPeer: (ips: string[], port: number, pin: string) =>
-    AppService.ConnectByLANPeer(ips, port, pin) as unknown as Promise<PeerConnectResult>,
+  connectByLANDevice: (ips: string[], port: number, pin: string, machineId: string) =>
+    AppService.ConnectByLANDevice(ips, port, pin, machineId) as unknown as Promise<PeerConnectResult>,
   connectByPairCode: (code: string, customRelayUrl = "") =>
     AppService.ConnectByPairCode(code, customRelayUrl) as unknown as Promise<PeerConnectResult>,
   prepareInstall: (machine: string, ids: string[], root: string) =>
-    AppService.PrepareInstall(machine, ids, root) as unknown as Promise<InstallReview>,
+    AppService.PrepareInstall(machine, ids, root) as unknown as Promise<InstallReview> & {cancel?: () => Promise<void>},
   startBatchInstall: (reviewId: string, appIds: string[]) =>
     AppService.StartBatchInstall(reviewId, appIds) as unknown as Promise<InstallBatchState>,
   revealInstalledApp: (appId: string) => AppService.RevealInstalledApp(appId),
@@ -122,8 +128,8 @@ export const api = {
     AppService.PickExeForEnroll() as unknown as Promise<InspectExeResult | null>,
   inspectExePath: (exePath: string) =>
     AppService.InspectExePath(exePath) as unknown as Promise<InspectExeResult>,
-  confirmManualEnroll: (exePath: string, customName: string, sourceEventId = "") =>
-    AppService.ConfirmManualEnroll(exePath, customName, sourceEventId) as unknown as Promise<unknown>,
+  confirmManualEnroll: (confirmationId: string, customName: string) =>
+    AppService.ConfirmManualEnroll(confirmationId, customName) as unknown as Promise<AppEntry>,
   isContextMenuInstalled: () =>
     AppService.IsContextMenuInstalled() as unknown as Promise<boolean>,
   toggleContextMenu: (enable: boolean) =>
@@ -131,22 +137,25 @@ export const api = {
   toggleCustomLock: (appId: string, locked: boolean) =>
     AppService.ToggleCustomLock(appId, locked) as unknown as Promise<ScanResult>,
   checkAllUpdates: () =>
-    AppService.CheckAllUpdates() as unknown as Promise<CheckAllUpdatesResult>,
+    AppService.CheckAllUpdates() as unknown as Promise<CheckAllUpdatesResult> & {cancel?: () => Promise<void>},
 
   getBackupScope: (appId: string) => AppService.GetBackupScope(appId) as unknown as Promise<{
-    folder: string; repository: string; version: string;
-  }>,
-  backupAppToPrivateVault: (appId: string, folder: string, repository: string, version: string) =>
-    AppService.BackupAppToPrivateVault(appId, folder, repository, version) as unknown as Promise<BackupAsset>,
+    confirmationId: string; folder: string; repository: string; version: string; files: number; bytes: number;
+  }> & {cancel?: () => Promise<void>},
+  backupAppToPrivateVault: (appId: string, confirmationId: string) =>
+    AppService.BackupAppToPrivateVault(appId, confirmationId) as unknown as Promise<BackupAsset>,
   isAutoStartEnabled: () =>
     AppService.IsAutoStartEnabled() as unknown as Promise<boolean>,
   toggleAutoStart: (enable: boolean) =>
     AppService.ToggleAutoStart(enable) as unknown as Promise<boolean>,
   getAppVersion: () => AppService.GetAppVersion() as unknown as Promise<string>,
+  reportWindowReady: () => AppService.ReportWindowReady(),
   checkAppSelfUpdate: () =>
     AppService.CheckAppSelfUpdate() as unknown as Promise<SelfUpdateInfo>,
-  startAppSelfUpdate: () =>
-    AppService.StartAppSelfUpdate() as unknown as Promise<SelfUpdateState>,
+  startAppSelfUpdate: (info: SelfUpdateInfo) =>
+    AppService.StartAppSelfUpdate(info.latestVersion, info.assetName || "", info.expectedSha256 || "") as unknown as Promise<SelfUpdateState>,
+  cancelAppSelfUpdate: () =>
+    AppService.CancelAppSelfUpdate() as unknown as Promise<SelfUpdateState>,
   getAppSelfUpdateState: () =>
     AppService.GetAppSelfUpdateState() as unknown as Promise<SelfUpdateState>,
 };

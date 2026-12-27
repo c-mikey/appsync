@@ -6,10 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -41,10 +41,11 @@ type LeftoverItem struct {
 }
 
 type StandardUninstallResult struct {
-	Success  bool   `json:"success"`
-	Message  string `json:"message"`
-	Skipped  bool   `json:"skipped"`
-	ExitCode int    `json:"exitCode"`
+	Success       bool   `json:"success"`
+	Message       string `json:"message"`
+	Skipped       bool   `json:"skipped"`
+	ExitCode      int    `json:"exitCode"`
+	ReviewPending bool   `json:"reviewPending,omitempty"`
 }
 
 type LeftoverScanResult struct {
@@ -58,9 +59,10 @@ type LeftoverScanResult struct {
 }
 
 type CleanItemResult struct {
-	Path    string `json:"path"`
-	Success bool   `json:"success"`
-	Message string `json:"message"`
+	Path      string `json:"path"`
+	ValueName string `json:"valueName,omitempty"`
+	Success   bool   `json:"success"`
+	Message   string `json:"message"`
 }
 
 type CleanResult struct {
@@ -126,11 +128,13 @@ func (target UninstallTarget) RunStandardUninstall(ctx context.Context, meta sca
 	if err := checkMacBundleStopped(ctx, meta); err != nil {
 		return StandardUninstallResult{ExitCode: 1, Message: err.Error()}
 	}
-	current, err := CaptureUninstallTarget(ctx, meta, &UninstallPlan{}, roots...)
-	if err != nil || !os.SameFile(target.bundle, current.bundle) || !sameExecutable(target.entry, current.entry) {
-		return StandardUninstallResult{Message: errChangedInstallation.Error()}
-	}
-	if err := moveToMacTrash(ctx, meta.RawInstallDir); err != nil {
+	if err := moveToMacTrash(ctx, meta.RawInstallDir, func() error {
+		current, err := CaptureUninstallTarget(ctx, meta, &UninstallPlan{}, roots...)
+		if err != nil || target.bundle == nil || !os.SameFile(target.bundle, current.bundle) || !sameExecutable(target.entry, current.entry) {
+			return errChangedInstallation
+		}
+		return nil
+	}); err != nil {
 		return StandardUninstallResult{Success: false, ExitCode: 1, Message: "移入废纸篓失败：" + err.Error()}
 	}
 	if err := VerifyRemoved(meta); err != nil {
@@ -178,7 +182,9 @@ func validMacBundle(meta scanner.LocalAppMeta, roots []string) bool {
 			return false
 		}
 	}
-	if parent == "/" || parent == home || strings.HasPrefix(parent, filepath.Join(home, ".Trash")+"/") || parent == filepath.Join(home, ".Trash") {
+	managed := filepath.Join(home, "Library", "Application Support", "AppSync", "portable-apps")
+	if parent == "/" || strings.EqualFold(parent, home) ||
+		(isMacPersonalPath(parent, home) && !(len(roots) > 0 && parent == managed && filepath.Clean(roots[0]) == managed)) {
 		return false
 	}
 	app, appErr := plainMacItem(meta.RawInstallDir)
@@ -193,6 +199,17 @@ func validMacBundle(meta scanner.LocalAppMeta, roots []string) bool {
 	}
 	for _, root := range append([]string{"/Applications", filepath.Join(home, "Applications")}, roots...) {
 		if filepath.IsAbs(root) && parent == filepath.Clean(root) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMacPersonalPath(path, home string) bool {
+	path = strings.ToLower(path)
+	for _, dir := range []string{"Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public", ".Trash"} {
+		root := strings.ToLower(filepath.Join(home, dir))
+		if path == root || strings.HasPrefix(path, root+"/") {
 			return true
 		}
 	}
@@ -220,6 +237,8 @@ func VerifyPortableReady(scanner.LocalAppMeta, string, []string) error {
 	return errors.New("请先将应用程序包移入废纸篓")
 }
 
+var macBundleIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$`)
+
 // ScanLeftovers 深度检索 ~/Library 下的 Application Support、Caches、Preferences、Logs、Containers 等残留
 func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) LeftoverScanResult {
 	if VerifyRemoved(meta) != nil {
@@ -234,6 +253,8 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 
 	bundleID := strings.ToLower(strings.TrimSpace(meta.MSIXFamily))
 	appToken := strings.ToLower(strings.TrimSpace(meta.DisplayName))
+	hasBundleID := macBundleIDPattern.MatchString(bundleID)
+	allowNameMatch := len([]rune(appToken)) >= 4 && !forbiddenGenericTokens[strings.ReplaceAll(appToken, " ", "")]
 
 	searchBases := []struct {
 		dir    string
@@ -258,13 +279,17 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 			continue
 		}
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				break
+			}
 			nameLow := strings.ToLower(e.Name())
 			matched := false
 			conf := "medium"
-			if bundleID != "" && len(bundleID) >= 6 && (nameLow == bundleID || nameLow == bundleID+".plist" || nameLow == bundleID+".savedstate") {
+			category := filepath.Base(base.dir)
+			if hasBundleID && (nameLow == bundleID || nameLow == bundleID+".plist" || nameLow == bundleID+".savedstate") {
 				matched = true
 				conf = "high"
-			} else if len(appToken) >= 4 && (nameLow == appToken || nameLow == appToken+".plist") {
+			} else if category != "Containers" && category != "LaunchAgents" && allowNameMatch && (nameLow == appToken || nameLow == appToken+".plist") {
 				matched = true
 			}
 			if !matched {
@@ -275,11 +300,14 @@ func ScanLeftovers(ctx context.Context, meta scanner.LocalAppMeta, _ []string) L
 			if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) || !isSafeMacDeleteTarget(full, home) {
 				continue
 			}
+			if category == "LaunchAgents" && !macLaunchAgentMatches(ctx, full, meta.RawInstallDir) {
+				continue
+			}
 			snapshot, ok := fileTargetSnapshot(full, info)
 			if !ok {
 				continue
 			}
-			sz := calcPathSize(full)
+			sz := snapshot.size
 			kind := LeftoverFile
 			if e.IsDir() {
 				kind = LeftoverDir
@@ -315,25 +343,20 @@ func CleanLeftovers(ctx context.Context, backupRoot, appName string, items []Lef
 	home, _ := os.UserHomeDir()
 	res := CleanResult{}
 	for _, it := range items {
-		err := verify(it)
-		if err == nil {
+		err := moveToMacTrash(ctx, it.Path, func() error {
+			if err := verify(it); err != nil {
+				return err
+			}
 			info, infoErr := plainMacItem(it.Path)
 			if infoErr != nil || !isSafeMacDeleteTarget(it.Path, home) {
-				err = errChangedTarget
-			} else if snapshot, ok := fileTargetSnapshot(it.Path, info); !ok || !it.snapshot.matches(snapshot) {
-				err = errChangedTarget
+				return errChangedTarget
 			}
-		}
+			if snapshot, ok := fileTargetSnapshot(it.Path, info); !ok || !it.snapshot.matches(snapshot) {
+				return errChangedTarget
+			}
+			return nil
+		})
 		if err != nil {
-			res.FailedCount++
-			res.Details = append(res.Details, CleanItemResult{
-				Path:    it.Path,
-				Success: false,
-				Message: err.Error(),
-			})
-			continue
-		}
-		if err := moveToMacTrash(ctx, it.Path); err != nil {
 			res.FailedCount++
 			res.Details = append(res.Details, CleanItemResult{
 				Path:    it.Path,
@@ -379,7 +402,7 @@ func plainMacItem(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-func moveToMacTrash(ctx context.Context, targetPath string) error {
+func moveToMacTrash(ctx context.Context, targetPath string, confirm func() error) error {
 	before, err := plainMacItem(targetPath)
 	if err != nil {
 		return err
@@ -392,6 +415,9 @@ end run`
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "/usr/bin/osascript", "-e", script, targetPath)
+	if err := confirm(); err != nil {
+		return err
+	}
 	if err := cmd.Run(); err == nil {
 		if _, err := os.Lstat(targetPath); os.IsNotExist(err) {
 			return nil
@@ -417,19 +443,11 @@ end run`
 		return errors.New("无法确认废纸篓路径")
 	}
 	dest := filepath.Join(trashDir, fmt.Sprintf("%s-%d", filepath.Base(targetPath), time.Now().UnixNano()))
+	if err := confirm(); err != nil {
+		return err
+	}
+	if err := cctx.Err(); err != nil {
+		return err
+	}
 	return unix.RenamexNp(targetPath, dest, unix.RENAME_EXCL)
-}
-
-func calcPathSize(p string) int64 {
-	var total int64
-	_ = filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d == nil || d.IsDir() {
-			return nil
-		}
-		if info, err := d.Info(); err == nil {
-			total += info.Size()
-		}
-		return nil
-	})
-	return total
 }

@@ -117,6 +117,7 @@ export class AppEntry {
  * BackupAsset 指向同一私有仓库 GitHub Releases Assets 的兜底包
  */
 export class BackupAsset {
+    "repositoryKey"?: string;
     "version"?: string;
     "releaseTag": string;
     "assetName": string;
@@ -221,6 +222,7 @@ export class DiffResult {
     "ambiguousCount": number;
     "freshness": string;
     "remoteUpdatedAt": string;
+    "remoteStoreScanIncomplete"?: boolean;
     "refreshError"?: string;
     "items": DiffItem[];
 
@@ -279,10 +281,10 @@ export class DiffResult {
      * Creates a new DiffResult instance from a string or object.
      */
     static createFrom($$source: any = {}): DiffResult {
-        const $$createField15_0 = $$createType8;
+        const $$createField16_0 = $$createType8;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("items" in $$parsedSource) {
-            $$parsedSource["items"] = $$createField15_0($$parsedSource["items"]);
+            $$parsedSource["items"] = $$createField16_0($$parsedSource["items"]);
         }
         return new DiffResult($$parsedSource as Partial<DiffResult>);
     }
@@ -347,6 +349,11 @@ export class MachineManifest {
     "os": string;
     "arch": string;
     "updatedAt": string;
+
+    /**
+     * Only the absence of package inventory is shared, never the local error.
+     */
+    "storeScanIncomplete"?: boolean;
     "apps": AppEntry[];
 
     /** Creates a new MachineManifest instance. */
@@ -380,10 +387,10 @@ export class MachineManifest {
      * Creates a new MachineManifest instance from a string or object.
      */
     static createFrom($$source: any = {}): MachineManifest {
-        const $$createField6_0 = $$createType9;
+        const $$createField7_0 = $$createType9;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("apps" in $$parsedSource) {
-            $$parsedSource["apps"] = $$createField6_0($$parsedSource["apps"]);
+            $$parsedSource["apps"] = $$createField7_0($$parsedSource["apps"]);
         }
         return new MachineManifest($$parsedSource as Partial<MachineManifest>);
     }

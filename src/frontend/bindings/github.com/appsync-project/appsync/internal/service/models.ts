@@ -5,13 +5,23 @@
 // @ts-ignore: Unused imports
 import { Create as $Create } from "@wailsio/runtime";
 
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as peer$0 from "../peer/models.js";
+
 export class BackupScope {
+    "confirmationId": string;
     "folder": string;
     "repository": string;
     "version": string;
+    "files": number;
+    "bytes": number;
 
     /** Creates a new BackupScope instance. */
     constructor($$source: Partial<BackupScope> = {}) {
+        if (!("confirmationId" in $$source)) {
+            this["confirmationId"] = "";
+        }
         if (!("folder" in $$source)) {
             this["folder"] = "";
         }
@@ -20,6 +30,12 @@ export class BackupScope {
         }
         if (!("version" in $$source)) {
             this["version"] = "";
+        }
+        if (!("files" in $$source)) {
+            this["files"] = 0;
+        }
+        if (!("bytes" in $$source)) {
+            this["bytes"] = 0;
         }
 
         Object.assign(this, $$source);
@@ -213,6 +229,38 @@ export class InstallReviewItem {
 }
 
 /**
+ * LANAuthorization is a display record. Credentials and routes stay in Go.
+ */
+export class LANAuthorization {
+    "machineId": string;
+    "machineName": string;
+    "pairedAt": string;
+
+    /** Creates a new LANAuthorization instance. */
+    constructor($$source: Partial<LANAuthorization> = {}) {
+        if (!("machineId" in $$source)) {
+            this["machineId"] = "";
+        }
+        if (!("machineName" in $$source)) {
+            this["machineName"] = "";
+        }
+        if (!("pairedAt" in $$source)) {
+            this["pairedAt"] = "";
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new LANAuthorization instance from a string or object.
+     */
+    static createFrom($$source: any = {}): LANAuthorization {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new LANAuthorization($$parsedSource as Partial<LANAuthorization>);
+    }
+}
+
+/**
  * PeerConnectResult 通过配对码连接对方电脑后的返回结果
  */
 export class PeerConnectResult {
@@ -264,7 +312,43 @@ export class PeerConnectResult {
     }
 }
 
+/**
+ * The main window only needs activity, not a new pairing code or a list of IPs.
+ */
+export class ShareActivity {
+    "hosting": boolean;
+    "waitingForPeer": boolean;
+    "lastIncomingPeer"?: peer$0.IncomingPeerEvent | null;
+    "peerScanRevision"?: number;
+
+    /** Creates a new ShareActivity instance. */
+    constructor($$source: Partial<ShareActivity> = {}) {
+        if (!("hosting" in $$source)) {
+            this["hosting"] = false;
+        }
+        if (!("waitingForPeer" in $$source)) {
+            this["waitingForPeer"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ShareActivity instance from a string or object.
+     */
+    static createFrom($$source: any = {}): ShareActivity {
+        const $$createField2_0 = $$createType4;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("lastIncomingPeer" in $$parsedSource) {
+            $$parsedSource["lastIncomingPeer"] = $$createField2_0($$parsedSource["lastIncomingPeer"]);
+        }
+        return new ShareActivity($$parsedSource as Partial<ShareActivity>);
+    }
+}
+
 // Private type creation functions
 const $$createType0 = $Create.Array($Create.Any);
 const $$createType1 = InstallReviewItem.createFrom;
 const $$createType2 = $Create.Array($$createType1);
+const $$createType3 = peer$0.IncomingPeerEvent.createFrom;
+const $$createType4 = $Create.Nullable($$createType3);

@@ -37,6 +37,7 @@ type CatalogPackage struct {
 // Empty Target denotes a new installation. Never send this struct to peers.
 type CatalogTarget struct {
 	Entry, Registration, Scope, Architecture string
+	BundleUpgradeCode                        string
 }
 
 // The community manifest for TIM 3.4.8 points to a removed installer. This
@@ -83,11 +84,68 @@ func InstalledCatalogTarget(local scanner.LocalAppMeta) (CatalogTarget, error) {
 		return CatalogTarget{}, errors.New("无法核实原程序架构，请从官网更新")
 	}
 	target.Entry, target.Registration = local.RawExePath, local.RegKeyPath
+	target.BundleUpgradeCode = local.BundleUpgradeCode
 	return target, nil
+}
+
+const workBuddyCode = "BFD312E9-1019-4F57-9F44-F86246833B50"
+const imaCode = "ima.copilot"
+const jianyingCode = "JianyingPro"
+const antigravityCode = "121a0be4-63bd-531e-acf8-fc3924c7e984"
+const tailscaleUpgradeCode = "{97CFFA70-7F18-4B2D-A038-285B45D0B4D0}"
+const python315UpgradeCode = "{6EA9D647-C064-5462-B172-7CD89592450E}"
+
+var bundleID = regexp.MustCompile(`(?i)^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$`)
+
+func matchesRegistration(id string, t CatalogTarget) bool {
+	switch id {
+	case "Tencent.WorkBuddy", "Tencent.ima-copilot", "ByteDance.JianyingPro":
+		if t.Architecture != "amd64" || (t.Scope != "user" && t.Scope != "machine") {
+			return false
+		}
+		name, key := filepath.Base(t.Entry), filepath.Base(t.Registration)
+		switch id {
+		case "Tencent.WorkBuddy":
+			return strings.EqualFold(name, "WorkBuddy.exe") && strings.EqualFold(key, workBuddyCode)
+		case "Tencent.ima-copilot":
+			return t.Scope == "user" && strings.EqualFold(name, "ima.copilot.exe") && strings.EqualFold(key, imaCode)
+		default:
+			return t.Scope == "user" && strings.EqualFold(name, "JianyingPro.exe") && strings.EqualFold(key, jianyingCode)
+		}
+	case "Python.Python.3.15":
+		return (t.Scope == "user" || t.Scope == "machine") && t.Architecture == "amd64" && strings.EqualFold(filepath.Base(t.Entry), "python.exe") &&
+			bundleID.MatchString(filepath.Base(t.Registration)) && strings.EqualFold(t.BundleUpgradeCode, python315UpgradeCode)
+	case "Google.Antigravity":
+		return t.Scope == "user" && strings.EqualFold(filepath.Base(t.Entry), "Antigravity.exe") &&
+			strings.EqualFold(filepath.Base(t.Registration), antigravityCode)
+	case "Tailscale.Tailscale":
+		return t.Scope == "machine" && strings.EqualFold(filepath.Base(t.Entry), "tailscale-ipn.exe") &&
+			bundleID.MatchString(filepath.Base(t.Registration)) && strings.EqualFold(t.BundleUpgradeCode, tailscaleUpgradeCode)
+	}
+	return true
+}
+
+// MatchesInstallation is only for post-install verification. A Burn bundle
+// registers a fresh GUID on upgrade. Before launch the original registration
+// must still match the reviewed target exactly, even for Burn.
+func (pkg CatalogPackage) MatchesInstallation(t CatalogTarget) bool {
+	if !matchesRegistration(pkg.ID, t) || (pkg.Scope != "" && pkg.Scope != t.Scope) ||
+		map[string]string{"amd64": "x64", "386": "x86", "arm64": "arm64"}[t.Architecture] != pkg.Architecture {
+		return false
+	}
+	if pkg.Target == (CatalogTarget{}) {
+		return true
+	}
+	if pkg.ID == "Tailscale.Tailscale" && matchesRegistration(pkg.ID, pkg.Target) &&
+		strings.EqualFold(filepath.Dir(pkg.Target.Registration), filepath.Dir(t.Registration)) {
+		t.Registration = pkg.Target.Registration
+	}
+	return t == pkg.Target
 }
 
 var numericCatalogVersion = regexp.MustCompile(`^[0-9]{1,10}(?:\.[0-9]{1,10}){1,4}$`)
 var errMissingManifest = errors.New("WinGet 目录中没有该版本")
+var errCatalogOlder = errors.New("下载目录里只有更早的版本。为避免降级，已停止安装。请到官网核对可用版本。")
 
 func catalogPath(product scanner.WindowsProduct) string {
 	return "manifests/" + strings.ToLower(product.ID[:1]) + "/" + strings.ReplaceAll(product.ID, ".", "/")
@@ -159,6 +217,10 @@ func catalogVersions(ctx context.Context, product scanner.WindowsProduct) ([]str
 	}
 	var versions []string
 	for _, entry := range entries {
+		if product.ID == "Python.Python.3.15" && !scanner.Python315Release(entry.Name) ||
+			desktopCatalogID(product.ID) && !scanner.DesktopCatalogRelease(product.ID, entry.Name) {
+			continue
+		}
 		if entry.Type == "dir" && numericCatalogVersion.MatchString(entry.Name) {
 			versions = append(versions, entry.Name)
 		}
@@ -171,14 +233,19 @@ func catalogVersions(ctx context.Context, product scanner.WindowsProduct) ([]str
 
 func selectCatalogVersion(versions []string, want string, allowNewer bool) (string, error) {
 	var alias, latest string
-	ambiguous := false
+	ambiguous, older, uncertain := false, false, false
 	for _, v := range versions {
 		if !numericCatalogVersion.MatchString(v) {
 			continue
 		}
 		if want != "" {
 			order, known := syncer.CompareAppVersions(v, want)
-			if !known || order < 0 {
+			if !known {
+				uncertain = true
+				continue
+			}
+			if order < 0 {
+				older = true
 				continue
 			}
 			if order == 0 {
@@ -197,6 +264,9 @@ func selectCatalogVersion(versions []string, want string, allowNewer bool) (stri
 	}
 	if alias != "" {
 		return alias, nil
+	}
+	if latest == "" && older && !uncertain && allowNewer {
+		return "", errCatalogOlder
 	}
 	if latest == "" || !allowNewer {
 		return "", errMissingManifest
@@ -228,6 +298,14 @@ func LatestCatalogVersion(ctx context.Context, app model.AppEntry, local scanner
 		if err != nil {
 			return "", err
 		}
+		// Some interactive installers choose the scope at runtime. They
+		// support checking for releases, but not a forced in-place update.
+		if product.ID == "Python.Python.3.15" || product.ID == "Tencent.WorkBuddy" || product.ID == "Tencent.ima-copilot" {
+			if !matchesRegistration(product.ID, target) {
+				return "", errors.New("无法核对原安装，请在软件内或官网查看更新")
+			}
+			target = CatalogTarget{}
+		}
 		pkg, err := resolveCatalog(ctx, product, latest, target)
 		if err != nil {
 			return "", err
@@ -240,9 +318,10 @@ func LatestCatalogVersion(ctx context.Context, app model.AppEntry, local scanner
 }
 
 type manifestFields struct {
-	Type   string `yaml:"InstallerType"`
-	Scope  string `yaml:"Scope"`
-	Locale string `yaml:"InstallerLocale"`
+	Type        string `yaml:"InstallerType"`
+	Scope       string `yaml:"Scope"`
+	Locale      string `yaml:"InstallerLocale"`
+	ProductCode string `yaml:"ProductCode"`
 }
 type catalogManifest struct {
 	manifestFields `yaml:",inline"`
@@ -254,7 +333,10 @@ type catalogManifest struct {
 		Arch           string `yaml:"Architecture"`
 		URL            string `yaml:"InstallerUrl"`
 		SHA            string `yaml:"InstallerSha256"`
-		Switches       struct {
+		Entries        []struct {
+			UpgradeCode string `yaml:"UpgradeCode"`
+		} `yaml:"AppsAndFeaturesEntries"`
+		Switches struct {
 			Custom string `yaml:"Custom"`
 		} `yaml:"InstallerSwitches"`
 	} `yaml:"Installers"`
@@ -263,7 +345,7 @@ type catalogManifest struct {
 func parseCatalog(data []byte, product scanner.WindowsProduct, version string, target CatalogTarget) (CatalogPackage, error) {
 	arch := runtime.GOARCH
 	if target != (CatalogTarget{}) {
-		if target.Entry == "" || target.Registration == "" || (target.Scope != "machine" && target.Scope != "user") {
+		if target.Entry == "" || target.Registration == "" || (target.Scope != "machine" && target.Scope != "user") || !matchesRegistration(product.ID, target) {
 			return CatalogPackage{}, errors.New("更新目标信息不完整")
 		}
 		arch = target.Architecture
@@ -297,6 +379,10 @@ func parseCatalog(data []byte, product scanner.WindowsProduct, version string, t
 		}
 		switch typ {
 		case "exe", "inno", "nullsoft":
+		case "burn":
+			if product.ID != "Tailscale.Tailscale" && product.ID != "Python.Python.3.15" {
+				continue
+			}
 		default:
 			continue
 		}
@@ -322,6 +408,53 @@ func parseCatalog(data []byte, product scanner.WindowsProduct, version string, t
 		u, ok := catalogURL(product, it.URL)
 		if !ok || netutil.SHA256Hex(it.SHA) == "" {
 			continue
+		}
+		code := it.ProductCode
+		if code == "" {
+			code = manifest.ProductCode
+		}
+		switch product.ID {
+		case "Tencent.WorkBuddy", "Tencent.ima-copilot", "ByteDance.JianyingPro":
+			if arch != "amd64" || it.Arch != "x64" || !desktopCatalogAsset(product, u.Path, version) {
+				continue
+			}
+			switch product.ID {
+			case "Tencent.WorkBuddy":
+				// Both manifest rows use one installer. Do not pass its
+				// unattended flags or promise a scope it may not use.
+				if target.Entry != "" || typ != "nullsoft" || scope != "user" || it.Switches.Custom != "/currentuser" || !strings.EqualFold(code, workBuddyCode) {
+					continue
+				}
+				scope = ""
+			case "Tencent.ima-copilot":
+				if target.Entry != "" || typ != "exe" || scope != "" || code != imaCode {
+					continue
+				}
+			case "ByteDance.JianyingPro":
+				if typ != "exe" || scope != "user" || code != jianyingCode {
+					continue
+				}
+			}
+		case "Python.Python.3.15":
+			// Use the x64 user row to identify the interactive setup only.
+			// Do not inherit PATH, scope or silent options from WinGet.
+			if target.Entry != "" || typ != "burn" || scope != "user" || arch != "amd64" || it.Arch != "x64" ||
+				!bundleID.MatchString(code) || len(it.Entries) != 1 || !strings.EqualFold(it.Entries[0].UpgradeCode, python315UpgradeCode) ||
+				!python315Asset(product, u.Path, version) {
+				continue
+			}
+			scope = ""
+		case "Google.Antigravity":
+			if typ != "nullsoft" || scope != "user" || !strings.EqualFold(code, antigravityCode) ||
+				!antigravityAsset(product, u.Path, version, it.Arch) {
+				continue
+			}
+		case "Tailscale.Tailscale":
+			if typ != "burn" || scope != "machine" || !bundleID.MatchString(code) || len(it.Entries) != 1 ||
+				!strings.EqualFold(it.Entries[0].UpgradeCode, tailscaleUpgradeCode) || score < 100 ||
+				u.Path != product.PathPrefix+"tailscale-setup-full-"+version+".exe" {
+				continue
+			}
 		}
 		// The same Quark installer serves both scopes. Only its interactive,
 		// current-user install is supported. Never execute manifest switches.
@@ -355,15 +488,65 @@ func parseCatalog(data []byte, product scanner.WindowsProduct, version string, t
 	return best, nil
 }
 
+func desktopCatalogID(id string) bool {
+	return id == "Tencent.WorkBuddy" || id == "Tencent.ima-copilot" || id == "ByteDance.JianyingPro"
+}
+
+var workBuddyBuild = regexp.MustCompile(`^[0-9]{8}-[0-9a-f]{8}\.exe$`)
+
+func desktopCatalogAsset(product scanner.WindowsProduct, file, version string) bool {
+	if !scanner.DesktopCatalogRelease(product.ID, version) {
+		return false
+	}
+	switch product.ID {
+	case "Tencent.WorkBuddy":
+		build, ok := strings.CutPrefix(file, product.PathPrefix+"WorkBuddy-win32-x64-user-"+version+".")
+		return ok && workBuddyBuild.MatchString(build)
+	case "Tencent.ima-copilot":
+		i := strings.LastIndexByte(version, '.')
+		return file == product.PathPrefix+"ima.copilot_win_x64_1018_"+version[:i]+"_"+version[i+1:]+".exe"
+	case "ByteDance.JianyingPro":
+		return file == product.PathPrefix+"Jianying_"+strings.ReplaceAll(version, ".", "_")+"_jianyingpro_0_creatortool.exe"
+	}
+	return false
+}
+
+func python315Asset(product scanner.WindowsProduct, file, version string) bool {
+	return scanner.Python315Release(version) && file == product.PathPrefix+version+"/python-"+version+"-amd64.exe"
+}
+
+var antigravityBuild = regexp.MustCompile(`^[0-9]{8,24}$`)
+
+func antigravityAsset(product scanner.WindowsProduct, file, version, architecture string) bool {
+	var suffix string
+	switch architecture {
+	case "x64":
+		suffix = "/windows-x64/Antigravity-x64.exe"
+	case "arm64":
+		suffix = "/windows-arm/Antigravity-arm64.exe"
+	default:
+		return false
+	}
+	rest, ok := strings.CutPrefix(file, product.PathPrefix+version+"-")
+	build, found := strings.CutSuffix(rest, suffix)
+	return ok && found && antigravityBuild.MatchString(build)
+}
+
 // Only update with packages whose scope is intrinsic to the selected
 // artifact. Manifest command lines are never executed, including /ALLUSERS.
 func scopeSpecificInstaller(id, typ, scope, name string) bool {
 	switch id {
+	case "Google.Antigravity":
+		return typ == "nullsoft" && scope == "user" && (name == "Antigravity-x64.exe" || name == "Antigravity-arm64.exe")
+	case "Tailscale.Tailscale":
+		return typ == "burn" && scope == "machine" && strings.HasPrefix(name, "tailscale-setup-full-")
 	case "Microsoft.VisualStudioCode":
 		return typ == "inno" && (scope == "machine" && strings.HasPrefix(name, "VSCodeSetup-") ||
 			scope == "user" && strings.HasPrefix(name, "VSCodeUserSetup-"))
 	case "RARLab.WinRAR":
 		return typ == "exe" && scope == "machine" && strings.HasPrefix(name, "winrar-")
+	case "ByteDance.JianyingPro":
+		return typ == "exe" && scope == "user" && strings.HasPrefix(name, "Jianying_")
 	case "ByteDance.Feishu":
 		return typ == "exe" && scope == "user" && strings.HasPrefix(name, "Feishu-win32_")
 	}
@@ -390,11 +573,31 @@ func (pkg CatalogPackage) validDownload() bool {
 		return pkg == officialTIMPackage()
 	}
 	product, ok := scanner.WindowsCatalogByID(pkg.ID)
-	if !ok || netutil.SHA256Hex(pkg.Digest) == "" {
+	if !ok || product.ID != pkg.ID || netutil.SHA256Hex(pkg.Digest) == "" {
 		return false
 	}
 	u, ok := catalogURL(product, pkg.URL)
-	return ok && pkg.Name == path.Base(u.Path)
+	if !ok || pkg.Name != path.Base(u.Path) {
+		return false
+	}
+	switch pkg.ID {
+	case "Tencent.WorkBuddy", "Tencent.ima-copilot", "ByteDance.JianyingPro":
+		if pkg.Architecture != "x64" || !desktopCatalogAsset(product, u.Path, pkg.Version) {
+			return false
+		}
+		if pkg.ID == "ByteDance.JianyingPro" {
+			return pkg.Scope == "user" && (pkg.Target == (CatalogTarget{}) || matchesRegistration(pkg.ID, pkg.Target))
+		}
+		return pkg.Target == (CatalogTarget{}) && pkg.Scope == ""
+	case "Python.Python.3.15":
+		return pkg.Target == (CatalogTarget{}) && pkg.Scope == "" && pkg.Architecture == "x64" && python315Asset(product, u.Path, pkg.Version)
+	case "Google.Antigravity":
+		return pkg.Scope == "user" && numericCatalogVersion.MatchString(pkg.Version) && antigravityAsset(product, u.Path, pkg.Version, pkg.Architecture)
+	case "Tailscale.Tailscale":
+		return pkg.Scope == "machine" && (pkg.Architecture == "x64" || pkg.Architecture == "x86" || pkg.Architecture == "arm64") &&
+			numericCatalogVersion.MatchString(pkg.Version) && u.Path == product.PathPrefix+"tailscale-setup-full-"+pkg.Version+".exe"
+	}
+	return true
 }
 
 func resolveCatalog(ctx context.Context, product scanner.WindowsProduct, version string, target CatalogTarget) (CatalogPackage, error) {
@@ -416,6 +619,22 @@ func PreflightCatalog(ctx context.Context, app model.AppEntry, version string, a
 		return CatalogPackage{}, errors.New("无法核实软件和目录包的对应关系")
 	}
 	version = strings.TrimPrefix(scanner.NormalizeVersion(version), "v")
+	if desktopCatalogID(product.ID) {
+		if target != (CatalogTarget{}) && product.ID != "ByteDance.JianyingPro" {
+			return CatalogPackage{}, errors.New("安装程序可能改变原安装范围。请在软件内检查更新，或从官网获取新版。")
+		}
+		if runtime.GOARCH != "amd64" || !scanner.DesktopCatalogRelease(product.ID, version) {
+			return CatalogPackage{}, errors.New("仅能核对 Windows x64 正式版，请在官网选择合适的版本")
+		}
+	}
+	if product.ID == "Python.Python.3.15" {
+		if target != (CatalogTarget{}) {
+			return CatalogPackage{}, errors.New("Python 的安装向导可改变安装范围。为保护现有环境，请从官网获取相同系列的 64 位安装包，选择升级原安装。")
+		}
+		if runtime.GOARCH != "amd64" || !scanner.Python315Release(version) {
+			return CatalogPackage{}, errors.New("仅能核对 Python 3.15 系列的 Windows x64 正式版，请在官网选择合适的版本")
+		}
+	}
 	if product.ID == "Tencent.TIM" {
 		pkg := officialTIMPackage()
 		order, known := syncer.CompareAppVersions(pkg.Version, version)

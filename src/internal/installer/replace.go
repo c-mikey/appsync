@@ -43,14 +43,6 @@ func (e *installRecoveryError) Error() string {
 
 func (e *installRecoveryError) Unwrap() error { return e.err }
 
-func commitInstallDirectory(ctx context.Context, staged, dest string, allowReplace bool) error {
-	backup, err := deployInstallDirectory(ctx, staged, dest, allowReplace)
-	if err == nil {
-		_ = backup.discard()
-	}
-	return err
-}
-
 // deployInstallDirectory completes the swap or restores the previous directory.
 // After a successful swap the caller owns the previous installation.
 func deployInstallDirectory(ctx context.Context, staged, dest string, allowReplace bool) (*installBackup, error) {

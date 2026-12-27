@@ -92,14 +92,15 @@ func moveToRecycleBin(ctx context.Context, path string, confirm ...func() error)
 	defer syscall.SyscallN(item.vtable.release, uintptr(unsafe.Pointer(item)))
 
 	const (
-		silent          = 0x0004
-		allowUndo       = 0x0040
-		noErrorUI       = 0x0400
-		recycleOnDelete = 0x00080000
-		earlyFailure    = 0x00100000
+		silent              = 0x0004
+		allowUndo           = 0x0040
+		noErrorUI           = 0x0400
+		noConnectedElements = 0x2000
+		recycleOnDelete     = 0x00080000
+		earlyFailure        = 0x00100000
 	)
 	op := uintptr(unsafe.Pointer(operation))
-	result, _, _ = syscall.SyscallN(operation.vtable.setOperationFlags, op, silent|allowUndo|noErrorUI|recycleOnDelete|earlyFailure)
+	result, _, _ = syscall.SyscallN(operation.vtable.setOperationFlags, op, silent|allowUndo|noErrorUI|noConnectedElements|recycleOnDelete|earlyFailure)
 	if err := comOperationError("设置回收站选项", result); err != nil {
 		return err
 	}
@@ -111,6 +112,9 @@ func moveToRecycleBin(ctx context.Context, path string, confirm ...func() error)
 		if err := check(); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	result, _, _ = syscall.SyscallN(operation.vtable.performOperations, op)
 	if err := comOperationError("移入回收站", result); err != nil {

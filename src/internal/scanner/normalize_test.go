@@ -6,6 +6,44 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 )
 
+func TestStandaloneNvidiaAppsAreNotDriverRegistrations(t *testing.T) {
+	for _, name := range []string{"NVIDIA 图形驱动程序 581.57", "NVIDIA HD 音频驱动程序 1.4.5.0", "NVIDIA Graphics Driver 581.57"} {
+		driver := model.AppEntry{DisplayName: name, Publisher: "NVIDIA Corporation", DiscoverySource: "registry"}
+		if !IsFilteredInventoryEntry(driver) {
+			t.Errorf("driver registration visible: %s", name)
+		}
+		for _, edit := range []func(*model.AppEntry){
+			func(a *model.AppEntry) { a.ExeName = "Manager.exe" },
+			func(a *model.AppEntry) { a.DiscoverySource = "shortcut" },
+			func(a *model.AppEntry) { a.Publisher = "Other" },
+			func(a *model.AppEntry) { a.DisplayName = "NVIDIA App 11.0.5.420" },
+			func(a *model.AppEntry) { a.DisplayName = "NVIDIA Control Panel" },
+		} {
+			app := driver
+			edit(&app)
+			if IsFilteredInventoryEntry(app) {
+				t.Errorf("filtered user product: %+v", app)
+			}
+		}
+	}
+}
+
+func TestSignerCommonNameKeepsPublisherSuffix(t *testing.T) {
+	for subject, want := range map[string]string{
+		`CN="Feitian Technologies Co., Ltd.", O="Feitian Technologies Co., Ltd.", C=CN`: "Feitian Technologies Co., Ltd.",
+		`O="A, CN=Fake", cn=Actual\, Inc., C=US`:                                        "Actual, Inc.",
+		`CN="The ""App"" Company, Inc.", C=US`:                                          `The "App" Company, Inc.`,
+		"CN=Vendor, O=Vendor":                                                           "Vendor",
+		"Vendor, Inc.":                                                                  "Vendor, Inc.",
+		"CN=Vendor, CN=Other":                                                           "CN=Vendor, CN=Other",
+		`CN="broken, Inc.`:                                                              `CN="broken, Inc.`,
+	} {
+		if got := SignerCommonName(subject); got != want {
+			t.Errorf("subject %q: got %q, want %q", subject, got, want)
+		}
+	}
+}
+
 func TestCanonicalAppKey(t *testing.T) {
 	pairs := [][2]string{
 		{"WinRAR 5.21 (64 位)", "WinRAR 4.10 (64 位)"},
@@ -40,6 +78,7 @@ func TestApplyKnownOfficialSource(t *testing.T) {
 		{DisplayName: "Obsidian", Publisher: "Another Publisher", DiscoverySource: "registry"},
 		{DisplayName: "Node.js", PEProductName: "Node.js", SignerSubject: "OpenJS Foundation"},
 		{DisplayName: "Notepad", Publisher: "Microsoft Corporation", DiscoverySource: "registry"},
+		{DisplayName: "Cursor", Publisher: "Anysphere, Inc.", PEProductName: "Grok Bot", DiscoverySource: "registry"},
 	} {
 		var src model.SourceInfo
 		if ApplyKnownOfficialSource(app, &src) || src != (model.SourceInfo{}) {
@@ -65,6 +104,7 @@ func TestGitHubReleaseEvidenceRequiresRealGitHubReleaseURL(t *testing.T) {
 		"https://example.invalid/github.com/owner/repo/releases",
 		"https://github.com/owner/repo/issues/5",
 		"https://github.com/owner/repo",
+		"https://github.com/owner/repo/releases/../../other/releases",
 	} {
 		if got := extractGitHubReleaseRepo(url); got != "" {
 			t.Errorf("%q became GitHub release repository %q", url, got)
@@ -129,6 +169,51 @@ func TestSnapshotLauncherAliasesRequireOwnershipEvidence(t *testing.T) {
 	launcher.InstallPath = ""
 	if IsDuplicateSnapshotEntry(main, launcher) {
 		t.Fatal("names and signer alone collapsed an old inventory")
+	}
+}
+
+func TestSnapshotSoftwareMarketNeedsMatchingQQPCInstallation(t *testing.T) {
+	main := model.AppEntry{
+		DisplayName: "腾讯电脑管家", Version: "18.3.31385.210", ExeName: "QQPCTray.exe", PEProductName: "腾讯电脑管家",
+		Publisher: "腾讯科技(深圳)有限公司", SignerSubject: "Tencent Technology (Shenzhen) Company Limited",
+		DiscoverySource: "registry", InstallPath: `D:\Software\QQPCMgr\18.3.31385.210`,
+	}
+	launcher := main
+	launcher.DisplayName, launcher.ExeName, launcher.PEProductName = "软件市场", "QQPCSoftMgr.exe", "软件市场-启动器"
+	launcher.Publisher, launcher.DiscoverySource = "Tencent", "shortcut"
+	if !IsDuplicateSnapshotEntry(main, launcher) || !IsDuplicateSnapshotEntry(launcher, main) {
+		t.Fatal("the evidenced launcher was not associated with its registered product")
+	}
+	for _, installPath := range []string{"", `E:\Software\QQPCMgr\18.3.31385.210`} {
+		launcher.InstallPath = installPath
+		if IsDuplicateSnapshotEntry(main, launcher) {
+			t.Fatal("a separate or unknown install location was merged into the registered product")
+		}
+	}
+}
+
+func TestSnapshotIdleRequiresMatchingPythonInstallation(t *testing.T) {
+	main := model.AppEntry{
+		DisplayName: "Python 3.15.1 (64-bit)", Version: "3.15.1", ExeName: "python.exe", PEProductName: "Python",
+		Publisher: "Python Software Foundation", SignerSubject: "Python Software Foundation",
+		DiscoverySource: "registry", InstallPath: `D:\Programme\Python315`,
+	}
+	idle := main
+	idle.DisplayName, idle.ExeName, idle.DiscoverySource = "IDLE (Python 3.15 64-bit)", "pythonw.exe", "shortcut"
+	if !IsDuplicateSnapshotEntry(main, idle) || !IsDuplicateSnapshotEntry(idle, main) {
+		t.Fatal("the bundled IDLE shortcut in the same Python installation was not recognized")
+	}
+	for _, edit := range []func(*model.AppEntry){
+		func(a *model.AppEntry) { a.DisplayName = "IDLE (Python 3.14 64-bit)" },
+		func(a *model.AppEntry) { a.DisplayName = "Other Python Tool" },
+		func(a *model.AppEntry) { a.InstallPath = `E:\Separate\Python315` },
+		func(a *model.AppEntry) { a.InstallPath = "" },
+	} {
+		other := idle
+		edit(&other)
+		if IsDuplicateSnapshotEntry(main, other) {
+			t.Fatalf("an independent Python-based application was suppressed: %+v", other)
+		}
 	}
 }
 

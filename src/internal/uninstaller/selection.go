@@ -14,6 +14,7 @@ var errChangedTarget = errors.New("清理目标已改变，请重新扫描并核
 type targetSnapshot struct {
 	file     os.FileInfo
 	metadata string
+	size     int64
 }
 
 func (a targetSnapshot) matches(b targetSnapshot) bool {
@@ -34,7 +35,10 @@ func fileTargetSnapshot(path string, info os.FileInfo) (targetSnapshot, bool) {
 	}
 	snapshot := targetSnapshot{file: info}
 	if !info.IsDir() {
-		return snapshot, true
+		identity, err := cleanupEntryIdentity(path, info)
+		snapshot.metadata = identity
+		snapshot.size = info.Size()
+		return snapshot, err == nil
 	}
 	digest := sha256.New()
 	err := filepath.WalkDir(path, func(name string, entry fs.DirEntry, err error) error {
@@ -45,7 +49,14 @@ func fileTargetSnapshot(path string, info os.FileInfo) (targetSnapshot, bool) {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(digest, "%q %d %d %d\n", name, st.Mode(), st.Size(), st.ModTime().UnixNano())
+		identity, err := cleanupEntryIdentity(name, st)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(digest, "%q %s %d %d %d\n", name, identity, st.Mode(), st.Size(), st.ModTime().UnixNano())
+		if st.Mode().IsRegular() {
+			snapshot.size += st.Size()
+		}
 		return nil
 	})
 	if err != nil {

@@ -6,6 +6,7 @@
 import { Create as $Create } from "@wailsio/runtime";
 
 export class InstallBatchState {
+    "refreshError"?: string;
     "running": boolean;
     "startedAt": string;
     "finishedAt"?: string;
@@ -46,18 +47,25 @@ export class InstallBatchState {
      * Creates a new InstallBatchState instance from a string or object.
      */
     static createFrom($$source: any = {}): InstallBatchState {
-        const $$createField7_0 = $$createType1;
+        const $$createField8_0 = $$createType1;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("tasks" in $$parsedSource) {
-            $$parsedSource["tasks"] = $$createField7_0($$parsedSource["tasks"]);
+            $$parsedSource["tasks"] = $$createField8_0($$parsedSource["tasks"]);
         }
         return new InstallBatchState($$parsedSource as Partial<InstallBatchState>);
     }
 }
 
 export class InstallTask {
+    "unpacked"?: boolean;
     "appId": string;
     "verifiedAppId"?: string;
+
+    /**
+     * Observing an entry in a subsequent scan never proves who installed it.
+     */
+    "detectedAppId"?: string;
+    "detectedVersion"?: string;
     "displayName": string;
     "status": TaskStatus;
     "channel"?: string;
@@ -111,6 +119,7 @@ export enum TaskStatus {
     StatusInstalling = "installing",
     StatusDone = "done",
     StatusOpenedBrowser = "opened_browser",
+    StatusOpenedStore = "opened_store",
     StatusUnverified = "unverified",
     StatusFailed = "failed",
     StatusCancelled = "cancelled",

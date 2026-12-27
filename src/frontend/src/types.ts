@@ -47,6 +47,7 @@ export interface SourceInfo {
 }
 
 export interface BackupAsset {
+  repositoryKey?: string;
   releaseTag: string;
   assetName: string;
   assetId?: number;
@@ -107,6 +108,7 @@ export interface MachineManifest {
   os: string;
   arch: string;
   updatedAt: string;
+  storeScanIncomplete?: boolean;
   apps: AppEntry[];
 }
 
@@ -199,6 +201,7 @@ export interface MachineSummary {
   updatedAt: string;
   appCount: number;
   isCurrent: boolean;
+  refreshMode?: "direct" | "relay" | "incoming" | "cloud" | "saved";
 }
 
 export type DiffStatus = "missing_on_local" | "outdated_local" | "local_only" | "synced" | "local_newer" | "version_unknown" | "ambiguous";
@@ -231,6 +234,7 @@ export interface DiffResult {
   ambiguousCount: number;
   freshness: "live" | "cached";
   remoteUpdatedAt: string;
+  remoteStoreScanIncomplete?: boolean;
   refreshError?: string;
   items: DiffItem[];
 }
@@ -256,6 +260,8 @@ export interface UninstallPlan {
   installScope?: string;
   installKind: InstallKind;
   hasUninstaller: boolean;
+  unavailableReason?: string;
+  canOpenInstalledApps?: boolean;
   quietUninstaller?: boolean;
   uninstallCmd?: string;
   installDir?: string;
@@ -268,6 +274,7 @@ export interface StandardUninstallResult {
   message: string;
   skipped: boolean;
   exitCode: number;
+  reviewPending?: boolean;
 }
 
 export interface LeftoverScanResult {
@@ -282,6 +289,7 @@ export interface LeftoverScanResult {
 
 export interface CleanItemResult {
   path: string;
+  valueName?: string;
   success: boolean;
   message: string;
 }
@@ -317,6 +325,16 @@ export interface ShareStatus {
   publicReadyAt?: string;
   waitingForPeer?: boolean;
   lastIncomingPeer?: IncomingPeerEvent;
+}
+
+export type ShareActivity = Pick<ShareStatus, "hosting" | "waitingForPeer" | "lastIncomingPeer"> & {
+  peerScanRevision?: number;
+};
+
+export interface LANAuthorization {
+  machineId: string;
+  machineName: string;
+  pairedAt: string;
 }
 
 export interface DiscoveredPeer {
@@ -369,6 +387,7 @@ export type InstallTaskStatus =
   | "installing"
   | "done"
   | "opened_browser"
+  | "opened_store"
   | "unverified"
   | "cancelled"
   | "failed";
@@ -401,8 +420,11 @@ export interface InstallReview {
 }
 
 export interface InstallTask {
+  unpacked?: boolean;
   appId: string;
   verifiedAppId?: string;
+  detectedAppId?: string;
+  detectedVersion?: string;
   displayName: string;
   status: InstallTaskStatus;
   channel: string;
@@ -415,6 +437,7 @@ export interface InstallTask {
 }
 
 export interface InstallBatchState {
+  refreshError?: string;
   running: boolean;
   startedAt?: string;
   finishedAt?: string;
@@ -448,6 +471,7 @@ export interface CapturedEvent {
 }
 
 export interface WatcherStatus {
+  storageError?: string;
   running: boolean;
   downloadsDir: string;
   extraDownloadDirs: string[];
@@ -481,6 +505,7 @@ export interface CheckAllUpdatesResult {
 }
 
 export interface InspectExeResult {
+  confirmationId: string;
   rawExePath: string;
   displayPath: string;
   suggestedName: string;

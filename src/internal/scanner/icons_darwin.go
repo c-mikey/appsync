@@ -61,9 +61,17 @@ func ExtractAppIconsBatch(ctx context.Context, cacheDir string, metaMap map[stri
 }
 
 func findMacAppIconFile(appBundle string) string {
+	resolved, err := filepath.EvalSymlinks(appBundle)
+	if err != nil {
+		return ""
+	}
 	resDir := filepath.Join(appBundle, "Contents", "Resources")
+	plistPath := filepath.Join(appBundle, "Contents", "Info.plist")
+	if !withinMacBundle(resolved, plistPath) {
+		return ""
+	}
 	// 1. 优先读取 Info.plist 指定的 CFBundleIconFile / CFBundleIconName
-	plist := readMacInfoPlist(filepath.Join(appBundle, "Contents", "Info.plist"))
+	plist := readMacInfoPlist(plistPath)
 	for _, key := range []string{"CFBundleIconFile", "CFBundleIconName"} {
 		if name, ok := plist[key].(string); ok && strings.TrimSpace(name) != "" {
 			name = strings.TrimSpace(name)
@@ -75,26 +83,12 @@ func findMacAppIconFile(appBundle string) string {
 				cands = append(cands, filepath.Join(resDir, name+".icns"))
 			}
 			for _, c := range cands {
-				if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				if st, err := os.Stat(c); err == nil && st.Mode().IsRegular() && withinMacBundle(resolved, c) {
 					return c
 				}
 			}
 		}
 	}
-	// Multiple unlabelled resources often include document icons. Do not
-	// substitute the alphabetically first one for the application's icon.
-	entries, err := os.ReadDir(resDir)
-	if err != nil {
-		return ""
-	}
-	var only string
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".icns") {
-			if only != "" {
-				return ""
-			}
-			only = filepath.Join(resDir, e.Name())
-		}
-	}
-	return only
+	// A lone unlabelled resource may be a document icon.
+	return ""
 }

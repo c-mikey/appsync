@@ -31,24 +31,31 @@
     if (modal) {
       if (step === 0) {tab.click(); step++; return;}
       if (step === 1) {
-        const open = buttons.find(b => missing ? b.textContent === "核对安装" : b.getAttribute("aria-label") === "查看 " + snapshot.removal.displayName + " 详情");
+        const open = buttons.find(b => missing ? b.getAttribute("aria-label") === "核对安装 " + snapshot.diff.items[0].displayName : b.getAttribute("aria-label") === "查看 " + snapshot.removal.displayName + " 详情");
         if (reachable(open)) {open.click(); step++;}
         return;
       }
       if (step === 2 && !missing) {
-        const open = buttons.find(b => b.textContent === "卸载应用");
+        const open = buttons.find(b => b.textContent.trim() === "卸载软件…");
         if (reachable(open)) {open.click(); step++;}
         return;
       }
-      const dialog = document.querySelector("dialog:modal");
+      const dialogs = [...document.querySelectorAll("dialog:modal")];
+      const dialog = dialogs.at(-1);
       if (step === 4) {
-        if (dialog) return;
+        if (dialog) {
+          if (!missing && dialogs.length === 1 && dialog.getAttribute("aria-label")?.endsWith("软件详情")) {
+            const close = dialog.querySelector('[aria-label="关闭软件详情"]');
+            if (reachable(close)) close.click();
+          }
+          return;
+        }
         clearInterval(timer);
         document.documentElement.dataset.capture = "ready";
         return;
       }
-      if (!dialog || !dialog.innerText.includes(missing ? "确认解压" : "Windows 将从当前账户卸载")) return;
-      const close = dialog.querySelector(missing ? '[aria-label="关闭"]' : '[aria-label="关闭卸载窗口"]');
+      if (!dialog || !dialog.innerText.includes(missing ? "确认解压" : "便携软件可能把配置保存在程序旁边")) return;
+      const close = dialog.querySelector(missing ? '[aria-label="关闭安装核对"]' : '[aria-label="关闭卸载窗口"]');
       if (!reachable(close)) return;
       close.click();
       step = 4;
@@ -56,8 +63,8 @@
     }
     tab.click();
     if (missing) {
-      const choices = document.querySelectorAll('input[type="checkbox"]');
-      if (choices.length < 2) return;
+      const choices = [...document.querySelectorAll('main input[type="checkbox"]')];
+      if (choices.length !== rows.length || choices.some(choice => !reachable(choice))) return;
       for (const choice of [choices[0], choices[1]]) if (!choice.checked) choice.click();
       if (!document.body.innerText.includes("安装所选 (2)")) return;
     } else if (!document.body.innerText.includes("刷新列表")) return;
@@ -66,7 +73,10 @@
     if (!rows.length || rows.length !== images.length || !rows.every((row, i) => {
       const img = images[i];
       const key = missing ? "peer:" + snapshot.diff.remoteMachineId + ":" + row.appId : row.appId;
-      return img.alt === row.displayName && img.src === snapshot.icons[key] &&
+      const control = missing ? img.parentElement?.parentElement?.querySelector('input[type="checkbox"]') : img.closest("button");
+      const name = missing ? "选择 " + row.displayName : "查看 " + row.displayName + " 详情";
+      // The row control has the accessible name. The adjacent graphic is decorative.
+      return control?.getAttribute("aria-label") === name && img.alt === "" && img.src === snapshot.icons[key] &&
         img.complete && img.naturalWidth >= 40 &&
         img.getBoundingClientRect().bottom <= img.closest("main").getBoundingClientRect().bottom;
     })) return;

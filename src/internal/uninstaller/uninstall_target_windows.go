@@ -29,7 +29,7 @@ type uninstallRegistration struct {
 }
 
 func SameUninstallMetadata(a, b scanner.LocalAppMeta) bool {
-	return a.PackageVersion == b.PackageVersion && a.StartID == b.StartID && a.RegisteredLauncher == b.RegisteredLauncher
+	return a.PackageVersion == b.PackageVersion && a.StartID == b.StartID && a.RegisteredLauncher == b.RegisteredLauncher && a.SuiteName == b.SuiteName
 }
 
 func CaptureUninstallTarget(ctx context.Context, meta scanner.LocalAppMeta, plan *UninstallPlan, roots ...string) (UninstallTarget, error) {
@@ -70,6 +70,7 @@ func CaptureUninstallTarget(ctx context.Context, meta scanner.LocalAppMeta, plan
 		plan.Version = target.registration.version
 	}
 	plan.UninstallCmd = `"` + target.exe + `"`
+	plan.QuietUninstaller = plan.QuietUninstaller || quietUninstallArguments(target.args)
 	if target.args != "" {
 		plan.UninstallCmd += " " + target.args
 	}
@@ -85,6 +86,9 @@ func captureWin32Target(meta scanner.LocalAppMeta, systemDir string) (UninstallT
 	raw, _ := preferredUninstallCommand(meta)
 	exe, args, err := resolveUninstallCommand(raw, meta.RawInstallDir, systemDir)
 	if err != nil {
+		return UninstallTarget{}, err
+	}
+	if err := verifyMSIRegistrationTarget(meta.RegKeyPath, exe, args); err != nil {
 		return UninstallTarget{}, err
 	}
 	program, err := os.Stat(exe)

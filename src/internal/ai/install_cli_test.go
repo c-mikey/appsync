@@ -44,8 +44,8 @@ func TestAllBuiltinCLIProvidersHaveInstallSpecs(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing CLIInstallSpec for %s", p.kind)
 		}
-		if spec.NPMPackage == "" && spec.NativePSURL == "" {
-			t.Fatalf("CLIInstallSpec for %s must have NPMPackage or NativePSURL", p.kind)
+		if spec.NPMPackage == "" {
+			t.Fatalf("CLIInstallSpec for %s must have NPMPackage", p.kind)
 		}
 		if spec.DocsURL == "" {
 			t.Fatalf("CLIInstallSpec for %s missing DocsURL", p.kind)

@@ -23,10 +23,28 @@ import (
 
 func preferredUninstallCommand(meta scanner.LocalAppMeta) (command string, quiet bool) {
 	if interactive := strings.TrimSpace(meta.UninstallString); interactive != "" {
-		return interactive, false
+		_, args := splitWindowsCommand(interactive)
+		return interactive, quietUninstallArguments(args) || interactive == strings.TrimSpace(meta.QuietUninstallString)
 	}
 	quietCommand := strings.TrimSpace(meta.QuietUninstallString)
 	return quietCommand, quietCommand != ""
+}
+
+// Publishers sometimes put unattended switches in the ordinary uninstall
+// command. Warn before launch without editing the vendor's arguments.
+func quietUninstallArguments(args string) bool {
+	parts, err := windows.DecomposeCommandLine("uninstall.exe " + args)
+	if err != nil || len(parts) == 0 {
+		return true
+	}
+	for _, arg := range parts[1:] {
+		switch strings.ToLower(arg) {
+		case "/s", "/silent", "/verysilent", "/quiet", "/passive", "/q", "/qn", "/qn+", "/qb", "/qb!", "/qb-", "/qb!-", "/qb-!", "/qr",
+			"-s", "-silent", "-verysilent", "-quiet", "-q", "--silent", "--quiet", "--silent=true", "--force-uninstall":
+			return true
+		}
+	}
+	return false
 }
 
 // RunStandardUninstall runs the registered uninstaller, waits for its result,
@@ -121,7 +139,7 @@ func resolveUninstallCommand(raw, installDir, systemDir string) (string, string,
 	exe = filepath.Clean(exe)
 	info, err := os.Stat(exe)
 	if err != nil || !info.Mode().IsRegular() {
-		return "", "", errors.New("登记的卸载程序文件不存在或无法访问")
+		return "", "", ErrMissingUninstaller
 	}
 	if strings.EqualFold(filepath.Base(exe), "msiexec.exe") {
 		windowsDir := filepath.Dir(systemDir)
@@ -179,6 +197,21 @@ func normalizeMSIUninstallArgs(args string) (string, error) {
 	}
 	normalized = append([]string{"/X", product, "/norestart"}, normalized...)
 	return windows.ComposeCommandLine(normalized), nil
+}
+
+func verifyMSIRegistrationTarget(registration, exe, args string) error {
+	if !strings.EqualFold(filepath.Base(exe), "msiexec.exe") {
+		return nil
+	}
+	product := registration[strings.LastIndexByte(registration, '\\')+1:]
+	if !msiProductCode.MatchString(product) {
+		return nil
+	}
+	parts, err := windows.DecomposeCommandLine("msiexec.exe " + args)
+	if err != nil || len(parts) < 3 || parts[1] != "/X" || !strings.EqualFold(parts[2], product) {
+		return errors.New("Windows Installer 的卸载目标与软件登记不一致")
+	}
+	return nil
 }
 
 func uninstallRegistrationParts(path string) (registry.Key, string, bool) {
@@ -273,14 +306,21 @@ func executeRegisteredUninstaller(ctx context.Context, systemDir, exe, args stri
 	if err != nil {
 		return standardLaunchResult{}, err
 	}
-	var result standardLaunchResult
+	return readStandardLaunchResult(out)
+}
+
+func readStandardLaunchResult(out []byte) (standardLaunchResult, error) {
+	var result struct {
+		State string `json:"state"`
+		Code  *int   `json:"code"`
+	}
 	if err := json.Unmarshal(out, &result); err != nil {
 		return standardLaunchResult{}, err
 	}
-	if result.State != "exited" && result.State != "launch_failed" {
+	if result.Code == nil || (result.State != "exited" && result.State != "launch_failed") {
 		return standardLaunchResult{}, errors.New("missing process result")
 	}
-	return result, nil
+	return standardLaunchResult{State: result.State, Code: *result.Code}, nil
 }
 
 func assessStandardUninstall(launch standardLaunchResult, checkRemoval func() string) StandardUninstallResult {
@@ -292,7 +332,7 @@ func assessStandardUninstall(launch standardLaunchResult, checkRemoval func() st
 	case launch.State != "exited":
 		result.Message = fmt.Sprintf("无法启动卸载程序（错误码 %d）", launch.Code)
 	case launch.Code == 1641 || launch.Code == 3010:
-		result.Message = "卸载程序要求重启 Windows。请在重启后刷新清单并检查残留"
+		result.Message = "卸载程序要求重启 Windows。重启后请刷新软件清单，确认当前安装状态。"
 	case launch.Code != 0:
 		result.Message = fmt.Sprintf("卸载程序报告未完成（退出码 %d）", launch.Code)
 	default:
@@ -300,6 +340,8 @@ func assessStandardUninstall(launch standardLaunchResult, checkRemoval func() st
 		if result.Message == "" {
 			result.Success = true
 			result.Message = "已复核标准卸载结果"
+		} else {
+			result.ReviewPending = true
 		}
 	}
 	return result

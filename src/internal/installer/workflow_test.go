@@ -60,6 +60,55 @@ func TestCancelledBatchCannotBeReplacedDuringCleanup(t *testing.T) {
 	}
 }
 
+func TestCancelDuringAuthorizationSkipsActiveAndQueuedTasks(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		err  error
+	}{
+		{name: "authorization succeeds"},
+		{name: "authorization fails", err: errors.New("来源已变更")},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			mgr := NewManager(t.TempDir())
+			t.Cleanup(func() { mgr.Cancel() })
+			entered := make(chan struct{})
+			finished := make(chan InstallBatchState, 1)
+			apps := []model.AppEntry{{AppID: "first", CustomLocked: true}, {AppID: "queued"}}
+			_, err := mgr.StartBatchWithOptions(apps, "", nil, "", BatchOptions{
+				Channels: map[string]string{"first": "github_release"},
+				Authorize: func(ctx context.Context, app model.AppEntry) error {
+					if app.AppID != "first" {
+						t.Error("started a queued task after cancellation")
+						return ctx.Err()
+					}
+					close(entered)
+					<-ctx.Done()
+					return scenario.err
+				},
+				OnFinished: func() { finished <- mgr.GetState() },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("authorization did not start")
+			}
+			mgr.Cancel()
+			select {
+			case state := <-finished:
+				if state.Completed != 2 || state.Succeeded != 0 || state.Failed != 0 ||
+					state.Tasks[0].Status != StatusCancelled || state.Tasks[1].Status != StatusCancelled {
+					t.Fatalf("authorization cancellation did not reach both tasks: %+v", state)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("cancelled batch did not finish")
+			}
+		})
+	}
+}
+
 func TestOnlyVerifiedInstallationCountsAsSuccessful(t *testing.T) {
 	mgr := NewManager(t.TempDir())
 	mgr.state.Tasks = make([]InstallTask, 3)
@@ -88,7 +137,7 @@ func TestDirectoryReplacementRestoresOriginalOnFailure(t *testing.T) {
 	if err := os.WriteFile(original, []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := commitInstallDirectory(t.Context(), filepath.Join(dir, "invalid"), dest, true); err == nil {
+	if _, err := deployInstallDirectory(t.Context(), filepath.Join(dir, "invalid"), dest, true); err == nil {
 		t.Fatal("expected replacement to fail")
 	}
 	if got, err := os.ReadFile(original); err != nil || string(got) != "original" {
@@ -96,7 +145,7 @@ func TestDirectoryReplacementRestoresOriginalOnFailure(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := commitInstallDirectory(ctx, filepath.Join(dir, "invalid"), dest, true); !errors.Is(err, context.Canceled) {
+	if _, err := deployInstallDirectory(ctx, filepath.Join(dir, "invalid"), dest, true); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 	if got, err := os.ReadFile(original); err != nil || string(got) != "original" {
@@ -147,6 +196,71 @@ func TestDownloadedPackageMatchesPublishedSize(t *testing.T) {
 				t.Fatalf("unexpected download result: %v", err)
 			}
 		})
+	}
+}
+
+func TestPeerTransferChecksSelectedDeviceBeforeSaving(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		reply []string
+		want  bool
+	}{
+		{"matching device", []string{"desk"}, true},
+		{"legacy host without the header", nil, true},
+		{"different device using the old address", []string{"laptop"}, false},
+		{"ambiguous device", []string{"desk", "laptop"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-AppSync-Machine-ID") != "desk" {
+					t.Error("missing selected device identifier")
+				}
+				for _, id := range test.reply {
+					w.Header().Add("X-AppSync-Machine-ID", id)
+				}
+				w.Header().Set("X-AppSync-App-Version", "1.0")
+				_, _ = io.WriteString(w, "test archive")
+			}))
+			defer server.Close()
+			root := filepath.Join(t.TempDir(), "downloads")
+			mgr := NewManager(root)
+			mgr.state.Tasks = []InstallTask{{}}
+			job := installJob{ctx: t.Context(), manager: mgr, version: "1.0", app: model.AppEntry{
+				AppID: "test", Version: "1.0", InstallKind: model.InstallKindPortable, PortableShareAvailable: true,
+			}}
+			p := &peer.PairedPeerInfo{MachineID: "desk", BaseURL: server.URL, AuthToken: "local-test", Durable: true}
+			name, cleanup, err := job.getPeerPackage(p)
+			if cleanup != nil {
+				defer cleanup()
+			}
+			if (err == nil) != test.want {
+				t.Fatalf("transfer success %t, error %v", err == nil, err)
+			}
+			if test.want {
+				if data, err := os.ReadFile(name); err != nil || string(data) != "test archive" {
+					t.Fatal("no archive returned by matching device")
+				}
+			} else if _, err := os.Stat(root); !os.IsNotExist(err) {
+				t.Fatal("wrote to disk before confirming the selected computer")
+			}
+		})
+	}
+}
+
+func TestOnlyActionableWebsiteIsPresentedForInstallation(t *testing.T) {
+	for _, test := range []struct {
+		kind, by string
+		want     bool
+	}{
+		{"metadata_web", "registry_url", false},
+		{"official_web", "ai_unconfirmed", false},
+		{"official_web", "manual_user", true},
+		{"official_web", "product_web", true},
+	} {
+		src := model.SourceInfo{Kind: test.kind, ResolvedBy: test.by, HomepageURL: "https://example.org/software"}
+		if got := ManualDownloadPage(src); (got != "") != test.want {
+			t.Errorf("%s/%s returned %q", test.kind, test.by, got)
+		}
 	}
 }
 
@@ -220,5 +334,70 @@ func TestGitHubVersionsUseInventoryComparison(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("expected GitHub tag lookup to include shortened PE version")
+	}
+}
+
+func TestReleaseDownloadRecoversOnlyFromInterruptedBody(t *testing.T) {
+	const content = "full release"
+	for _, scenario := range []string{"short", "stream-reset", "interrupted-twice", "occupied", "wrong-size", "cancelled", "rejected"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "release.zip")
+			if scenario == "occupied" {
+				if err := os.WriteFile(path, []byte("leave alone"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			m := NewManager(dir)
+			m.state.Tasks = []InstallTask{{}}
+			job := installJob{ctx: ctx, manager: m}
+			calls := 0
+			want := int64(len(content))
+			sum, err := job.downloadRelease("github_release", path, want, func() (*http.Response, error) {
+				calls++
+				resp := &http.Response{ContentLength: want, Body: io.NopCloser(strings.NewReader(content))}
+				if calls == 1 || scenario == "interrupted-twice" {
+					switch scenario {
+					case "short", "interrupted-twice":
+						resp.Body = io.NopCloser(strings.NewReader("full"))
+					case "stream-reset":
+						r, w := io.Pipe()
+						if err := w.CloseWithError(errors.New("stream closed by server")); err != nil {
+							t.Fatal(err)
+						}
+						resp.Body = r
+					case "wrong-size":
+						resp.ContentLength++
+					case "cancelled":
+						cancel()
+					case "rejected":
+						return nil, errors.New("URL refused")
+					}
+				}
+				return resp, nil
+			})
+			success := scenario == "short" || scenario == "stream-reset"
+			retried := success || scenario == "interrupted-twice"
+			if (err == nil) != success || (calls == 2) != retried || calls > 2 || success && len(sum) != 64 {
+				t.Fatalf("requests=%d sum=%s err=%v", calls, sum, err)
+			}
+			got, _ := os.ReadFile(path)
+			if success && string(got) != content || scenario == "occupied" && string(got) != "leave alone" {
+				t.Fatalf("bad result %q", got)
+			}
+		})
+	}
+}
+
+func TestStopBeforeApplyDoesNotDispatch(t *testing.T) {
+	m := NewManager(t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	m.cancel = cancel
+	j := installJob{ctx: ctx, manager: m}
+	m.Cancel()
+	if err := j.beginApply(); !errors.Is(err, context.Canceled) || m.state.ApplyStarted {
+		t.Fatalf("cancelled batch reached application: %v %+v", err, m.state)
 	}
 }

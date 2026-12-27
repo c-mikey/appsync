@@ -1,23 +1,13 @@
-import { downloadSource, installationOrigin, verifiedDeployment } from "../workflow";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Browser } from "@wailsio/runtime";
-import React, { useEffect, useState } from "react";
-import {
-  Archive,
-  ArrowUpCircle,
-  Check,
-  Copy,
-  Edit3,
-  Loader2,
-  Lock,
-  Sparkles,
-  Trash2,
-  Unlock,
-  X,
-} from "lucide-react";
+import { ChevronDown, Copy, ExternalLink, Loader2, Trash2, X } from "lucide-react";
+import { Sheet } from "./Sheet";
 import { AppIcon } from "./AppIcon";
+import { downloadSource, installationOrigin, productTitle, readableVersion, verifiedDeployment } from "../workflow";
 import type { AppEntry, UpdateInfo } from "../types";
 
 interface Props {
+  isMac: boolean;
   app: AppEntry;
   iconDataUrl?: string;
   updateInfo?: UpdateInfo;
@@ -35,378 +25,224 @@ interface Props {
       shareCode: string;
     }
   ) => Promise<void>;
-  onToggleLock: (app: AppEntry) => void;
+  onToggleLock: (app: AppEntry) => Promise<void>;
   onBackup: (app: AppEntry) => void;
   onUpgrade: (app: AppEntry) => void;
   onUninstall: (app: AppEntry) => void;
   onCopy: (label: string, text: string) => void;
 }
 
-export function QuickLookSheet({
-  app,
-  iconDataUrl,
-  updateInfo,
-  identifying,
-  backingUp,
-  onClose,
-  onIdentify,
-  onSaveSource,
-  onToggleLock,
-  onBackup,
-  onUpgrade,
-  onUninstall,
-  onCopy,
-}: Props) {
-  const [editingSource, setEditingSource] = useState(false);
-  const [savingSource, setSavingSource] = useState(false);
-  const [openError, setOpenError] = useState("");
-  const [ghInput, setGhInput] = useState(app.source.githubRepo || "");
-  const [wingetInput, setWingetInput] = useState(app.source.wingetId || "");
-  const [urlInput, setUrlInput] = useState(
-    app.source.downloadPageUrl || app.source.homepageUrl || ""
-  );
-  const [shareCodeInput, setShareCodeInput] = useState(app.source.shareCode || "");
+const quiet = "text-xs leading-relaxed text-[var(--ink-secondary)]";
+const button = "apple-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--bg-surface-alt)] px-3.5 py-1.5 text-xs font-medium enabled:hover:brightness-95 disabled:opacity-50";
+const primary = "apple-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--accent-fill)] px-4 py-1.5 text-xs font-semibold text-white disabled:opacity-50";
+const textButton = "apple-press inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] disabled:opacity-50";
+const input = "block w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-2 text-[13px]";
 
-  useEffect(() => {
-    setGhInput(app.source.githubRepo || "");
-    setWingetInput(app.source.wingetId || "");
-    setUrlInput(app.source.downloadPageUrl || app.source.homepageUrl || "");
-    setShareCodeInput(app.source.shareCode || "");
-  }, [app.appId, app.source.githubRepo, app.source.wingetId, app.source.downloadPageUrl, app.source.homepageUrl, app.source.shareCode]);
+const evidence: Record<string, string> = {
+  app_updater_meta: "软件内置的更新配置", electron_meta: "应用包的发布配置",
+  registry_url: "安装程序登记的网址，尚未核对", known_source: "发布者、产品名和程序入口相符",
+  builtin_catalog: "产品信息与本机目录规则相符", winget_registration: "WinGet 软件登记",
+  winget_catalog: "安装登记与 WinGet 目录相符", product_catalog: "产品信息与厂商软件包相符，安装前还需核对具体版本",
+  manual_user: "由你在本机指定", watcher_event: "手动关联的下载记录", msix: "系统登记的应用包标识",
+  homebrew_cask: "本机 Homebrew 管理记录", mas_receipt: "应用包内的商店收据",
+};
 
-  async function handleSaveManualSource(e: React.FormEvent) {
-    e.preventDefault();
-    setSavingSource(true);
+function Detail({label, value}: {label: string; value?: string}) {
+  return value ? <div className="grid grid-cols-[88px_minmax(0,1fr)] items-baseline gap-2">
+    <dt className="text-[var(--ink-secondary)]">{label}</dt>
+    <dd className="select-text break-all">{value}</dd>
+  </div> : null;
+}
+
+function safeWebsite(raw: string) {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash &&
+      !url.port && !/^(localhost|127\.|0\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[)/i.test(url.hostname);
+  } catch { return false; }
+}
+
+function EditSource({app, save, close, isMac}: {app: AppEntry; save: Props["onSaveSource"]; close: () => void; isMac: boolean}) {
+  const src = app.source;
+  const initial = src.githubRepo ? "github" : src.wingetId ? "package" : "website";
+  const [kind, setKind] = useState(initial);
+  const [repo, setRepo] = useState(src.githubRepo || "");
+  const [pkg, setPkg] = useState(src.wingetId || "");
+  const [url, setURL] = useState(src.downloadPageUrl || src.homepageUrl || "");
+  const [code, setCode] = useState(src.shareCode || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const heading = kind === "github" ? "GitHub 仓库" : kind === "package" ? (isMac ? "Homebrew 软件包" : "WinGet 软件包 ID") : "下载或分享链接";
+  const placeholder = kind === "github" ? "owner/repo" : kind === "package" ? (isMac ? "brew:名称" : "Publisher.Product") : "https://…";
+  const value = kind === "github" ? repo : kind === "package" ? pkg : url;
+  const current = useRef({id:app.appId, source:JSON.stringify(src), name:app.displayName, version:app.version, publisher:app.publisher});
+  const productChanged = current.current.id !== app.appId || current.current.source !== JSON.stringify(src) ||
+    current.current.name !== app.displayName || current.current.version !== app.version || current.current.publisher !== app.publisher;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (busy || productChanged || (kind !== "none" && !value.trim())) return;
+    setBusy(true);
+    setError("");
     try {
-      await onSaveSource(app, {
-        githubRepo: ghInput.trim(),
-        wingetId: wingetInput.trim(),
-        homepageUrl: urlInput.trim(),
-        downloadPageUrl: urlInput.trim(),
-        shareCode: shareCodeInput.trim(),
+      await save(app, {
+        githubRepo: kind === "github" ? repo.trim() : "",
+        wingetId: kind === "package" ? pkg.trim() : "",
+        homepageUrl: "",
+        downloadPageUrl: kind === "website" ? url.trim() : "",
+        shareCode: kind === "website" ? code.trim() : "",
       });
-      setEditingSource(false);
-    } catch {
-      // Parent displays the backend error. Keep edits for retry.
-    } finally {
-      setSavingSource(false);
-    }
+      close();
+    } catch (e) {
+      setError(String(e).replace(/^(RuntimeError|Error):\s*/i,""));
+    } finally { setBusy(false); }
   }
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  const kindLabel =
-    app.installKind === "installer"
-      ? "安装版"
-      : app.installKind === "portable"
-      ? "便携版"
-      : app.installKind === "msix"
-      ? (navigator.userAgent.includes("Macintosh") ? "Mac App Store" : "Windows 打包应用（MSIX / AppX）")
-      : app.installKind === "unknown" ? "安装方式待确认"
-      : "包管理器";
-
-  const source = downloadSource(app);
-  const repo = app.source.githubRepo || "";
-  const releasePage = !app.customLocked && !!repo && /^[a-z\d][a-z\d_.-]*\/[a-z\d][a-z\d_.-]*$/i.test(repo)
-    && !repo.includes("..") && !/^ai/i.test(app.source.resolvedBy || "") ? "https://github.com/" + repo + "/releases" : "";
-  const vendorPage = ["product_catalog", "builtin_catalog"].includes(app.source.resolvedBy || "") ? app.source.homepageUrl : "";
-  const moreInfo = releasePage || vendorPage;
-  const deployment = verifiedDeployment(app);
-  const evidence: Record<string, string> = {
-    app_updater_meta: "软件内置的更新配置", electron_meta: "软件包中登记的项目",
-    registry_url: "系统登记的网址", known_source: "发布者、产品名与程序入口匹配",
-    builtin_catalog: "本机软件信息与产品目录匹配", winget_registration: "WinGet 安装记录",
-    winget_catalog: "安装登记与 WinGet 目录匹配",
-    product_catalog: "软件名、发布者、入口与产品目录相符，安装前将复核厂商安装包",
-  };
-
-  return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-[65] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[3px]"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="apple-glass animate-quicklook w-full max-h-[90vh] max-w-[440px] overflow-y-auto rounded-[22px] p-5"
-      >
-        {/* Header */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3.5">
-            <AppIcon name={app.displayName} iconDataUrl={iconDataUrl} size="lg" />
-            <div className="min-w-0">
-              <h3 className="truncate text-[17px] font-semibold tracking-tight" style={{ color: "var(--ink-primary)" }}>
-                {app.displayName}
-              </h3>
-              <p className="mt-0.5 text-xs" style={{ color: "var(--ink-secondary)" }}>
-                {app.version ? `v${app.version}` : "版本未知"} · {kindLabel}
-              </p>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="apple-press rounded-full p-1.5"
-            style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
-            aria-label="关闭"
-          >
-            <X className="h-4 w-4" />
-          </button>
+  return <Sheet label="编辑下载来源" width={460} onClose={close} busy={busy}>
+    <form onSubmit={submit} className="apple-glass animate-quicklook flex max-h-[88vh] flex-col overflow-hidden rounded-[20px]">
+      <header className="flex items-center gap-3 px-5 pt-5 pb-3">
+        <h3 className="min-w-0 flex-1 break-words text-[15px] font-semibold">为「{app.displayName}」指定下载来源</h3>
+        <button type="button" aria-label="取消编辑" disabled={busy} className="apple-press grid place-items-center rounded-full bg-[var(--bg-surface-alt)]" onClick={close}><X size={15}/></button>
+      </header>
+      <div className="min-h-0 space-y-3 overflow-y-auto px-5 pb-4 text-[13px]">
+        <p className={quiet}>保存会替换当前下载来源。请先自行核对发布者，修改不会改变原安装记录。</p>
+        <div className="relative">
+          <select aria-label="来源类型" value={kind} disabled={busy} className={input + " appearance-none !pr-9"}
+            onChange={e => {setKind(e.target.value); setError("");}}>
+            <option value="website">网站或分享链接</option>
+            <option value="github">GitHub Releases</option>
+            <option value="package">{isMac ? "Homebrew" : "WinGet"}</option>
+            <option value="none">移除下载来源</option>
+          </select>
+          <ChevronDown size={15} className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2"/>
         </div>
-
-        {/* Update Callout if available */}
-        {app.locationUnavailable && <p className="my-3 text-xs" style={{color: "var(--warn)"}}>原程序位置已失效，请重新收录有效位置。此条目不参与安装、备份或卸载。</p>}
-        {updateInfo?.hasUpdate && !app.customLocked && !app.locationUnavailable && (
-          <div
-            className="mt-4 flex items-center justify-between rounded-[14px] px-3.5 py-2.5 text-xs"
-            style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
-          >
-            <div className="flex items-center gap-2 font-medium">
-              <ArrowUpCircle className="h-4 w-4 shrink-0" />
-              <span>发现新版本 {updateInfo.latestVersion}</span>
-            </div>
-            <button
-              onClick={() => onUpgrade(app)}
-              className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold text-white"
-              style={{ background: "var(--accent)" }}
-            >
-              确认更新方式
-            </button>
-          </div>
-        )}
-
-        <div className="mt-3 space-y-1 break-words text-xs text-[var(--ink-secondary)]">
-          <p>原安装渠道 · {installationOrigin(app)}</p>
-          {deployment && <p>当前版本由 AppSync 通过 {deployment} 安装或更新</p>}
-          {!!updateInfo?.message && !updateInfo.hasUpdate && <p style={updateInfo.failed ? {color:"var(--warn)"} : undefined}>更新检查 · {updateInfo.message}</p>}
-          {!updateInfo && !app.locationUnavailable && !app.customLocked && app.installKind === "unknown" &&
-            <p>还不能确认安装方式，请使用软件自带的更新功能，以免覆盖原文件。</p>}
-        </div>
-        <div
-          className="mt-4 space-y-3 rounded-[15px] p-3.5 text-xs"
-          style={{ background: "var(--bg-surface-alt)" }}
-        >
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                {source.prefix} {app.customLocked ? "（已锁定自定义，不自动覆盖）" : ""}
-              </span>
-              <button
-                type="button"
-                onClick={() => setEditingSource((v) => !v)}
-                className="apple-press inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
-              >
-                <Edit3 className="h-3 w-3" />
-                {editingSource ? "取消编辑" : "手动修正来源"}
-              </button>
-            </div>
-
-            {editingSource ? (
-              <form onSubmit={handleSaveManualSource} className="mt-2 space-y-2">
-                <input
-                  value={ghInput}
-                  onChange={(e) => setGhInput(e.target.value)}
-                  placeholder="GitHub 仓库（如 joeseesun/sip）"
-                  className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                  style={{
-                    background: "var(--bg-surface)",
-                    borderColor: "var(--border-hairline)",
-                    color: "var(--ink-primary)",
-                  }}
-                />
-                <input
-                  value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="官网 / 下载页 / 网盘链接（如 https://...）"
-                  className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                  style={{
-                    background: "var(--bg-surface)",
-                    borderColor: "var(--border-hairline)",
-                    color: "var(--ink-primary)",
-                  }}
-                />
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={wingetInput}
-                    onChange={(e) => setWingetInput(e.target.value)}
-                    placeholder="Winget ID（可选）"
-                    className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                    style={{
-                      background: "var(--bg-surface)",
-                      borderColor: "var(--border-hairline)",
-                      color: "var(--ink-primary)",
-                    }}
-                  />
-                  <input
-                    value={shareCodeInput}
-                    onChange={(e) => setShareCodeInput(e.target.value)}
-                    placeholder="网盘提取码（可选）"
-                    className="w-full rounded-[9px] border px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                    style={{
-                      background: "var(--bg-surface)",
-                      borderColor: "var(--border-hairline)",
-                      color: "var(--ink-primary)",
-                    }}
-                  />
-                </div>
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    disabled={savingSource}
-                    className="apple-press inline-flex items-center gap-1 rounded-full px-3.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
-                    style={{ background: "var(--accent)" }}
-                  >
-                    {savingSource ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
-                    保存来源
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="mt-0.5 flex items-center justify-between gap-2">
-                <span className="truncate font-mono text-[11.5px] font-medium" style={{ color: "var(--ink-primary)" }}>
-                  {source.label || "尚未确认"}
-                </span>
-                {source.address && (
-                  <button
-                    onClick={() => onCopy(source.prefix, source.address)}
-                    className="apple-press inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                    style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
-                  >
-                    <Copy className="h-3 w-3" /> 复制
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          {!editingSource && source.label && evidence[app.source.resolvedBy || ""] &&
-            <p className="text-[11px] text-[var(--ink-secondary)]">依据 · {evidence[app.source.resolvedBy || ""]}</p>}
-          {!editingSource && moreInfo?.startsWith("https://") && (
-            <button className="text-[var(--accent)] underline" title={moreInfo}
-              onClick={() => void Browser.OpenURL(moreInfo).catch(() => setOpenError("无法打开浏览器，请复制地址后访问。"))}>
-              {releasePage ? "查看 GitHub 发布页" : "打开厂商网站"}
-            </button>
-          )}
-          {openError && <p role="alert">{openError}</p>}
-          {app.source.shareCode && (
-            <div
-              className="flex items-center justify-between border-t pt-2.5"
-              style={{ borderColor: "var(--border-hairline)" }}
-            >
-              <div>
-                <div className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                  网盘提取码 / 分享码
-                </div>
-                <div className="mt-0.5 font-mono text-sm font-bold tracking-wider" style={{ color: "var(--warn)" }}>
-                  {app.source.shareCode}
-                </div>
-              </div>
-              <button
-                onClick={() => onCopy("网盘提取码", app.source.shareCode || "")}
-                className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold"
-                style={{ background: "var(--bg-surface)", color: "var(--ink-primary)" }}
-              >
-                复制提取码
-              </button>
-            </div>
-          )}
-
-          <div
-            className="grid grid-cols-2 gap-3 border-t pt-2.5"
-            style={{ borderColor: "var(--border-hairline)" }}
-          >
-            <div className="min-w-0">
-              <div className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                {app.clueSignals?.includes("verified_product_signer") ? "已验证的签名者" : "登记或文件中的发布者"}
-              </div>
-              <div className="mt-0.5 truncate font-medium" style={{ color: "var(--ink-primary)" }}>
-                {(app.clueSignals?.includes("verified_product_signer") ? app.signerSubject : app.publisher) || "未记录"}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                私有备份
-              </div>
-              <div
-                className="mt-0.5 truncate font-medium"
-                style={{ color: app.backupAsset ? "var(--ok)" : "var(--ink-secondary)" }}
-              >
-                {app.backupAsset
-                  ? `已备份 (${(app.backupAsset.sizeBytes / 1024 / 1024).toFixed(1)} MB)`
-                  : "尚未备份"}
-              </div>
-            </div>
-          </div>
-
-          {app.installPath && (
-            <div
-              className="border-t pt-2.5"
-              style={{ borderColor: "var(--border-hairline)" }}
-            >
-              <div className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                安装目录（已隐私脱敏）
-              </div>
-              <div className="mt-0.5 truncate font-mono text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                {app.installPath}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Clean Action Buttons */}
-        <div className="mt-4 grid grid-cols-2 gap-2">
-          <button
-            onClick={() => onIdentify(app)}
-            disabled={identifying || app.customLocked || app.locationUnavailable}
-            className="apple-press inline-flex items-center justify-center gap-1.5 rounded-[12px] px-3 py-2.5 text-xs font-semibold text-white disabled:opacity-50"
-            style={{ background: "var(--accent)" }}
-          >
-            {identifying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-            {identifying ? "后台识别中..." : app.sourceStatus === "identified" ? "重新 AI 识别" : "让 AI 识别来源"}
-          </button>
-
-          <button
-            onClick={() => onToggleLock(app)}
-            className="apple-press inline-flex items-center justify-center gap-1.5 rounded-[12px] px-3 py-2.5 text-xs font-semibold"
-            style={{
-              background: app.customLocked ? "var(--warn-soft)" : "var(--bg-surface-alt)",
-              color: app.customLocked ? "var(--warn)" : "var(--ink-primary)",
-            }}
-          >
-            {app.customLocked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
-            {app.customLocked ? "已锁定自定义" : "锁定自定义版"}
-          </button>
-        </div>
-
-        <div className="mt-2 flex items-center gap-2">
-          <button
-            onClick={() => onBackup(app)}
-            disabled={backingUp || app.installKind !== "portable" || app.locationUnavailable}
-            title="仅支持已确认独立目录的便携软件"
-            className="apple-press inline-flex flex-1 disabled:opacity-40 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-medium"
-            style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
-          >
-            {backingUp ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Archive className="h-3.5 w-3.5" />}
-            {app.backupAsset ? "更新私有备份" : "创建私有备份"}
-          </button>
-          <button
-            disabled={app.locationUnavailable || app.installKind === "unknown"}
-            onClick={() => {
-              onClose();
-              onUninstall(app);
-            }}
-            className="apple-press inline-flex flex-1 disabled:opacity-40 items-center justify-center gap-1.5 rounded-[12px] px-3 py-2 text-xs font-semibold"
-            style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            {app.installKind === "unknown" ? "安装方式待确认，暂不清理" : app.installKind === "msix" ? "卸载应用" : "卸载与清理"}
-          </button>
-        </div>
+        {kind !== "none" && <label className="block space-y-1.5"><span>{heading}</span>
+          <input className={input} type="text" spellCheck={false} autoComplete="off" value={value} disabled={busy} placeholder={placeholder}
+            onChange={e => {
+              const next = e.target.value;
+              if (kind === "github") setRepo(next);
+              else if (kind === "package") setPkg(next);
+              else { setURL(next); setCode(""); }
+            }}/>
+        </label>}
+        {kind === "website" && <label className="block space-y-1.5"><span>网盘提取码（可选）</span>
+          <input className={input} type="password" autoComplete="new-password" value={code} disabled={busy}
+            placeholder="仅保存在本机" onChange={e => setCode(e.target.value)}/>
+        </label>}
+        <p className={quiet}>{kind === "none" ? "移除后不再用这个来源检查更新，也会清除关联的提取码。" :
+          kind === "website" ? "更换链接会清空原提取码。请勿在网址中填写登录信息。" : "本机可用此来源检查更新。安装任何版本前仍需确认。"}</p>
+        {(error || productChanged) && <p role="alert" className="text-xs text-[var(--danger)]">{productChanged ? "软件或来源已改变，请取消后重新核对。" : error}</p>}
       </div>
-    </div>
-  );
+      <footer className="flex justify-end gap-2 border-t border-[var(--border-hairline)] px-5 py-3">
+        <button type="button" className={button} disabled={busy} onClick={close}>取消</button>
+        <button type="submit" className={primary} disabled={busy || productChanged || kind !== "none" && !value.trim()}>
+          {busy && <Loader2 size={14} className="animate-spin"/>}{kind === "none" ? "移除来源" : "保存来源"}</button>
+      </footer>
+    </form>
+  </Sheet>;
+}
+
+export function QuickLookSheet(p: Props) {
+  const {app, updateInfo, identifying, backingUp, isMac} = p;
+  const [editing, setEditing] = useState(false);
+  const [error, setError] = useState("");
+  const [locking, setLocking] = useState(false);
+  useEffect(() => { setError(""); }, [app.appId, app.source]);
+  const kind = app.installKind === "installer" ? "安装版" : app.installKind === "portable" ? "便携版" :
+    app.installKind === "msix" ? (isMac ? "Mac App Store 应用" : "Windows 应用包") :
+    app.installKind === "pkg_manager" ? "包管理器" : "安装方式待确认";
+  const src = app.source;
+  const source = downloadSource(app);
+  const deployment = verifiedDeployment(app);
+  const repo = src.githubRepo || "";
+  const repoLink = /^[a-z\d][a-z\d_.-]*\/[a-z\d][a-z\d_.-]*$/i.test(repo) && !repo.includes("..") &&
+    !/^ai/i.test(src.resolvedBy || "") ? "https://github.com/" + repo + "/releases" : "";
+  const page = src.downloadPageUrl || src.homepageUrl || "";
+  const pageVerified = ["product_catalog", "builtin_catalog", "known_source", "manual_user"].includes(src.resolvedBy || "");
+  const link = repoLink || (pageVerified && safeWebsite(page) ? page : "");
+  const pending = identifying || backingUp || locking;
+  const blocked = app.locationUnavailable || app.installKind === "unknown" || app.discoverySource === "manual_enrolled";
+  const canChangeSource = !app.locationUnavailable && !src.msixFamily && app.installKind !== "msix";
+  const showUpgrade = updateInfo?.hasUpdate && !app.customLocked && !app.locationUnavailable;
+  const info = evidence[src.resolvedBy || ""];
+  return <>
+    <Sheet label={app.displayName + " 软件详情"} width={524} onClose={p.onClose} busy={locking} dismissOutside={!editing}>
+      <section className="apple-glass animate-quicklook flex max-h-[88vh] flex-col overflow-hidden rounded-[20px] text-[13px]">
+        <header className="flex items-center gap-3 border-b border-[var(--border-hairline)] px-5 py-4">
+          <AppIcon name={app.displayName} iconDataUrl={p.iconDataUrl} size="lg"/>
+          <div className="min-w-0 flex-1">
+            <h2 title={app.displayName} className="select-text break-words text-base font-semibold leading-snug">{productTitle(app.displayName, app.version)}</h2>
+            <p className={quiet}>{readableVersion(app.version)} · {kind}</p>
+          </div>
+          <button type="button" aria-label="关闭软件详情" disabled={locking} className="apple-press grid shrink-0 place-items-center rounded-full bg-[var(--bg-surface-alt)]" onClick={p.onClose}><X size={15}/></button>
+        </header>
+        <div className="min-h-0 divide-y divide-[var(--border-hairline)] overflow-y-auto px-5">
+          {app.locationUnavailable ? <p className="py-3 text-xs leading-relaxed text-[var(--warn)]">原位置的程序已移走、被替换或无法核对。请重新收录主程序，这条记录不参与安装、共享或卸载。</p> :
+            showUpgrade ? <div className="flex items-center justify-between gap-4 py-3.5">
+              <p className="font-medium">可更新至 {updateInfo.latestVersion}</p>
+              <button type="button" className={primary} disabled={pending} onClick={() => p.onUpgrade(app)}>核对更新</button>
+            </div> : updateInfo?.failed && !app.customLocked ? <p role="status" className="py-3 text-xs text-[var(--warn)]">检查更新失败。{updateInfo.message}</p> : null}
+          <dl className="space-y-2.5 py-4 text-[12.5px] leading-relaxed">
+            <Detail label="发布者" value={app.publisher || "未记录"}/>
+            <Detail label="原安装渠道" value={installationOrigin(app)}/>
+            <Detail label="本次装入" value={deployment ? "AppSync 已核验 · " + deployment : undefined}/>
+            <Detail label="程序文件" value={app.exeName}/>
+            <Detail label="安装位置" value={app.installPath}/>
+          </dl>
+          <section className="space-y-1.5 py-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="font-semibold">下载来源</h3>
+              {canChangeSource && <button type="button" className={textButton} disabled={pending} onClick={() => setEditing(true)}>
+                {source.label ? "编辑来源" : "手动指定"}
+              </button>}
+            </div>
+            {source.label ? <>
+              <p className="select-text break-all leading-relaxed">{source.label}</p>
+              {page && page !== source.label && !src.shareCode && page !== source.address &&
+                <p className={quiet + " select-text break-all"}>{page}</p>}
+              <p className={quiet}>{source.prefix}{info && " · " + info}</p>
+            </> : <p className={quiet}>{src.resolvedBy === "review_required"
+              ? "更新配置无法确认公开下载来源。请核对发布者信息，再手动指定来源。"
+              : "没有找到可核对的下载来源。可以填写已确认的产品页面或软件包。"}</p>}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              {link && <button type="button" className={textButton}
+                onClick={() => void Browser.OpenURL(link).catch(() => setError("无法打开浏览器，请复制地址后访问。"))}>
+                <ExternalLink size={13}/>{repoLink ? "查看发布页" : "打开网站"}</button>}
+              {source.address && <button type="button" className={textButton} onClick={() => p.onCopy("来源",source.address)}>
+                <Copy size={13}/>{src.wingetId && !repo ? "复制软件包 ID" : "复制地址"}</button>}
+              {src.shareCode && <button type="button" className={textButton} onClick={() => p.onCopy("提取码",src.shareCode!)}>复制提取码</button>}
+              {canChangeSource && !app.customLocked && app.sourceStatus !== "identified" &&
+                <button type="button" className={textButton} onClick={() => p.onIdentify(app)} disabled={pending}>
+                  {identifying && <Loader2 size={13} className="animate-spin"/>}{identifying ? "正在查找…" : "用 AI 查找来源…"}
+                </button>}
+            </div>
+            {error && <p role="alert" className="text-xs text-[var(--danger)]">{error}</p>}
+          </section>
+          {!app.locationUnavailable && <details className="group py-2.5" open={!!app.customLocked || !!app.backupAsset || undefined}>
+            <summary className="flex list-none items-center justify-between py-1.5 font-medium">
+              {app.customLocked ? "已锁定版本" : "版本管理"}
+              <ChevronDown size={15} className="text-[var(--ink-secondary)] group-open:rotate-180"/>
+            </summary>
+            <div className="flex items-center justify-between gap-3 py-2">
+              <p className={quiet}>锁定后不再查找更新，也不会向其他设备提供可安装副本。</p>
+              <button type="button" className={button} disabled={pending} onClick={async () => {
+                setLocking(true);
+                try {await p.onToggleLock(app);} finally {setLocking(false);}
+              }}>{app.customLocked ? "解除锁定" : "锁定版本"}</button>
+            </div>
+            {!isMac && !blocked && app.installKind === "portable" && <div className="flex items-center justify-between gap-3 py-2">
+              <p className={quiet}>{app.backupAsset ? "已备份 " + app.backupAsset.assetName : "把独立目录中的程序文件备份到 GitHub 私有仓库。"}</p>
+              <button type="button" className={button} disabled={pending} onClick={() => p.onBackup(app)}>{backingUp ? "备份中…" : "私有备份…"}</button>
+            </div>}
+          </details>}
+        </div>
+        <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[var(--border-hairline)] px-5 py-3">
+          {blocked ? <p className={quiet}>{app.locationUnavailable ? "此记录已暂停使用。" : "缺少可靠的卸载信息，请通过系统设置或原安装程序管理。"}</p> :
+            <button type="button" className="apple-press inline-flex items-center gap-1.5 rounded-full px-1 text-xs font-medium text-[var(--danger)]"
+              disabled={pending} onClick={() => p.onUninstall(app)}><Trash2 size={14}/>卸载软件…</button>}
+          <button type="button" onClick={p.onClose} disabled={locking} className={button}>完成</button>
+        </footer>
+      </section>
+    </Sheet>
+    {editing && <EditSource app={app} save={p.onSaveSource} close={() => setEditing(false)} isMac={isMac}/>}
+  </>;
 }

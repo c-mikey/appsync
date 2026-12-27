@@ -2,16 +2,17 @@ package peer
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
@@ -22,6 +23,30 @@ func loopbackManager(get func() (model.MachineManifest, map[string]scanner.Local
 	m.lanHost.listenAddr = "127.0.0.1:0"
 	m.lanHost.discovery = false
 	return m
+}
+
+func TestUnmarshalLegacyPeerBundleFiltersWindowsInboxAppsAndIcons(t *testing.T) {
+	const inboxID = "msix.microsoft.windows.photos_8wekyb3d8bbwe"
+	const regularID = "vendor.photos"
+	manifest := model.MachineManifest{MachineID: "legacy-pc", Apps: []model.AppEntry{
+		{AppID: inboxID, DisplayName: "Photos", InstallKind: model.InstallKindMSIX, Source: model.SourceInfo{MSIXFamily: "Microsoft.Windows.Photos_8wekyb3d8bbwe"}},
+		{AppID: regularID, DisplayName: "Photos", InstallKind: model.InstallKindInstaller},
+	}}
+	for _, payload := range []any{manifest, PeerBundle{
+		Manifest: manifest, Icons: map[string]string{inboxID: "inbox-icon", regularID: "regular-icon"},
+	}} {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := UnmarshalPeerBundle(raw)
+		if err != nil || len(bundle.Manifest.Apps) != 1 || bundle.Manifest.Apps[0].AppID != regularID {
+			t.Fatalf("unexpected decoded manifest: %+v, %v", bundle, err)
+		}
+		if _, wrapped := payload.(PeerBundle); wrapped && (len(bundle.Icons) != 1 || bundle.Icons[regularID] != "regular-icon") {
+			t.Fatalf("unexpected decoded icons: %+v", bundle.Icons)
+		}
+	}
 }
 
 func TestFetchManifestFromPublicRelayAttachment(t *testing.T) {
@@ -67,7 +92,10 @@ func TestFetchManifestFromPublicRelayAttachment(t *testing.T) {
 }
 
 func TestE2EEncryptDecryptRoundTrip(t *testing.T) {
-	code := GeneratePublicPairCode()
+	code, err := GeneratePublicPairCode()
+	if err != nil {
+		t.Fatal(err)
+	}
 	original := `{"machineId":"home-pc","apps":[{"appId":"snipaste","displayName":"Snipaste"}]}`
 
 	cipherText, err := EncryptPayload(code, []byte(original))
@@ -274,7 +302,7 @@ func TestBidirectionalPublicRelayWithIcons(t *testing.T) {
 	}
 
 	// 2. B 输入配对码：拉取 A 的清单+图标，同时回传 B 的清单+图标
-	gotOnB, _, err := mgrB.ConnectByAnyCode(context.Background(), stA.PublicPairCode, srv.URL)
+	gotOnB, _, err := mgrB.ConnectByAnyCode(context.Background(), strings.ToUpper(stA.PublicPairCode), srv.URL)
 	if err != nil {
 		t.Fatalf("B ConnectByAnyCode failed: %v", err)
 	}
@@ -306,9 +334,9 @@ func TestLANFreshRefreshAfterExplicitRestartOnBothDevices(t *testing.T) {
 		first.StopLANShare()
 		m := newDevice(id)
 		m.LoadPairedPeers(records)
-		m.lanHost.listenAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		if m.GetStatus().Hosting {
-			t.Fatal("restoring peers opened the listener")
+		m.RestoreLANPort(port)
+		if st := m.GetStatus(); st.Hosting || st.Port != 0 || st.LANPin != "" || st.LANIPs == nil || len(st.LANIPs) > 0 {
+			t.Fatal("restoring peers exposed a listener or invalid address list")
 		}
 		return m
 	}
@@ -346,6 +374,172 @@ func TestLANFreshRefreshAfterExplicitRestartOnBothDevices(t *testing.T) {
 		if route.from.GetStatus().LastIncomingPeer != nil {
 			t.Fatal("refresh unexpectedly created an incoming pairing event")
 		}
+	}
+}
+
+func TestLANRestorePortIgnoresInvalidOrBusyPreferences(t *testing.T) {
+	host := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return model.MachineManifest{MachineID: "host"}, nil, nil
+	})
+	for _, port := range []int{-1, 0, 80, 1023, 65536} {
+		host.RestoreLANPort(port)
+		if host.lanHost.port != 0 {
+			t.Fatalf("accepted invalid port %d", port)
+		}
+	}
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	busy := other.Addr().(*net.TCPAddr).Port
+	host.RestoreLANPort(busy)
+	if host.lanHost.port != busy {
+		t.Fatal("valid saved port was not considered")
+	}
+	st, err := host.StartLANShare()
+	defer host.StopLANShare()
+	if err != nil || !st.Hosting || st.Port == busy || st.Port == 0 {
+		t.Fatalf("busy port prevented fallback: port %d, error %v", st.Port, err)
+	}
+	host.RestoreLANPort(busy)
+	if host.GetStatus().Port != st.Port {
+		t.Fatal("reloaded preference changed an active listener")
+	}
+}
+
+func TestLANRefreshAfterReopeningShareOnDynamicPort(t *testing.T) {
+	host := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return model.MachineManifest{MachineID: "host"}, nil, nil
+	})
+	host.SetFreshManifestProvider(host.getManifest)
+	first, err := host.StartLANShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { host.StopLANShare() })
+	guest := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return model.MachineManifest{MachineID: "guest"}, nil, nil
+	})
+	ctx := context.Background()
+	if _, _, err := guest.ConnectByLANTarget(ctx, []string{"127.0.0.1"}, first.Port, first.LANPin); err != nil {
+		t.Fatal(err)
+	}
+	if stopped := host.StopLANShare(); stopped.Hosting || stopped.Port != 0 || stopped.DirectShareKey != "" {
+		t.Fatalf("stopped share advertised a listener: %+v", stopped)
+	}
+	if _, err := guest.RefreshLANPeer(ctx, "host"); err == nil {
+		t.Fatal("stopped share accepted refresh")
+	}
+	reopened, err := host.StartLANShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Port != first.Port {
+		t.Fatalf("reopened share changed the stored port: %d -> %d", first.Port, reopened.Port)
+	}
+	if bundle, err := guest.RefreshLANPeer(ctx, "host"); err != nil || !bundle.Fresh {
+		t.Fatalf("reopened share rejected live refresh: %v", err)
+	}
+}
+
+func TestLANShareStatusUsesSummaryWhileManifestIsUnavailable(t *testing.T) {
+	manifestCalls := 0
+	host := loopbackManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		manifestCalls++
+		return model.MachineManifest{}, nil, errors.New("manifest is unavailable")
+	})
+	ready := false
+	host.SetSummaryProvider(func() (string, string, int) {
+		if !ready {
+			return "", "", 0
+		}
+		return "host", "Test host", 3
+	})
+	status, err := host.StartLANShare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.StopLANShare()
+	if !status.Hosting || status.DirectShareKey != "" {
+		t.Fatalf("expected an active listener without an invalid share key: %+v", status)
+	}
+	ready = true
+	status = host.GetStatus()
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(status.DirectShareKey, "APPSYNC-LAN:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload DirectSharePayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.MachineID != "host" || payload.MachineName != "Test host" || payload.Port != status.Port || payload.Pin != status.LANPin {
+		t.Fatalf("unexpected share key from device summary: %+v", payload)
+	}
+	if manifestCalls != 0 {
+		t.Fatalf("device summary required %d manifest reads", manifestCalls)
+	}
+}
+
+func TestLANDiscoveryWaitsForBeaconAndPrefersItsSource(t *testing.T) {
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	sender, err := net.Dial("udp4", listener.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	payload, err := json.Marshal(beaconPacket{
+		Magic: "APPSYNC_LAN_V1", MachineID: "host", IPs: []string{"100.64.0.1", "127.0.0.1"}, Port: 18765,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := make(chan []DiscoveredPeer, 1)
+	go func() { found <- readLANPeers(context.Background(), listener, "guest") }()
+	// An existing broadcaster can go 3 seconds between announcements.
+	select {
+	case peers := <-found:
+		t.Fatalf("discovery ended before the next scheduled announcement: %+v", peers)
+	case <-time.After(2400 * time.Millisecond):
+	}
+	if _, err := sender.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case peers := <-found:
+		if len(peers) != 1 || len(peers[0].IPs) != 2 || peers[0].IPs[0] != "127.0.0.1" {
+			t.Fatalf("expected the previously listed source first: %+v", peers)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("discovery did not finish after receiving a beacon")
+	}
+}
+
+func TestLANDiscoveryStopsWhenCanceled(t *testing.T) {
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		readLANPeers(ctx, listener, "guest")
+		close(done)
+	}()
+	select {
+	case <-done:
+		if ctx.Err() == nil {
+			t.Fatal("discovery ended before cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("discovery did not stop after cancellation")
 	}
 }
 

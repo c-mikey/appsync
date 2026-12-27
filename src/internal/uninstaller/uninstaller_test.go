@@ -83,7 +83,7 @@ func TestCleanupDetectsReplacementAtTheSamePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := LeftoverItem{ID: "fixture", Path: path, Kind: LeftoverFile}
-	before, ok := captureCleanupTarget(item, nil)
+	before, ok := captureCleanupTarget(item, cleanupPathPolicy(nil))
 	if !ok {
 		t.Fatal("original target was not captured")
 	}
@@ -97,7 +97,7 @@ func TestCleanupDetectsReplacementAtTheSamePath(t *testing.T) {
 	if err := os.Chtimes(path, stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
-	after, ok := captureCleanupTarget(item, nil)
+	after, ok := captureCleanupTarget(item, cleanupPathPolicy(nil))
 	if !ok || before.matches(after) {
 		t.Fatal("replacement executable reused the old target identity")
 	}
@@ -182,7 +182,7 @@ func TestCleanupDirectoryNeedsAppOwnershipEvidence(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	protected := buildProtectedRoots([]string{root})
+	protected := cleanupPathPolicy([]string{root})
 	meta := scanner.LocalAppMeta{DisplayName: "Example", RawInstallDir: shared, RawExePath: exe, InstallKind: model.InstallKindInstaller}
 	if dir := leftoverInstallDir(meta, protected); dir != "" {
 		t.Fatalf("shared location accepted as owned: %s", dir)
@@ -218,7 +218,7 @@ func TestCleanupRejectsLinkedAncestors(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("creating fixture directory junction: %v: %s", err, output)
 	}
-	if _, ok := safeExistingItem(filepath.Join(link, "Example.exe"), LeftoverFile, nil); ok {
+	if _, ok := safeExistingItem(filepath.Join(link, "Example.exe"), LeftoverFile, cleanupPathPolicy(nil)); ok {
 		t.Fatal("executable accessed through a link was accepted")
 	}
 }

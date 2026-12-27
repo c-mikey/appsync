@@ -13,7 +13,6 @@ import (
 
 	"github.com/appsync-project/appsync/internal/ai"
 	"github.com/appsync-project/appsync/internal/model"
-	"github.com/appsync-project/appsync/internal/scanner"
 )
 
 var (
@@ -54,7 +53,7 @@ func sourceIsManual(src model.SourceInfo) bool {
 	return src.ResolvedBy == "manual_user"
 }
 
-func (s *AppService) IdentifyAppWithAI(appID string) (*ai.IdentifyResult, error) {
+func (s *AppService) IdentifyAppWithAI(ctx context.Context, appID string) (*ai.IdentifyResult, error) {
 	cfg, err := s.store.Load()
 	if err != nil {
 		return nil, err
@@ -63,7 +62,7 @@ func (s *AppService) IdentifyAppWithAI(appID string) (*ai.IdentifyResult, error)
 	if err != nil {
 		return nil, err
 	}
-	return s.identifyAppWithProvider(context.Background(), appID, provider)
+	return s.identifyAppWithProvider(ctx, appID, provider)
 }
 
 func (s *AppService) identifyAppWithProvider(ctx context.Context, appID string, provider ai.Provider) (*ai.IdentifyResult, error) {
@@ -115,7 +114,7 @@ func (s *AppService) identifyAppWithProvider(ctx context.Context, appID string, 
 		return nil, errors.New("识别期间该软件已从本机清单移除")
 	}
 	app := s.lastScan.Manifest.Apps[idx]
-	if s.sourceRevision[appID] != revision || app.Source != request.Source || app.CustomLocked || app.LocationUnavailable ||
+	if s.sourceRevision[appID] != revision || appIdentity(&app) != appIdentity(&request) || app.CustomLocked || app.LocationUnavailable ||
 		localPathKey(path) != localPathKey(s.localMeta[appID].RawExePath) {
 		return nil, errors.New("识别期间软件或来源已变更，保留当前选择")
 	}
@@ -124,13 +123,10 @@ func (s *AppService) identifyAppWithProvider(ctx context.Context, appID string, 
 	}
 	// A provider may suggest a repository or package, but the installed app or the
 	// built-in catalog must independently corroborate it before we save it.
-	known := app.Source
-	if !hasSource(known) {
-		scanner.ApplyKnownOfficialSource(app, &known)
-	}
+	known := independentlyKnownSource(app)
 	verifiedRepo := res.GitHubRepo != "" && strings.EqualFold(res.GitHubRepo, known.GitHubRepo)
 	verifiedPackage := res.WingetID != "" && strings.EqualFold(res.WingetID, known.WingetID)
-	if !verifiedRepo && !verifiedPackage {
+	if !verifiedRepo && !verifiedPackage || res.GitHubRepo != "" && !verifiedRepo || res.WingetID != "" && !verifiedPackage {
 		return res, nil
 	}
 	app.Source = known
@@ -169,6 +165,15 @@ func (s *AppService) UpdateAppSource(appID, githubRepo, wingetID, homepageURL, d
 		return nil, fmt.Errorf("未找到软件 %s，请先扫描本机", appID)
 	}
 	app := s.lastScan.Manifest.Apps[idx]
+	if app.LocationUnavailable {
+		return nil, errors.New("本机程序位置已变化，请刷新后重新收录")
+	}
+	if app.Source.MSIXFamily != "" {
+		return nil, errors.New("此应用由系统管理，保留已识别的应用包信息")
+	}
+	if sc != "" && sc == app.Source.ShareCode && (app.Source.DownloadPageURL != dl || dl == "" && app.Source.HomepageURL != hp) {
+		return nil, errors.New("分享链接已更改，请先清除原提取码并保存，再核对新链接的提取码")
+	}
 	app.Source = model.SourceInfo{
 		GitHubRepo: gh, WingetID: wg, HomepageURL: hp, DownloadPageURL: dl, ShareCode: sc,
 		ResolvedBy: "manual_user", Confidence: 1, Kind: "unknown",
@@ -237,10 +242,9 @@ func (s *AppService) persistAppOverrideLocked(app model.AppEntry, updateSource b
 		return err
 	}
 	path := localPathKey(s.localMeta[app.AppID].RawExePath)
-	ov, exists := overrides[app.AppID]
-	if !exists && path != "" {
-		ov = overrides["exe:"+path]
-	}
+	ov, _ := overrideFor(app, path, overrides)
+	id := savedIdentity(app)
+	ov.Identity = &id
 	ov.CustomLocked, ov.BackupAsset = app.CustomLocked, app.BackupAsset
 	if updateSource {
 		ov.Source, ov.SourceStatus, ov.PedigreeTier = &app.Source, app.SourceStatus, app.PedigreeTier

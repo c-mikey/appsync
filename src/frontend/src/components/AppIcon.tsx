@@ -1,23 +1,5 @@
 import React from "react";
 
-const MONOGRAM_PALETTE = [
-  "linear-gradient(145deg, #2c2c2e, #1c1c1e)",
-  "linear-gradient(145deg, #007aff, #0051c7)",
-  "linear-gradient(145deg, #34c759, #248a3d)",
-  "linear-gradient(145deg, #ff9500, #c93400)",
-  "linear-gradient(145deg, #5856d6, #3634a3)",
-  "linear-gradient(145deg, #32ade6, #0071a4)",
-  "linear-gradient(145deg, #636366, #3a3a3c)",
-];
-
-function hashString(s: string): number {
-  let h = 0;
-  for (let i = 0; i < s.length; i++) {
-    h = (h * 31 + s.charCodeAt(i)) | 0;
-  }
-  return Math.abs(h);
-}
-
 interface Props {
   name: string;
   iconDataUrl?: string;
@@ -35,7 +17,7 @@ export function AppIcon({ name, iconDataUrl, size = "md" }: Props) {
 
   if (iconDataUrl && iconDataUrl !== failedIconUrl) {
     return (
-      <div
+      <span
         className={`flex shrink-0 items-center justify-center overflow-hidden ${dims}`}
         style={{
           background: "var(--bg-surface-alt)",
@@ -45,28 +27,28 @@ export function AppIcon({ name, iconDataUrl, size = "md" }: Props) {
         <img
           key={iconDataUrl}
           src={iconDataUrl}
-          alt={name}
-          className="h-full w-full object-cover"
+          alt=""
+          className="h-full w-full object-contain"
           draggable={false}
           onError={() => setFailedIconUrl(iconDataUrl)}
         />
-      </div>
+      </span>
     );
   }
 
   const ch = (Array.from(name.trim())[0] || "?").toUpperCase();
-  const bg = MONOGRAM_PALETTE[hashString(name) % MONOGRAM_PALETTE.length];
+
 
   return (
-    <div
+    <span
       title="未取得可用的程序图标，显示名称首字"
-      className={`flex shrink-0 items-center justify-center font-semibold text-white select-none ${dims}`}
+      className={`flex shrink-0 items-center justify-center font-semibold text-[var(--ink-secondary)] select-none ${dims}`}
       style={{
-        background: bg,
-        boxShadow: "0 2px 8px rgba(0,0,0,0.12), inset 0 1px 0 rgba(255,255,255,0.22)",
+        background: "var(--bg-surface-alt)",
+        boxShadow: "inset 0 0 0 1px var(--border-hairline)",
       }}
     >
       {ch}
-    </div>
+    </span>
   );
 }

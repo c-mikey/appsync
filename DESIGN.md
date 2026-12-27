@@ -13,10 +13,11 @@ Keep two tasks separate. Which shared apps are missing here? What needs attentio
 - **NO** nested cards inside cards with heavy borders.
 
 ## 3. Navigation and actions
-- **Window header** — AppSync brand and conditional client update button, device selector, help, appearance and settings. Device menus open above the list toolbar.
+- **Window header** — AppSync brand and conditional client update button, device selector, help, appearance and settings. Device menus open above the list toolbar. Arrow keys, Home and End move focus. Escape closes the menu and restores focus.
 - **Pinned toolbar** — Two views, `差异清单` and `本机软件`, share a search field. Ctrl/Cmd+K focuses search. Pasting a pairing code opens the pairing flow.
-- **差异清单** — Show the selected device, snapshot status and missing apps. Keep pairing, refresh and batch installation in the toolbar. Label each row with its available action. Confirm the installation method before starting. Distinguish a manual download from a verified installation.
+- **差异清单** — Show the selected device, snapshot status and missing apps. Keep pairing, refresh and batch installation in the toolbar. Offer a two-device refresh only with a direct route. For snapshots, offer a local rescan and explain how to renew the remote list. Label each row with its available action. Confirm the installation method before starting. Distinguish a manual download from a verified installation.
 - **本机软件** — Keep filters, refresh and list/grid controls with the inventory. Put update review next to the installed version. Open details to inspect installation evidence, correct a download source or begin uninstalling. Manual enrollment and history are under 更多.
+- **Dialogs** — Use native modal dialogs for confirmation and secondary sheets. Keep confirmation actions visible when the body scrolls. Escape dismisses only the top layer. Restore focus to the trigger when it still exists. Support keyboard focus, reduced motion and the 880 × 600 minimum desktop window.
 - **Release imagery** — Use the [captured views](./README_EN.md) from real scans and a loopback exchange. Keep missing icons visible during diagnosis. Never substitute artwork or invented update offers. The HTML mockups in `docs/` are historical explorations. See [capture instructions](./CONTRIBUTING.md).
 
 ## 4. Color Tokens (Dual Theme: Crisp Apple Light Default + Restrained Carbon Dark)
@@ -24,18 +25,19 @@ Keep two tasks separate. Which shared apps are missing here? What needs attentio
   - Canvas: `#F5F5F7`
   - Elevated Surface: `#FFFFFF`
   - Hairline Divider: `rgba(0, 0, 0, 0.075)`
-  - Primary Ink: `#1D1D1F` / Secondary Ink: `#6E6E73` / Muted: `#86868B`
-  - Primary Action Accent: `#0071E3` (Apple Blue)
-  - Semantic colors: Success `#248A3D`, Warning/Update `#B25000`, Destructive `#D70015`
+  - Primary Ink: `#1D1D1F` / Secondary Ink: `#53535B` / Muted: `#626269`
+  - Primary Action Accent: `#005EBD` for text, `#0068D1` for filled controls
+  - Semantic colors: Success `#146A32`, Warning/Update `#8D4000`, Destructive `#BD1424`
 - **Dark Mode**:
   - Canvas: `#111113`
   - Elevated Surface: `#1C1C1F`
   - Hairline Divider: `rgba(255, 255, 255, 0.085)`
-  - Primary Ink: `#F5F5F7` / Secondary Ink: `#A1A1A6` / Muted: `#6E6E73`
-  - Primary Action Accent: `#0A84FF`
+  - Primary Ink: `#F5F5F7` / Secondary Ink: `#C1C1C7` / Muted: `#ACACB3`
+  - Primary Action Accent: `#75BDFF` for text, `#0068D1` for filled controls
+  - Semantic colors use `#54DB7D` for success, `#FFB74C` for warnings and `#FF8A80` for destructive text.
 
 ## 5. Typography & Rhythm
-- UI Font Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Microsoft YaHei", sans-serif`
+- UI Font Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif`
 - Version / Code / Pairing Code: `ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace`
 - Generous negative space, subtle `150–220ms` cubic-bezier transitions, tactile `active:scale-[0.98]` press feedback.
 

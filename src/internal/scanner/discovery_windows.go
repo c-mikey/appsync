@@ -10,17 +10,20 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/appsync-project/appsync/internal/model"
 	"golang.org/x/sys/windows"
 )
 
-func discoverWindowsCandidates(ctx context.Context, roots, managedRoots []string, userAssistRuns map[string]int, muiCache map[string]bool) ([]candidateApp, map[string]bool, map[string][]string, error) {
-	registryApps := scanUninstallRegistry()
-	shortcuts := scanShortcuts(ctx)
-	packages, err := scanMSIXPackages(ctx, userAssistRuns)
-	candidates, shortcutPaths := windowsCandidates(registryApps, shortcuts, packages, muiCache, roots, managedRoots)
-	return candidates, shortcutPaths, shortcutIconSources(shortcuts, shortcutPaths), err
+func discoverDesktopCandidates(ctx context.Context, roots, managedRoots []string, muiCache map[string]bool) ([]candidateApp, map[string]bool, map[string][]string) {
+	var registryApps []rawRegApp
+	var wg sync.WaitGroup
+	wg.Go(func() { registryApps = scanUninstallRegistry() })
+	shortcuts := discoverShortcuts(ctx)
+	wg.Wait()
+	candidates, shortcutPaths := desktopCandidates(registryApps, shortcuts, muiCache, roots, managedRoots)
+	return candidates, shortcutPaths, shortcutIconSources(shortcuts, shortcutPaths)
 }
 
 func shortcutIconSources(shortcuts []shortcutItem, shortcutPaths map[string]bool) map[string][]string {
@@ -34,7 +37,7 @@ func shortcutIconSources(shortcuts []shortcutItem, shortcutPaths map[string]bool
 	return icons
 }
 
-func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packages []msixPackage, muiCache map[string]bool, roots, managedRoots []string) ([]candidateApp, map[string]bool) {
+func desktopCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, muiCache map[string]bool, roots, managedRoots []string) ([]candidateApp, map[string]bool) {
 	byExecutable := make(map[string]candidateApp)
 	addExecutable := func(path, nameHint, source string) {
 		if !isAppExecutablePath(path) || isUninstallerOrHelper(path, nameHint) {
@@ -64,6 +67,13 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 		}
 		addExecutable(shortcut.TargetPath, shortcut.ShortcutName, "shortcut")
 		pathKey := windowsPathKey(shortcut.TargetPath)
+		if shortcut.PythonIdle {
+			app := byExecutable[pathKey]
+			if app.Name == shortcut.ShortcutName {
+				app.PythonIdleShortcut = true
+				byExecutable[pathKey] = app
+			}
+		}
 		shortcutExeSet[pathKey] = true
 		if key := CanonicalAppKey(shortcut.ShortcutName); key != "" {
 			if previous, exists := shortcutByName[key]; !exists || windowsPathKey(previous) == pathKey {
@@ -110,7 +120,7 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			registryNames[CanonicalAppKey(app.Name)]++
 		}
 	}
-	candidates := make([]candidateApp, 0, len(registryApps)+len(byExecutable)+len(packages))
+	candidates := make([]candidateApp, 0, len(registryApps)+len(byExecutable))
 	for _, app := range registryApps {
 		exePath := app.ExePath
 		inferredEntry := app.InferredEntry
@@ -151,6 +161,7 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			UninstallString:      app.UninstallString,
 			QuietUninstallString: app.QuietUninstallString,
 			RegKeyPath:           app.RegKeyPath,
+			BundleUpgradeCode:    app.BundleUpgradeCode,
 			WinGetPackageID:      app.WinGetPackageID,
 			WinGetSourceID:       app.WinGetSourceID,
 			InstallKind:          model.InstallKindInstaller,
@@ -158,20 +169,6 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 			InferredEntry:        inferredEntry && launcher == "",
 			RegisteredLauncher:   launcher,
 			InactiveEntry:        inactiveEntry,
-		})
-	}
-	for _, app := range packages {
-		candidates = append(candidates, candidateApp{
-			Name:            app.Name,
-			Version:         app.Version,
-			Publisher:       app.Publisher,
-			InstallKind:     model.InstallKindMSIX,
-			DiscoverySource: "msix",
-			MSIXFamily:      app.Family,
-			StartID:         app.StartID,
-			DisplayIcon:     app.Logo,
-			MSIXSignature:   app.SignatureKind,
-			UserAssistRuns:  app.UserAssistRuns,
 		})
 	}
 	paths := make([]string, 0, len(byExecutable))
@@ -185,6 +182,27 @@ func windowsCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, packa
 	return candidates, shortcutExeSet
 }
 
+func appendWindowsPackages(candidates []candidateApp, packages []msixPackage) []candidateApp {
+	for _, app := range packages {
+		if IsWindowsInboxFamily(app.Family) {
+			continue
+		}
+		candidates = append(candidates, candidateApp{
+			Name:            app.Name,
+			Version:         app.Version,
+			Publisher:       app.Publisher,
+			InstallKind:     model.InstallKindMSIX,
+			DiscoverySource: "msix",
+			MSIXFamily:      app.Family,
+			StartID:         app.StartID,
+			DisplayIcon:     app.Logo,
+			MSIXSignature:   app.SignatureKind,
+			UserAssistRuns:  app.UserAssistRuns,
+		})
+	}
+	return candidates
+}
+
 // Qoder keeps its launcher outside the registered directory and records the
 // active payload separately from the older root executable.
 func qoderActiveEntry(launcher, installDir, version string) string {
@@ -192,11 +210,7 @@ func qoderActiveEntry(launcher, installDir, version string) string {
 		return ""
 	}
 	statePath := filepath.Join(filepath.Dir(launcher), "state.ini")
-	info, err := os.Lstat(statePath)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
-		return ""
-	}
-	data, err := os.ReadFile(statePath)
+	data, err := readSourceMetadata(statePath, 4096)
 	if err != nil {
 		return ""
 	}
@@ -294,6 +308,60 @@ func registeredUninstallDir(commands ...string) string {
 	return ""
 }
 
+// Some device vendors name every shortcut simply “管理工具”. Use the device
+// name only if the signed companion, registration and shortcut all agree.
+// This is a display hint, never a source, executable or uninstall permission.
+func signedDeviceManagerLabel(c candidateApp, pe peMeta, candidates []candidateApp) string {
+	if c.DiscoverySource != "shortcut" || c.Name != "管理工具" || c.InstallKind != model.InstallKindInstaller ||
+		c.ExePath == "" || pe.Signer == "" || !isScopedInstallDir(filepath.Dir(c.ExePath)) || len(filepath.VolumeName(c.ExePath)) != 2 {
+		return ""
+	}
+	dir := filepath.Dir(c.ExePath)
+	companion := filepath.Join(dir, "uninst.exe")
+	record := ""
+	for _, reg := range candidates {
+		if reg.DiscoverySource != "registry" || !strings.EqualFold(reg.UninstallString, `"`+companion+`"`) {
+			continue
+		}
+		if record != "" || reg.QuietUninstallString != "" || !strings.HasSuffix(reg.Name, " 卸载") {
+			return ""
+		}
+		record = reg.Name
+	}
+	if record == "" {
+		return ""
+	}
+	for _, path := range []string{c.ExePath, companion} {
+		if resolved, err := filepath.EvalSymlinks(path); err != nil || !matchesResolvedEntry(path, resolved) {
+			return ""
+		}
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, f := range files {
+		if strings.EqualFold(filepath.Ext(f.Name()), ".exe") && !strings.EqualFold(f.Name(), "uninst.exe") &&
+			!strings.EqualFold(f.Name(), filepath.Base(c.ExePath)) {
+			return ""
+		}
+	}
+	info, ok := readNativePEMetadata(companion)
+	if !ok || !TrustedWindowsFile(companion) || !TrustedWindowsFile(c.ExePath) {
+		return ""
+	}
+	return deviceManagerLabel(record, c.Name, pe.Signer, info)
+}
+
+func deviceManagerLabel(registration, shortcut, signer string, companion peMeta) string {
+	prefix, ok := strings.CutSuffix(companion.FileDescription, "驱动")
+	if !ok || !strings.HasSuffix(strings.ToLower(prefix), "ukey") || !strings.HasPrefix(registration, prefix+shortcut) ||
+		signer == "" || !strings.EqualFold(signer, companion.Signer) {
+		return ""
+	}
+	return prefix + shortcut
+}
+
 func isScopedInstallDir(dir string) bool {
 	if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir || isNonAppDirectory(dir) {
 		return false
@@ -357,11 +425,7 @@ func isComponentExecutable(path string, pe peMeta) bool {
 
 func declaredPortableEntry(dir string) string {
 	marker := filepath.Join(dir, ".appsync-portable.json")
-	info, err := os.Lstat(marker)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
-		return ""
-	}
-	data, err := os.ReadFile(marker)
+	data, err := readSourceMetadata(marker, 4096)
 	if err != nil {
 		return ""
 	}
@@ -470,6 +534,11 @@ func sameDiscoveredApp(a, b model.AppEntry, am, bm LocalAppMeta) bool {
 	dirA, dirB := windowsPathKey(filepath.Dir(am.RawExePath)), windowsPathKey(filepath.Dir(bm.RawExePath))
 	rootA, rootB := versionedInstallRoot(dirA), versionedInstallRoot(dirB)
 	sameLayout := dirA == dirB || (rootA == rootB && (dirA == rootA || dirB == rootB))
+	if hasRegistration && dirA == dirB && same(comparableVersion(am.ExeVersion), comparableVersion(bm.ExeVersion)) {
+		if qqpcAccessoryPair(a, b) || (bm.PythonIdleShortcut && pythonIdlePair(a, b)) {
+			return true
+		}
+	}
 	if hasRegistration && b.DiscoverySource == "shortcut" && sameSigner && sameName && sameProduct &&
 		!publisherConflict && same(a.ExeName, b.ExeName) && same(versionA, versionB) &&
 		same(comparableVersion(am.ExeVersion), versionA) && same(comparableVersion(bm.ExeVersion), versionA) &&

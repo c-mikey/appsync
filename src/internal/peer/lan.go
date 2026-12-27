@@ -7,7 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,7 +19,11 @@ import (
 	"github.com/appsync-project/appsync/internal/vault"
 )
 
-const discoveryUDPPort = 18766
+const (
+	discoveryUDPPort     = 18766
+	lanBeaconInterval    = 3 * time.Second
+	lanDiscoveryDuration = lanBeaconInterval + 300*time.Millisecond
+)
 
 // DiscoveredPeer 局域网自动发现的另一台 AppSync 电脑
 type DiscoveredPeer struct {
@@ -131,19 +136,22 @@ type LANHost struct {
 	cancel      context.CancelFunc
 	pin         string
 	authToken   string
+	issuedPINs  map[string]bool
 	port        int
 	getManifest func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
+	getSummary  func() (machineID, machineName string, appCount int)
 	getIcons    func() map[string]string
-	onExchange  func(bundle PeerBundle, remoteAddr string) (string, error)
-	getFresh    func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
-	authorize   func(token string) bool
+	onExchange  func(ctx context.Context, bundle PeerBundle, remoteAddr string) (string, error)
+	getFresh    func(context.Context) (model.MachineManifest, map[string]scanner.LocalAppMeta, error)
+	authorize   func(token string) string
+	onRoute     func(ctx context.Context, machineID, inboundToken, baseURL, remoteToken string) error
 	getRoots    func() []string
 	listenAddr  string
 	discovery   bool
 }
 
 func NewLANHost(getManifest func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error)) *LANHost {
-	return &LANHost{getManifest: getManifest, listenAddr: "0.0.0.0:18765", discovery: true}
+	return &LANHost{getManifest: getManifest, listenAddr: "0.0.0.0:18765", discovery: true, issuedPINs: make(map[string]bool)}
 }
 
 func (h *LANHost) SetIconProvider(fn func() map[string]string) {
@@ -152,7 +160,7 @@ func (h *LANHost) SetIconProvider(fn func() map[string]string) {
 	h.mu.Unlock()
 }
 
-func (h *LANHost) SetOnExchange(fn func(bundle PeerBundle, remoteAddr string) (string, error)) {
+func (h *LANHost) SetOnExchange(fn func(ctx context.Context, bundle PeerBundle, remoteAddr string) (string, error)) {
 	h.mu.Lock()
 	h.onExchange = fn
 	h.mu.Unlock()
@@ -165,16 +173,27 @@ func (h *LANHost) Start() (int, string, error) {
 		return h.port, h.pin, nil
 	}
 
-	ln, err := net.Listen("tcp", h.listenAddr)
-	if err != nil && h.listenAddr == "0.0.0.0:18765" {
-		ln, err = net.Listen("tcp", "0.0.0.0:0")
+	var pin string
+	for range 8 {
+		candidate, err := GenerateSixDigitPIN()
+		if err != nil {
+			return 0, "", fmt.Errorf("无法生成局域网配对 PIN: %w", err)
+		}
+		if !h.issuedPINs[candidate] {
+			pin = candidate
+			break
+		}
 	}
+	if pin == "" {
+		return 0, "", fmt.Errorf("无法生成新的局域网配对 PIN，请重试")
+	}
+	ln, err := h.listen()
 	if err != nil {
 		return 0, "", fmt.Errorf("启动局域网配对服务失败: %w", err)
 	}
 
-	pin := GenerateSixDigitPIN()
 	h.pin = pin
+	h.issuedPINs[pin] = true
 	h.authToken = DeriveAuthToken(pin)
 	h.listener = ln
 	h.port = ln.Addr().(*net.TCPAddr).Port
@@ -186,45 +205,83 @@ func (h *LANHost) Start() (int, string, error) {
 	mux.HandleFunc("/api/refresh", h.handleRefresh)
 	mux.HandleFunc("/api/portable-zip", h.handlePortableZip)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
 	h.server = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	h.cancel = cancel
 
 	server := h.server
 	go func() { _ = server.Serve(ln) }()
 	if h.discovery {
-		go h.broadcastLoop(ctx)
+		go h.broadcastLoop(ctx, h.port)
 	}
 
 	return h.port, h.pin, nil
 }
 
+func (h *LANHost) listen() (net.Listener, error) {
+	// Paired devices remember the port. Reuse the last one even if the
+	// default port was occupied and the OS assigned a dynamic port.
+	if h.port != 0 {
+		host, _, err := net.SplitHostPort(h.listenAddr)
+		if err == nil {
+			lastAddr := net.JoinHostPort(host, strconv.Itoa(h.port))
+			if lastAddr != h.listenAddr {
+				if ln, err := net.Listen("tcp", lastAddr); err == nil {
+					return ln, nil
+				}
+			}
+		}
+	}
+	ln, err := net.Listen("tcp", h.listenAddr)
+	if err != nil && h.listenAddr == "0.0.0.0:18765" {
+		return net.Listen("tcp", "0.0.0.0:0")
+	}
+	return ln, err
+}
+
 func (h *LANHost) Stop() {
 	h.mu.Lock()
-	server := h.server
+	defer h.mu.Unlock()
 	if h.cancel != nil {
 		h.cancel()
 		h.cancel = nil
 	}
+	if h.server != nil {
+		_ = h.server.Close()
+		// Serve may not yet have registered the listener with the server.
+		_ = h.listener.Close()
+	}
 	h.server = nil
 	h.listener = nil
-	h.port = 0
 	h.pin = ""
 	h.authToken = ""
-	h.mu.Unlock()
-	if server != nil {
-		_ = server.Close()
-	}
 }
 
 func (h *LANHost) Info() (bool, int, string) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.server != nil, h.port, h.pin
+	if h.server == nil {
+		return false, 0, ""
+	}
+	return true, h.port, h.pin
+}
+
+func (h *LANHost) summary() (machineID, machineName string, appCount int) {
+	h.mu.RLock()
+	getSummary := h.getSummary
+	h.mu.RUnlock()
+	if getSummary != nil {
+		return getSummary()
+	}
+	manifest, _, err := h.getManifest()
+	if err != nil {
+		return "", "", 0
+	}
+	return manifest.MachineID, manifest.MachineName, len(manifest.Apps)
 }
 
 func (h *LANHost) checkAuth(r *http.Request) bool {
@@ -239,21 +296,25 @@ func (h *LANHost) checkAuth(r *http.Request) bool {
 }
 
 func (h *LANHost) handlePing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
 	if !h.checkAuth(r) {
 		http.Error(w, "invalid pairing PIN", http.StatusUnauthorized)
 		return
 	}
-	manifest, _, err := h.getManifest()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	machineID, machineName, appCount := h.summary()
+	if machineID == "" {
+		http.Error(w, "local manifest unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":          true,
-		"machineId":   manifest.MachineID,
-		"machineName": manifest.MachineName,
-		"appCount":    len(manifest.Apps),
+		"machineId":   machineID,
+		"machineName": machineName,
+		"appCount":    appCount,
 	})
 }
 
@@ -264,7 +325,7 @@ func (h *LANHost) handleManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	manifest, _, err := h.getManifest()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "local manifest unavailable", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -281,7 +342,13 @@ func (h *LANHost) handleExchange(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid pairing PIN", http.StatusUnauthorized)
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 25<<20))
+	if expected := r.Header.Get(machineIDHeader); expected != "" {
+		localID, _, _ := h.summary()
+		if !matchesRequestTarget(w, expected, localID) {
+			return
+		}
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPeerBundleBytes))
 	if err != nil {
 		http.Error(w, "invalid pairing bundle", http.StatusBadRequest)
 		return
@@ -296,6 +363,9 @@ func (h *LANHost) handleExchange(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "local manifest unavailable", http.StatusInternalServerError)
 		return
 	}
+	if !matchesRequestTarget(w, r.Header.Get(machineIDHeader), manifest.MachineID) || r.Context().Err() != nil {
+		return
+	}
 	if incoming.Manifest.MachineID == manifest.MachineID {
 		http.Error(w, "cannot pair this device with itself", http.StatusBadRequest)
 		return
@@ -304,8 +374,11 @@ func (h *LANHost) handleExchange(w http.ResponseWriter, r *http.Request) {
 	cb := h.onExchange
 	h.mu.RUnlock()
 	out := h.withIcons(manifest)
+	if r.Context().Err() != nil {
+		return
+	}
 	if cb != nil {
-		token, err := cb(*incoming, r.RemoteAddr)
+		token, err := cb(r.Context(), *incoming, r.RemoteAddr)
 		if err != nil {
 			http.Error(w, "failed to save paired device", http.StatusInternalServerError)
 			return
@@ -323,17 +396,28 @@ func (h *LANHost) withIcons(manifest model.MachineManifest) PeerBundle {
 	h.mu.RUnlock()
 	var icons map[string]string
 	if iconFn != nil {
-		icons = manifestIcons(manifest, iconFn())
+		icons = ManifestIcons(manifest, iconFn())
 	}
 	return PeerBundle{Manifest: manifest, Icons: icons}
 }
 
-func (h *LANHost) pairedRequest(r *http.Request) bool {
+func (h *LANHost) pairedRequest(r *http.Request) string {
 	h.mu.RLock()
 	authorize := h.authorize
 	active := h.server != nil
 	h.mu.RUnlock()
-	return active && localRequest(r) && authorize != nil && authorize(r.Header.Get("X-AppSync-Token"))
+	if active && localRequest(r) && authorize != nil {
+		return authorize(r.Header.Get("X-AppSync-Token"))
+	}
+	return ""
+}
+
+func matchesRequestTarget(w http.ResponseWriter, expected, actual string) bool {
+	if expected != "" && expected != actual {
+		http.Error(w, "pairing device changed", http.StatusConflict)
+		return false
+	}
+	return true
 }
 
 func localRequest(r *http.Request) bool {
@@ -346,7 +430,8 @@ func (h *LANHost) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if !h.pairedRequest(r) {
+	requester := h.pairedRequest(r)
+	if requester == "" {
 		http.Error(w, "paired device required", http.StatusUnauthorized)
 		return
 	}
@@ -357,23 +442,48 @@ func (h *LANHost) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "fresh scan unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	manifest, _, err := freshFn()
+	manifest, _, err := freshFn(r.Context())
 	if err != nil {
 		http.Error(w, "fresh scan failed", http.StatusServiceUnavailable)
 		return
 	}
+	if !matchesRequestTarget(w, r.Header.Get(machineIDHeader), manifest.MachineID) || r.Context().Err() != nil {
+		return
+	}
+	h.rememberReturnRoute(r, requester)
 	out := h.withIcons(manifest)
 	out.Fresh = true
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(machineIDHeader, manifest.MachineID)
 	_ = json.NewEncoder(w).Encode(out)
 }
 
+func (h *LANHost) rememberReturnRoute(r *http.Request, requester string) {
+	port, err := strconv.Atoi(r.Header.Get(callbackPortHeader))
+	if err != nil {
+		return
+	}
+	remoteToken := r.Header.Get(callbackTokenHeader)
+	if remoteToken == "" || len(remoteToken) > 128 {
+		return
+	}
+	address, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return
+	}
+	baseURL, ok := peerBaseURL(address, port)
+	if ok && h.onRoute != nil {
+		_ = h.onRoute(r.Context(), requester, r.Header.Get("X-AppSync-Token"), baseURL, remoteToken)
+	}
+}
+
 func (h *LANHost) handlePortableZip(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if !h.pairedRequest(r) {
+	if h.pairedRequest(r) == "" {
 		http.Error(w, "paired device required", http.StatusUnauthorized)
 		return
 	}
@@ -386,19 +496,36 @@ func (h *LANHost) handlePortableZip(w http.ResponseWriter, r *http.Request) {
 	h.mu.RLock()
 	getRoots := h.getRoots
 	freshFn := h.getFresh
+	cachedFn := h.getManifest
 	h.mu.RUnlock()
-	if freshFn == nil || getRoots == nil {
+	if getRoots == nil || (r.Method == http.MethodGet && freshFn == nil) || (r.Method == http.MethodHead && cachedFn == nil) {
 		http.Error(w, "portable app sharing unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	manifest, metaMap, err := freshFn()
+	var manifest model.MachineManifest
+	var metaMap map[string]scanner.LocalAppMeta
+	var err error
+	if r.Method == http.MethodHead {
+		// Review reads only the primary file from the current published inventory.
+		manifest, metaMap, err = cachedFn()
+	} else {
+		manifest, metaMap, err = freshFn(r.Context())
+	}
 	if err != nil {
 		http.Error(w, "local manifest unavailable", http.StatusInternalServerError)
 		return
 	}
+	if !matchesRequestTarget(w, r.Header.Get(machineIDHeader), manifest.MachineID) || r.Context().Err() != nil {
+		return
+	}
+	if !SupportsPortableArchive(manifest.OS) {
+		http.Error(w, "portable archive does not preserve signed app bundles", http.StatusUnprocessableEntity)
+		return
+	}
 	var appVersion string
 	for _, app := range manifest.Apps {
-		if app.AppID == appID && app.InstallKind == model.InstallKindPortable && app.UserState != model.StateIgnored {
+		if app.AppID == appID && app.InstallKind == model.InstallKindPortable && app.PortableShareAvailable && !app.CustomLocked &&
+			!app.LocationUnavailable && app.UserState != model.StateIgnored {
 			appVersion = strings.TrimSpace(app.Version)
 			break
 		}
@@ -407,25 +534,40 @@ func (h *LANHost) handlePortableZip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the requested app version is unavailable", http.StatusConflict)
 		return
 	}
-	dir, err := PortableShareDir(metaMap[appID], getRoots())
+	meta := metaMap[appID]
+	dir, err := PortableTransferDir(meta, getRoots())
 	if err != nil {
 		http.Error(w, "portable app is outside the sharing scope", http.StatusForbidden)
 		return
 	}
-	archive, err := vault.PlanPortableArchive(dir)
+	if r.Method == http.MethodHead {
+		digest, err := vault.PortableArchiveEntrySHA256(r.Context(), dir, meta.RawExePath)
+		if err != nil {
+			http.Error(w, "portable entry is unavailable", http.StatusUnprocessableEntity)
+			return
+		}
+		w.Header().Set(machineIDHeader, manifest.MachineID)
+		w.Header().Set("X-AppSync-App-Version", appVersion)
+		w.Header().Set("X-AppSync-Entry-SHA256", digest)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	archive, err := vault.PlanPortableAppArchive(dir, meta.RawExePath)
 	if err != nil {
 		http.Error(w, "portable archive unavailable", http.StatusUnprocessableEntity)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set(machineIDHeader, manifest.MachineID)
 	w.Header().Set("X-AppSync-App-Version", appVersion)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.zip"`, filepath.Base(dir)))
+	w.Header().Set("Content-Disposition", `attachment; filename="portable.zip"`)
 	if err := archive.WriteZIP(w); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }
-func (h *LANHost) broadcastLoop(ctx context.Context) {
+
+func (h *LANHost) broadcastLoop(ctx context.Context, port int) {
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{
 		IP:   net.IPv4bcast,
 		Port: discoveryUDPPort,
@@ -436,31 +578,25 @@ func (h *LANHost) broadcastLoop(ctx context.Context) {
 	defer conn.Close()
 
 	sendOnce := func() {
-		manifest, _, err := h.getManifest()
-		if err != nil {
-			return
-		}
-		h.mu.RLock()
-		port := h.port
-		h.mu.RUnlock()
-		if port == 0 {
+		machineID, machineName, appCount := h.summary()
+		if machineID == "" || ctx.Err() != nil {
 			return
 		}
 		pkt := beaconPacket{
 			Magic:       "APPSYNC_LAN_V1",
-			MachineID:   manifest.MachineID,
-			MachineName: manifest.MachineName,
+			MachineID:   machineID,
+			MachineName: machineName,
 			IPs:         GetLocalIPs(),
 			Port:        port,
-			AppCount:    len(manifest.Apps),
+			AppCount:    appCount,
 		}
-		if raw, err := json.Marshal(pkt); err == nil {
+		if raw, err := json.Marshal(pkt); err == nil && ctx.Err() == nil {
 			_, _ = conn.Write(raw)
 		}
 	}
 
 	sendOnce()
-	ticker := time.NewTicker(3 * time.Second)
+	ticker := time.NewTicker(lanBeaconInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -472,15 +608,20 @@ func (h *LANHost) broadcastLoop(ctx context.Context) {
 	}
 }
 
-// DiscoverLANPeers 监听局域网广播 2.2 秒，发现同一 Wi-Fi 下开启共享的其他 AppSync 电脑
+// DiscoverLANPeers 监听至少一个广播周期，发现同一 Wi-Fi 下开启共享的其他 AppSync 电脑
 func DiscoverLANPeers(ctx context.Context, selfMachineID string) []DiscoveredPeer {
 	pc, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", discoveryUDPPort))
 	if err != nil {
 		return []DiscoveredPeer{}
 	}
 	defer pc.Close()
+	return readLANPeers(ctx, pc, selfMachineID)
+}
 
-	_ = pc.SetReadDeadline(time.Now().Add(2200 * time.Millisecond))
+func readLANPeers(ctx context.Context, pc net.PacketConn, selfMachineID string) []DiscoveredPeer {
+	_ = pc.SetReadDeadline(time.Now().Add(lanDiscoveryDuration))
+	stop := context.AfterFunc(ctx, func() { _ = pc.SetReadDeadline(time.Now()) })
+	defer stop()
 	found := make(map[string]DiscoveredPeer)
 	buf := make([]byte, 4096)
 
@@ -504,16 +645,8 @@ func DiscoverLANPeers(ctx context.Context, selfMachineID string) []DiscoveredPee
 		ips := pkt.IPs
 		if udpAddr, ok := addr.(*net.UDPAddr); ok && udpAddr.IP != nil {
 			srcIP := udpAddr.IP.String()
-			has := false
-			for _, x := range ips {
-				if x == srcIP {
-					has = true
-					break
-				}
-			}
-			if !has {
-				ips = append([]string{srcIP}, ips...)
-			}
+			otherIPs := slices.DeleteFunc(ips, func(ip string) bool { return ip == srcIP })
+			ips = append([]string{srcIP}, otherIPs...)
 		}
 		found[pkt.MachineID] = DiscoveredPeer{
 			MachineID:   pkt.MachineID,

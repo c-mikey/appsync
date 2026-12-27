@@ -2,14 +2,17 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
 	"testing"
 
 	"github.com/appsync-project/appsync/internal/config"
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/peer"
+	"github.com/appsync-project/appsync/internal/scanner"
 	"github.com/appsync-project/appsync/internal/syncer"
 )
 
@@ -25,44 +28,72 @@ func TestCaptureInventory(t *testing.T) {
 		t.Fatal("Use npm run docs:render on Windows")
 	}
 	root := t.TempDir()
-	check(os.CopyFS(filepath.Join(root, "pair-b", "data", "portable-apps"), os.DirFS(filepath.Join(output, "portable-apps"))))
-	start := func(name, dir string) *AppService {
+	sandboxPath := func(path string) string {
+		rel, err := filepath.Rel(root, path)
+		check(err)
+		if !filepath.IsLocal(rel) {
+			t.Fatal("review references a path outside the capture sandbox")
+		}
+		return rel
+	}
+	fixtures := os.DirFS(filepath.Join(output, "portable-apps"))
+	start := func(name, dir string, packages []string) *AppService {
 		store, err := config.NewStore(filepath.Join(root, dir, "data"))
 		check(err)
-		cfg, err := store.Load()
-		check(err)
-		cfg.MachineID = dir
-		cfg.WatcherPaused = true
-		cfg.MachineName = name
-		check(store.SaveRaw(cfg))
+		check(store.SaveRaw(&config.AppConfig{MachineID: dir, MachineName: name, WatcherPaused: true}))
 		s := NewAppService(store)
 		peer.RestrictCaptureToLoopback(s.peerMgr)
-		scan, err := s.ScanLocalApps()
-		check(err)
-		// Public scope: only stock Windows packages and the dedicated portable test directory.
-		keep := []model.AppEntry{}
-		for _, app := range scan.Manifest.Apps {
-			m := s.localMeta[app.AppID]
-			win := false
-			switch strings.ToLower(m.MSIXFamily) {
-			case "microsoft.mspaint_8wekyb3d8bbwe", "microsoft.windowscalculator_8wekyb3d8bbwe", "microsoft.windowscamera_8wekyb3d8bbwe", "microsoft.windowsalarms_8wekyb3d8bbwe", "microsoft.windows.photos_8wekyb3d8bbwe", "microsoft.zunemusic_8wekyb3d8bbwe":
-				win = true
-			}
-			if win || strings.HasPrefix(strings.ToLower(m.RawExePath), strings.ToLower(s.defaultPortableRoot()+string(os.PathSeparator))) {
-				keep = append(keep, app)
-			} else {
-				delete(s.localMeta, app.AppID)
+		s.peerMgr.SetFreshManifestProvider(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+			return model.MachineManifest{}, nil, errors.New("refresh is disabled during capture")
+		})
+		expected := make(map[string]bool, len(packages))
+		for _, pkg := range packages {
+			files, err := fs.Sub(fixtures, pkg)
+			check(err)
+			check(os.CopyFS(filepath.Join(s.defaultPortableRoot(), pkg), files))
+			expected[pkg] = true
+		}
+		// The first screen and the pairing UI can request the same inventory.
+		// Check the real service before limiting public output to the fixtures.
+		var scans [3]*model.ScanResult
+		var errs [3]error
+		var wg sync.WaitGroup
+		for i := range scans {
+			wg.Go(func() { scans[i], errs[i] = s.GetLastScan() })
+		}
+		wg.Wait()
+		scan := scans[0]
+		for i := range scans {
+			check(errs[i])
+			if scan != scans[i] {
+				t.Fatal("concurrent requests did not share the initial scan")
 			}
 		}
-		scan.Manifest.Apps = keep
+		apps := make([]model.AppEntry, 0, len(packages))
+		meta := make(map[string]scanner.LocalAppMeta, len(packages))
+		for _, app := range scan.Manifest.Apps {
+			if scanner.IsWindowsInboxApp(app) {
+				t.Fatal("Windows system tool leaked into the local inventory")
+			}
+			m := s.localMeta[app.AppID]
+			folder, err := filepath.Rel(s.defaultPortableRoot(), filepath.Dir(m.RawExePath))
+			if err != nil || !expected[folder] || app.InstallKind != model.InstallKindPortable || app.DiscoverySource != "portable_dir" {
+				continue
+			}
+			apps = append(apps, app)
+			meta[app.AppID] = m
+			delete(expected, folder)
+		}
+		scan.Manifest.Apps = apps
+		s.localMeta = meta
 		recomputeSummary(scan)
-		if len(keep) == 0 {
-			t.Fatal("No applications in the capture scope")
+		if len(expected) != 0 {
+			t.Fatalf("expected %d managed portable fixtures, scanned %d", len(packages), len(apps))
 		}
 		return s
 	}
-	a := start("测试机 A", "pair-a")
-	b := start("测试机 B", "pair-b")
+	a := start("测试机 A", "pair-a", []string{"Rufus", "SumatraPDF"})
+	b := start("测试机 B", "pair-b", []string{"Everything", "Notepad++", "Rufus", "SumatraPDF", "TCPView"})
 	_, err := a.StartLANShare()
 	check(err)
 	defer a.StopLANShare()
@@ -71,7 +102,7 @@ func TestCaptureInventory(t *testing.T) {
 	defer b.StopLANShare()
 	got, err := a.ConnectByLANPeer([]string{"127.0.0.1"}, state.Port, state.LANPin)
 	check(err)
-	if got.AppCount != len(b.lastScan.SharedAppIDs) {
+	if got.AppCount != 5 || got.AppCount != len(b.lastScan.SharedAppIDs) {
 		t.Fatal("The sharing preview differs from the received inventory")
 	}
 	if got.AppCount != got.IconCount {
@@ -82,7 +113,10 @@ func TestCaptureInventory(t *testing.T) {
 	diff, err := a.CompareWithMachine(got.MachineID)
 	check(err)
 	icons := a.GetAppIcons()
-	if diff.MissingCount == 0 || diff.MissingCount+len(scan.Manifest.Apps) != got.AppCount {
+	if len(icons) != got.IconCount+len(scan.Manifest.Apps) {
+		t.Fatal("replay icon set differs from the two fixture inventories")
+	}
+	if diff.MissingCount != 3 || len(diff.Items) != diff.MissingCount || diff.MissingCount+len(scan.Manifest.Apps) != got.AppCount {
 		t.Fatal("Unexpected scan overlap")
 	}
 	for _, it := range diff.Items {
@@ -103,14 +137,22 @@ func TestCaptureInventory(t *testing.T) {
 	// There is no installation or removal method in its API.
 	removal, err := a.GetUninstallPlan(scan.Manifest.Apps[0].AppID)
 	check(err)
-	if removal.RecommendedFlow != "msix_only" {
-		t.Fatal("expected packaged app removal review")
+	if removal.RecommendedFlow != "portable_direct_scan" || removal.ConfirmationID == "" {
+		t.Fatal("expected managed portable removal review")
 	}
-	review, err := a.PrepareInstall(got.MachineID, []string{diff.Items[0].AppID}, "")
+	review, err := a.PrepareInstall(t.Context(), got.MachineID, []string{diff.Items[0].AppID}, "")
 	check(err)
-	if len(review.Items) != 1 || review.Items[0].Reason != "" {
+	if len(review.Items) != 1 || review.Items[0].Reason != "" || review.Items[0].Kind != "portable" || !review.Items[0].ChooseRoot {
 		t.Fatal("missing portable installation review")
 	}
+	// Keep the real sandbox-relative paths and omit confirmation IDs in the replay.
+	removal.InstallDir = sandboxPath(removal.InstallDir)
+	removal.ConfirmationID = ""
+	review.Root = sandboxPath(review.Root)
+	for i := range review.Roots {
+		review.Roots[i] = sandboxPath(review.Roots[i])
+	}
+	review.Items[0].Target = sandboxPath(review.Items[0].Target)
 	review.ID = ""
 	list, err := a.ListSyncedMachines()
 	check(err)

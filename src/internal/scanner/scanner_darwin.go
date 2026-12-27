@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/model"
@@ -20,6 +22,7 @@ import (
 
 // LocalAppMeta 仅存于本机内存的卸载元数据（绝不同步至 GitHub 清单）
 type LocalAppMeta struct {
+	BundleUpgradeCode    string            `json:"-"`
 	Manual               bool              `json:"manual,omitempty"`
 	ExeVersion           string            `json:"exeVersion,omitempty"`
 	AppID                string            `json:"appId"`
@@ -33,6 +36,9 @@ type LocalAppMeta struct {
 	RegKeyPath           string            `json:"regKeyPath"`
 	MSIXFamily           string            `json:"msixFamily"` // 在 macOS 上用于保存 CFBundleIdentifier
 }
+
+// Local macOS paths never refer to Windows system tools.
+func IsWindowsInboxPath(string) bool { return false }
 
 // ScanLocalMachine 执行纯本地离线扫描（/Applications + ~/Applications + Homebrew Cask + Mac App Store）
 func ScanLocalMachine(ctx context.Context, machineID, machineName string, portableDirs []string, managedPortableRoots ...string) model.ScanResult {
@@ -52,72 +58,26 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	searchDirs = append(searchDirs, portableDirs...)
 	searchDirs = append(searchDirs, managedPortableRoots...)
 
-	caskByInstallPath := scanHomebrewCasks()
-	seenBundle := make(map[string]bool)
-	entries := make([]model.AppEntry, 0, 64)
-	metaMap := make(map[string]LocalAppMeta, 64)
+	caskByInstallPath := scanHomebrewCasks("/opt/homebrew/Caskroom", "/usr/local/Caskroom")
+	entries, metaMap := scanMacBundles(ctx, searchDirs, caskByInstallPath, now)
 
 	var registryCount, portableCount, tier1, tier2, tier3 int
-
-	for _, root := range searchDirs {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
+	for _, entry := range entries {
+		switch entry.InstallKind {
+		case model.InstallKindPortable:
+			portableCount++
+		case model.InstallKindInstaller:
+			registryCount++
 		}
-		items, err := os.ReadDir(root)
-		if err != nil {
-			continue
-		}
-		for _, item := range items {
-			if !item.IsDir() || !strings.HasSuffix(strings.ToLower(item.Name()), ".app") {
-				continue
-			}
-			if strings.EqualFold(item.Name(), "AppSync.app") {
-				continue
-			}
-			appPath := filepath.Join(root, item.Name())
-			lowPath := strings.ToLower(appPath)
-			if seenBundle[lowPath] {
-				continue
-			}
-			seenBundle[lowPath] = true
-
-			entry, meta := inspectMacAppBundle(ctx, appPath, caskByInstallPath, now)
-			if entry.DisplayName == "" || meta.RawExePath == "" {
-				continue
-			}
-			if _, exists := metaMap[entry.AppID]; exists {
-				if meta.MSIXFamily != "" {
-					continue
-				}
-				hash := fnv.New64a()
-				_, _ = hash.Write([]byte(appPath))
-				entry.AppID = fmt.Sprintf("%s.variant-%x", entry.AppID, hash.Sum64())
-				meta.AppID = entry.AppID
-			}
-			entries = append(entries, entry)
-			metaMap[entry.AppID] = meta
-
-			if entry.InstallKind == model.InstallKindPortable {
-				portableCount++
-			} else {
-				registryCount++
-			}
-			switch entry.PedigreeTier {
-			case model.Tier1Exact:
-				tier1++
-			case model.Tier2Clues:
-				tier2++
-			default:
-				tier3++
-			}
+		switch entry.PedigreeTier {
+		case model.Tier1Exact:
+			tier1++
+		case model.Tier2Clues:
+			tier2++
+		default:
+			tier3++
 		}
 	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return strings.ToLower(entries[i].DisplayName) < strings.ToLower(entries[j].DisplayName)
-	})
-
 	manifest := model.MachineManifest{
 		SchemaVersion: model.CurrentSchemaVersion,
 		MachineID:     machineID,
@@ -141,10 +101,111 @@ func ScanLocalMachineWithMeta(ctx context.Context, machineID, machineName string
 	return model.ScanResult{Summary: summary, Manifest: manifest}, metaMap
 }
 
+func scanMacBundles(ctx context.Context, dirs []string, caskByInstallPath map[string]string, now string) ([]model.AppEntry, map[string]LocalAppMeta) {
+	type physicalBundle struct {
+		device int32
+		inode  uint64
+	}
+	seenBundle := make(map[physicalBundle]bool)
+	entries := make([]model.AppEntry, 0, 64)
+	metaMap := make(map[string]LocalAppMeta, 64)
+
+	for _, root := range dirs {
+		root = strings.TrimSpace(root)
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		items, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, item := range items {
+			if ctx.Err() != nil {
+				return entries, metaMap
+			}
+			if !strings.EqualFold(filepath.Ext(item.Name()), ".app") || (!item.IsDir() && item.Type()&os.ModeSymlink == 0) {
+				continue
+			}
+			if strings.EqualFold(item.Name(), "AppSync.app") {
+				continue
+			}
+			appPath := filepath.Join(root, item.Name())
+			resolvedPath, err := filepath.EvalSymlinks(appPath)
+			if err != nil || isMacSystemBundlePath(resolvedPath) || strings.EqualFold(filepath.Base(resolvedPath), "AppSync.app") {
+				continue
+			}
+			cask := caskByInstallPath[resolvedPath]
+			if !item.IsDir() && cask == "" {
+				continue
+			}
+			info, err := os.Stat(resolvedPath)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			stat := info.Sys().(*syscall.Stat_t)
+			identity := physicalBundle{device: stat.Dev, inode: stat.Ino}
+			if seenBundle[identity] {
+				continue
+			}
+
+			entry, meta := inspectMacAppBundle(ctx, appPath, resolvedPath, cask, now)
+			if entry.DisplayName == "" || meta.RawExePath == "" {
+				continue
+			}
+			seenBundle[identity] = true
+			if _, exists := metaMap[entry.AppID]; exists {
+				// The same bundle ID can have separate installed copies.
+				hash := fnv.New64a()
+				_, _ = hash.Write([]byte(resolvedPath))
+				entry.AppID = fmt.Sprintf("%s.variant-%x", entry.AppID, hash.Sum64())
+				meta.AppID = entry.AppID
+			}
+			entries = append(entries, entry)
+			metaMap[entry.AppID] = meta
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		left, right := strings.ToLower(entries[i].DisplayName), strings.ToLower(entries[j].DisplayName)
+		if left != right {
+			return left < right
+		}
+		return entries[i].AppID < entries[j].AppID
+	})
+	return entries, metaMap
+}
+
 func LooksLikeInstalledApp(string) bool { return true }
 
-func inspectMacAppBundle(ctx context.Context, appPath string, caskByInstallPath map[string]string, now string) (model.AppEntry, LocalAppMeta) {
+func isMacSystemBundlePath(path string) bool {
+	path = strings.ToLower(filepath.Clean(path))
+	for _, systemRoot := range []string{
+		"/system/applications",
+		"/system/library/coreservices",
+		"/system/cryptexes/app/system/applications",
+		"/system/volumes/preboot/cryptexes/app/system/applications",
+	} {
+		if path == systemRoot || strings.HasPrefix(path, systemRoot+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func withinMacBundle(resolvedBundle, file string) bool {
+	resolvedFile, err := filepath.EvalSymlinks(file)
+	if err != nil {
+		return false
+	}
+	relative, err := filepath.Rel(resolvedBundle, resolvedFile)
+	return err == nil && relative != "." && filepath.IsLocal(relative)
+}
+
+func inspectMacAppBundle(ctx context.Context, appPath, resolvedPath, cask, now string) (model.AppEntry, LocalAppMeta) {
 	plistPath := filepath.Join(appPath, "Contents", "Info.plist")
+	if !withinMacBundle(resolvedPath, plistPath) {
+		return model.AppEntry{}, LocalAppMeta{}
+	}
 	plist := readMacInfoPlist(plistPath)
 
 	baseName := strings.TrimSuffix(filepath.Base(appPath), ".app")
@@ -156,33 +217,24 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByInstallPath 
 	bundleID := firstString(plist, "CFBundleIdentifier")
 	exeName := firstString(plist, "CFBundleExecutable")
 	sparkleURL := firstString(plist, "SUFeedURL")
-	copyright := firstString(plist, "NSHumanReadableCopyright")
-
-	rawExe := ""
-	if exeName != "" {
-		cand := filepath.Join(appPath, "Contents", "MacOS", exeName)
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			rawExe = cand
-		}
+	if exeName == "" || exeName == "." || !filepath.IsLocal(exeName) || filepath.Base(exeName) != exeName {
+		return model.AppEntry{}, LocalAppMeta{}
+	}
+	rawExe := filepath.Join(appPath, "Contents", "MacOS", exeName)
+	if st, err := os.Stat(rawExe); err != nil || !st.Mode().IsRegular() || !withinMacBundle(resolvedPath, rawExe) {
+		return model.AppEntry{}, LocalAppMeta{}
 	}
 
 	// 判断安装类型：Mac App Store / Homebrew Cask / 标准 .app 安装包
 	kind := model.InstallKindInstaller
 	discovery := "applications"
-	if _, err := os.Stat(filepath.Join(appPath, "Contents", "_MASReceipt", "receipt")); err == nil {
+	receipt := filepath.Join(appPath, "Contents", "_MASReceipt", "receipt")
+	if info, err := os.Lstat(receipt); bundleID != "" && err == nil && info.Mode().IsRegular() && info.Size() > 0 && withinMacBundle(resolvedPath, receipt) {
 		kind = model.InstallKindMSIX // 在 UI 中对应 Store / App Store 分类
 		discovery = "app_store"
 	}
 
-	var electron *ElectronPedigree
-	var updater *AppUpdaterPedigree
-	var goModule string
-	if rawExe != "" {
-		electron = DetectElectronPedigree(rawExe)
-		updater = DetectAppUpdaterPedigree(rawExe)
-		goModule = DetectGoBuildInfo(rawExe)
-	}
-	src, exactSignals, clueSignals := sourceFromLocalMetadata(electron, updater, "", goModule)
+	src, exactSignals, clueSignals := sourceFromLocalMetadata(DetectElectronPedigree(rawExe), DetectAppUpdaterPedigree(rawExe), "", DetectGoBuildInfo(rawExe))
 
 	if dlURL := readMacWhereFromURL(ctx, appPath); publicMetadataURL(dlURL) != nil {
 		clueSignals = append(clueSignals, "file_download_origin:mac_wherefrom")
@@ -191,24 +243,20 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByInstallPath 
 		clueSignals = append(clueSignals, "sparkle_feed")
 	}
 	if discovery == "app_store" {
-		exactSignals = []string{"install_channel:app_store"}
-		src = model.SourceInfo{Kind: "app_store", MSIXFamily: bundleID, Confidence: .95, ResolvedBy: "mas_receipt"}
-	} else if installedPath, err := filepath.EvalSymlinks(appPath); err == nil {
-		if cask := caskByInstallPath[installedPath]; cask != "" {
-			kind = model.InstallKindPkgManager
-			discovery = "homebrew_cask"
-			exactSignals = append(exactSignals, "install_channel:homebrew")
-			src.WingetID = "brew:" + cask
-			if src.Kind == "unknown" {
-				src.Kind = "homebrew_cask"
-				src.Confidence = 0.98
-				src.ResolvedBy = "homebrew_cask"
-			}
+		exactSignals = []string{"package_receipt:app_store"}
+		src = model.SourceInfo{Kind: "app_store", MSIXFamily: bundleID, ResolvedBy: "mas_receipt"}
+	} else if cask != "" {
+		kind = model.InstallKindPkgManager
+		discovery = "homebrew_cask"
+		exactSignals = append(exactSignals, "manager_registration:homebrew_cask")
+		src.WingetID = "brew:" + cask
+		if src.Kind == "unknown" || src.Kind == MetadataWebsiteKind {
+			src = model.SourceInfo{Kind: "homebrew_cask", WingetID: src.WingetID, Confidence: 0.98, ResolvedBy: "homebrew_cask"}
 		}
 	}
 
-	publisher := inferPublisherFromBundleID(bundleID, copyright)
-	app := model.AppEntry{DisplayName: displayName, Publisher: publisher, DiscoverySource: discovery}
+	publisher := firstString(plist, "CFBundlePublisher")
+	app := model.AppEntry{DisplayName: displayName, Publisher: publisher, DiscoverySource: discovery, ClueSignals: clueSignals}
 	if discovery != "app_store" && ApplyKnownOfficialSource(app, &src) {
 		exactSignals = append(exactSignals, "builtin_catalog")
 	}
@@ -221,7 +269,7 @@ func inspectMacAppBundle(ctx context.Context, appPath string, caskByInstallPath 
 
 	tier := model.Tier3Unknown
 	status := model.SourceUnresolved
-	if src.Kind != "unknown" {
+	if src.Kind != "unknown" && src.Kind != MetadataWebsiteKind {
 		tier = model.Tier1Exact
 		status = model.SourceIdentified
 	} else if len(clueSignals) > 0 {
@@ -296,15 +344,18 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
-func scanHomebrewCasks() map[string]string {
+var macCaskName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+@-]*$`)
+
+func scanHomebrewCasks(roots ...string) map[string]string {
 	out := make(map[string]string)
-	for _, root := range []string{"/opt/homebrew/Caskroom", "/usr/local/Caskroom"} {
+	ambiguous := make(map[string]bool)
+	for _, root := range roots {
 		casks, err := os.ReadDir(root)
 		if err != nil {
 			continue
 		}
 		for _, c := range casks {
-			if !c.IsDir() || strings.HasPrefix(c.Name(), ".") {
+			if !c.IsDir() || !macCaskName.MatchString(c.Name()) {
 				continue
 			}
 			caskName := c.Name()
@@ -321,11 +372,21 @@ func scanHomebrewCasks() map[string]string {
 					continue
 				}
 				for _, it := range items {
-					if strings.HasSuffix(strings.ToLower(it.Name()), ".app") {
-						if installedPath, err := filepath.EvalSymlinks(filepath.Join(root, caskName, v.Name(), it.Name())); err == nil {
-							out[installedPath] = caskName
-						}
+					if !strings.EqualFold(filepath.Ext(it.Name()), ".app") || it.Type()&os.ModeSymlink == 0 {
+						continue
 					}
+					// Homebrew links its staged artifact to the installed bundle.
+					// An unpacked bundle in Caskroom may never have been installed.
+					installedPath, err := filepath.EvalSymlinks(filepath.Join(root, caskName, v.Name(), it.Name()))
+					if err != nil || ambiguous[installedPath] {
+						continue
+					}
+					if prior := out[installedPath]; prior != "" && prior != caskName {
+						delete(out, installedPath)
+						ambiguous[installedPath] = true
+						continue
+					}
+					out[installedPath] = caskName
 				}
 			}
 		}
@@ -336,35 +397,15 @@ func scanHomebrewCasks() map[string]string {
 func readMacWhereFromURL(ctx context.Context, path string) string {
 	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "mdls", "-raw", "-name", "kMDItemWhereFroms", path).Output()
+	out, err := exec.CommandContext(cctx, "/usr/bin/mdls", "-raw", "-name", "kMDItemWhereFroms", path).Output()
 	if err != nil {
 		return ""
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		l := strings.TrimSpace(strings.Trim(line, `",()`))
+		l := strings.Trim(strings.TrimSpace(line), `",()`)
 		if strings.HasPrefix(l, "https://") || strings.HasPrefix(l, "http://") {
 			return l
 		}
-	}
-	return ""
-}
-
-func inferPublisherFromBundleID(bundleID, copyright string) string {
-	if bundleID != "" {
-		parts := strings.Split(bundleID, ".")
-		if len(parts) >= 2 && (parts[0] == "com" || parts[0] == "org" || parts[0] == "io" || parts[0] == "net" || parts[0] == "cn") {
-			vendor := parts[1]
-			if len(vendor) > 1 {
-				return strings.ToUpper(vendor[:1]) + vendor[1:]
-			}
-		}
-	}
-	if copyright != "" {
-		runes := []rune(copyright)
-		if len(runes) > 48 {
-			return string(runes[:48])
-		}
-		return copyright
 	}
 	return ""
 }

@@ -15,12 +15,11 @@ import (
 
 // CLIInstallSpec 描述单个内置本地 Agent CLI 的官方安装与登录方式
 type CLIInstallSpec struct {
-	Kind        ProviderKind `json:"kind"`
-	Name        string       `json:"name"`
-	NPMPackage  string       `json:"npmPackage"`
-	NativeSHURL string       `json:"nativePsUrl,omitempty"`
-	LoginArgs   string       `json:"loginArgs,omitempty"`
-	DocsURL     string       `json:"docsUrl"`
+	Kind       ProviderKind `json:"kind"`
+	Name       string       `json:"name"`
+	NPMPackage string       `json:"npmPackage"`
+	LoginArgs  string       `json:"loginArgs,omitempty"`
+	DocsURL    string       `json:"docsUrl"`
 }
 
 // CLIInstallResult 一键安装 Agent CLI 或 Node.js 运行时的返回结果
@@ -46,11 +45,10 @@ func BuiltinCLIInstallSpecs() []CLIInstallSpec {
 			DocsURL:    "https://github.com/openai/codex",
 		},
 		{
-			Kind:        ProviderClaudeCLI,
-			Name:        "Claude Code CLI",
-			NPMPackage:  "@anthropic-ai/claude-code",
-			NativeSHURL: "https://claude.ai/install.sh",
-			DocsURL:     "https://code.claude.com/docs",
+			Kind:       ProviderClaudeCLI,
+			Name:       "Claude Code CLI",
+			NPMPackage: "@anthropic-ai/claude-code",
+			DocsURL:    "https://code.claude.com/docs",
 		},
 		{
 			Kind:       ProviderKimiCLI,
@@ -126,16 +124,6 @@ func commonMacSearchDirs() []string {
 		)
 		if matches, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin")); err == nil {
 			dirs = append(dirs, matches...)
-		}
-	}
-	// 读取用户登录 zsh 的实时 PATH（macOS Finder 启动的 .app 默认 PATH 极简，不带 homebrew / nvm）
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "/bin/zsh", "-lc", "echo $PATH").Output(); err == nil {
-		for _, p := range strings.Split(strings.TrimSpace(string(out)), ":") {
-			if strings.TrimSpace(p) != "" {
-				dirs = append(dirs, strings.TrimSpace(p))
-			}
 		}
 	}
 	return dedupeMacDirs(dirs)
@@ -215,7 +203,7 @@ func buildEnhancedEnv(extraDirs ...string) []string {
 	return env
 }
 
-// InstallCLI 在 macOS 后台一键安装官方 Agent CLI（自动复用 npm/国内镜像或官方 Shell 脚本）
+// InstallCLI uses npm only. A failed install never changes the registry or runs a downloaded script.
 func InstallCLI(ctx context.Context, kind ProviderKind) CLIInstallResult {
 	spec, ok := GetCLIInstallSpec(kind)
 	provider := providerByKind(kind)
@@ -238,13 +226,7 @@ func InstallCLI(ctx context.Context, kind ProviderKind) CLIInstallResult {
 	_, npmPath := findBinaryPlatform([]string{"npm"})
 	if npmPath != "" && spec.NPMPackage != "" {
 		out, err := runMacCmd(ctx, 4*time.Minute, []string{filepath.Dir(npmPath)}, npmPath,
-			"install", "-g", spec.NPMPackage, "--no-audit", "--no-fund")
-		usedMirror := false
-		if err != nil {
-			usedMirror = true
-			out, err = runMacCmd(ctx, 4*time.Minute, []string{filepath.Dir(npmPath)}, npmPath,
-				"install", "-g", spec.NPMPackage, "--no-audit", "--no-fund", "--registry=https://registry.npmmirror.com")
-		}
+			installNPMArgs(spec.NPMPackage)...)
 		if err == nil {
 			st := provider.HealthCheck(ctx)
 			if st.Available {
@@ -254,7 +236,6 @@ func InstallCLI(ctx context.Context, kind ProviderKind) CLIInstallResult {
 					Name:          spec.Name,
 					InstalledPath: st.PathOrURL,
 					Detail:        st.Detail,
-					UsedMirror:    usedMirror,
 					Message:       fmt.Sprintf("已成功安装 %s！点击「终端登录」完成授权即可使用。", spec.Name),
 					DocsURL:       spec.DocsURL,
 				}
@@ -269,39 +250,12 @@ func InstallCLI(ctx context.Context, kind ProviderKind) CLIInstallResult {
 		}
 	}
 
-	if spec.NativeSHURL != "" {
-		script := fmt.Sprintf("curl -fsSL '%s' | bash", spec.NativeSHURL)
-		out, err := runMacCmd(ctx, 4*time.Minute, nil, "/bin/bash", "-lc", script)
-		if err == nil {
-			st := provider.HealthCheck(ctx)
-			if st.Available {
-				return CLIInstallResult{
-					Success:       true,
-					Kind:          kind,
-					Name:          spec.Name,
-					InstalledPath: st.PathOrURL,
-					Detail:        st.Detail,
-					Message:       fmt.Sprintf("已通过官方安装脚本装好 %s！点击「终端登录」完成授权即可使用。", spec.Name),
-					DocsURL:       spec.DocsURL,
-				}
-			}
-		}
-		return CLIInstallResult{
-			Success:     false,
-			Kind:        kind,
-			Name:        spec.Name,
-			NeedsNodeJS: true,
-			Message:     fmt.Sprintf("官方脚本安装失败：%s", firstLine(out)),
-			DocsURL:     spec.DocsURL,
-		}
-	}
-
 	return CLIInstallResult{
 		Success:     false,
 		Kind:        kind,
 		Name:        spec.Name,
 		NeedsNodeJS: true,
-		Message:     fmt.Sprintf("安装 %s 需要 Node.js 运行环境，点击下方「一键安装 Node.js」或通过 Homebrew 安装即可。", spec.Name),
+		Message:     fmt.Sprintf("安装 %s 需要 npm。请安装 Node.js 后重试。", spec.Name),
 		DocsURL:     spec.DocsURL,
 	}
 }
@@ -313,7 +267,7 @@ func InstallNodeJSLTS(ctx context.Context) CLIInstallResult {
 			Success:       true,
 			Name:          "Node.js",
 			InstalledPath: npmPath,
-			Message:       "本机已安装 Node.js（npm 已就绪），可直接一键安装任意 Agent CLI！",
+			Message:       "已检测到 npm，可以继续安装工具。",
 		}
 	}
 	_, brewPath := findBinaryPlatform([]string{"brew"})
@@ -335,13 +289,7 @@ func InstallNodeJSLTS(ctx context.Context) CLIInstallResult {
 		}
 	}
 	_, npmPath := findBinaryPlatform([]string{"npm"})
-	return CLIInstallResult{
-		Success:       npmPath != "",
-		Name:          "Node.js",
-		InstalledPath: npmPath,
-		Message:       "Node.js 已通过 Homebrew 安装完成！现在可以点击上方任意 CLI 的「一键安装」了。",
-		DocsURL:       "https://nodejs.org/",
-	}
+	return nodeResult("Node.js", npmPath)
 }
 
 // LaunchCLILogin 在 macOS 上唤起原生「终端 (Terminal.app)」并自动执行对应 CLI 登录命令

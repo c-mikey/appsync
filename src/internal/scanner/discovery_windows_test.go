@@ -11,6 +11,19 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestDeviceManagerNameRequiresMatchingSignedProductAndRegistration(t *testing.T) {
+	const name, signer = "示例银行网银UKey管理工具", "Device Company, Ltd."
+	meta := peMeta{FileDescription: "示例银行网银UKey驱动", Signer: signer}
+	if got := deviceManagerLabel(name+"软件(一代UKey) 卸载", "管理工具", signer, meta); got != name {
+		t.Fatalf("unexpected name: %s", got)
+	}
+	if deviceManagerLabel("其他银行网银UKey管理工具 卸载", "管理工具", signer, meta) != "" ||
+		deviceManagerLabel(name, "管理工具", "Different", meta) != "" ||
+		deviceManagerLabel(name, "管理工具", "", peMeta{}) != "" {
+		t.Fatal("unrelated or unsigned record gave a generic shortcut a product name")
+	}
+}
+
 func TestOfficePageRequiresMatchingSuiteLayoutAndEdition(t *testing.T) {
 	suite := model.AppEntry{AppID: "office", DisplayName: "Microsoft 365 - zh-cn", Publisher: "Microsoft Corporation", DiscoverySource: "registry", InstallKind: model.InstallKindInstaller, Version: "16.0.123.4"}
 	word := model.AppEntry{AppID: "word", DisplayName: "Word", Publisher: suite.Publisher, SignerSubject: suite.Publisher, ExeName: "WINWORD.EXE", PEProductName: "Microsoft Office", InstallKind: model.InstallKindInstaller, DiscoverySource: "shortcut"}
@@ -20,12 +33,16 @@ func TestOfficePageRequiresMatchingSuiteLayoutAndEdition(t *testing.T) {
 	}
 	apps := []model.AppEntry{suite, word}
 	applyMicrosoft365Pages(apps, meta)
+	if meta["word"].SuiteName != suite.DisplayName || meta["word"].RegKeyPath != "" || meta["office"].SuiteName != "" {
+		t.Fatal("component must explain suite ownership without inheriting uninstall rights")
+	}
 	if apps[1].Source.HomepageURL == "" || apps[0].Source != apps[1].Source || apps[1].Source.WingetID != "" {
 		t.Fatal("missing manual suite page")
 	}
 	for _, field := range []string{"edition", "version", "path", "signer"} {
 		apps = []model.AppEntry{suite, word}
 		m := meta["word"]
+		m.SuiteName = ""
 		switch field {
 		case "edition":
 			apps[0].DisplayName = "Office Pro 2021"
@@ -36,8 +53,9 @@ func TestOfficePageRequiresMatchingSuiteLayoutAndEdition(t *testing.T) {
 		case "signer":
 			apps[1].SignerSubject = "Unrelated"
 		}
-		applyMicrosoft365Pages(apps, map[string]LocalAppMeta{"office": meta["office"], "word": m})
-		if apps[0].Source.HomepageURL != "" || apps[1].Source.HomepageURL != "" {
+		locals := map[string]LocalAppMeta{"office": meta["office"], "word": m}
+		applyMicrosoft365Pages(apps, locals)
+		if locals["word"].SuiteName != "" || apps[0].Source.HomepageURL != "" || apps[1].Source.HomepageURL != "" {
 			t.Fatal("false suite attribution", field)
 		}
 	}
@@ -86,7 +104,7 @@ func TestWindowsDiscoveryUsesPortableEvidence(t *testing.T) {
 	writeDiscoveryFixture(t, filepath.Join(configured, "TIM", "TIMUninst.exe"), "fixture")
 	writeDiscoveryFixture(t, filepath.Join(filepath.Dir(marked), ".appsync-portable.json"), `{"entry":"Sip.exe"}`)
 	shortcuts := []shortcutItem{{ShortcutName: "PureRef", TargetPath: unknown}, {ShortcutName: "艾可云", TargetPath: artifact}}
-	candidates, links := windowsCandidates(nil, shortcuts, nil, map[string]bool{other: true}, []string{configured}, []string{managed})
+	candidates, links := desktopCandidates(nil, shortcuts, map[string]bool{other: true}, []string{configured}, []string{managed})
 	byPath := make(map[string]candidateApp)
 	for _, c := range candidates {
 		byPath[windowsPathKey(c.ExePath)] = c
@@ -118,7 +136,7 @@ func TestManagedInventoryUnderDownloads(t *testing.T) {
 			writeDiscoveryFixture(t, path, "fixture")
 		}
 		writeDiscoveryFixture(t, filepath.Join(filepath.Dir(app), ".appsync-portable.json"), `{"entry":"Sip.exe"}`)
-		got, _ := windowsCandidates(nil, nil, nil, map[string]bool{loose: true}, []string{base}, []string{managed})
+		got, _ := desktopCandidates(nil, nil, map[string]bool{loose: true}, []string{base}, []string{managed})
 		if len(got) != 1 || got[0].ExePath != app || got[0].InstallKind != model.InstallKindPortable {
 			t.Fatalf("unexpected inventory under %s: %+v", parent, got)
 		}
@@ -202,6 +220,55 @@ func TestDiscoveryCorroboratesLauncherAndAuxiliaryOwnership(t *testing.T) {
 	}
 }
 
+func TestDiscoveryRequiresPhysicalOwnershipForBundledShortcuts(t *testing.T) {
+	python := model.AppEntry{
+		DisplayName: "Python 3.15.1 (64-bit)", Version: "3.15.1", ExeName: "python.exe", PEProductName: "Python",
+		Publisher: "Python Software Foundation", SignerSubject: "Python Software Foundation", DiscoverySource: "registry",
+	}
+	idle := python
+	idle.DisplayName, idle.ExeName, idle.DiscoverySource = "IDLE (Python 3.15 64-bit)", "pythonw.exe", "shortcut"
+	manager := model.AppEntry{
+		DisplayName: "腾讯电脑管家", Version: "18.3.31385.210", ExeName: "QQPCTray.exe", PEProductName: "腾讯电脑管家",
+		Publisher: "腾讯科技(深圳)有限公司", SignerSubject: "Tencent Technology (Shenzhen) Company Limited", DiscoverySource: "registry",
+	}
+	market := manager
+	market.DisplayName, market.PEProductName, market.ExeName, market.Publisher = "软件市场", "软件市场-启动器", "QQPCSoftMgr.exe", "Tencent"
+	market.DiscoverySource = "shortcut"
+	const dir = `D:\Apps\Example`
+	for _, pair := range []struct {
+		main, accessory model.AppEntry
+		idle            bool
+	}{{python, idle, true}, {manager, market, false}} {
+		t.Run(pair.accessory.DisplayName, func(t *testing.T) {
+			mainMeta := LocalAppMeta{RawExePath: filepath.Join(dir, pair.main.ExeName), ExeVersion: pair.main.Version, RawInstallDir: dir}
+			accessoryMeta := LocalAppMeta{RawExePath: filepath.Join(dir, pair.accessory.ExeName), ExeVersion: pair.accessory.Version, PythonIdleShortcut: pair.idle}
+			if !sameDiscoveredApp(pair.main, pair.accessory, mainMeta, accessoryMeta) || prefersCandidate(pair.accessory, pair.main) {
+				t.Fatal("the bundled shortcut did not keep the existing registration and launch entry")
+			}
+			for _, edit := range []func(*model.AppEntry, *LocalAppMeta){
+				func(a *model.AppEntry, m *LocalAppMeta) {
+					m.RawExePath = filepath.Join(`E:\Separate Installation`, a.ExeName)
+				},
+				func(a *model.AppEntry, m *LocalAppMeta) { m.ExeVersion = "1.2.3" },
+				func(a *model.AppEntry, m *LocalAppMeta) { a.SignerSubject = "Other Vendor" },
+				func(a *model.AppEntry, m *LocalAppMeta) { a.DiscoverySource = "registry" },
+			} {
+				other, meta := pair.accessory, accessoryMeta
+				edit(&other, &meta)
+				if sameDiscoveredApp(pair.main, other, mainMeta, meta) {
+					t.Fatalf("uncorroborated shortcut was merged: %+v %+v", other, meta)
+				}
+			}
+			if pair.idle {
+				accessoryMeta.PythonIdleShortcut = false
+				if sameDiscoveredApp(pair.main, pair.accessory, mainMeta, accessoryMeta) {
+					t.Fatal("an unrelated pythonw shortcut merged without the bundled script argument")
+				}
+			}
+		})
+	}
+}
+
 func TestRegistryEntryRequiresShortcutOwnership(t *testing.T) {
 	root := discoveryFixtureDir(t)
 	appDir := filepath.Join(root, "Registered")
@@ -214,7 +281,7 @@ func TestRegistryEntryRequiresShortcutOwnership(t *testing.T) {
 	app := rawRegApp{Name: "显示名", UninstallString: `"` + uninstaller + `"`}
 	testShortcut := func(target string) candidateApp {
 		t.Helper()
-		candidates, _ := windowsCandidates([]rawRegApp{app}, []shortcutItem{{ShortcutName: app.Name, TargetPath: target}}, nil, nil, nil, nil)
+		candidates, _ := desktopCandidates([]rawRegApp{app}, []shortcutItem{{ShortcutName: app.Name, TargetPath: target}}, nil, nil, nil)
 		return candidates[0]
 	}
 	if got := testShortcut(unrelated); got.ExePath != "" {
@@ -309,8 +376,8 @@ func TestDistinctRegistryEditionsAreNotMergedBySharedLauncher(t *testing.T) {
 func TestWindowsDiscoverySkipsAliasesAndPreservesStoreIdentity(t *testing.T) {
 	family := "Figma.Figma_0123456789abc"
 	alias := `C:\Users\example\AppData\Local\Microsoft\WindowsApps\figma.exe`
-	candidates, links := windowsCandidates(nil, []shortcutItem{{ShortcutName: "Figma", TargetPath: alias}},
-		[]msixPackage{{Name: "Figma", Family: family, UserAssistRuns: 4}}, nil, nil, nil)
+	candidates, links := desktopCandidates(nil, []shortcutItem{{ShortcutName: "Figma", TargetPath: alias}}, nil, nil, nil)
+	candidates = appendWindowsPackages(candidates, []msixPackage{{Name: "Figma", Family: family, UserAssistRuns: 4}})
 	if len(candidates) != 1 || len(links) != 0 || candidates[0].MSIXFamily != family || candidates[0].ExePath != "" || candidates[0].UserAssistRuns != 4 {
 		t.Fatalf("bad package discovery: %+v", candidates)
 	}

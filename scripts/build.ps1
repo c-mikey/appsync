@@ -1,5 +1,5 @@
 ﻿# 一键生成 Wails v3 TypeScript 绑定、构建前端并编译单文件 Windows 桌面程序 bin\appsync.exe
-param([ValidatePattern('^v?\d+\.\d+\.\d+$')][string]$Version)
+param([ValidatePattern('^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')][string]$Version)
 $ErrorActionPreference = 'Stop'
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
@@ -42,8 +42,6 @@ if ($LASTEXITCODE -ne 0) { throw "前端编译失败" }
 Write-Host "[3/3] 编译 Windows 单文件桌面应用 bin\appsync.exe..." -ForegroundColor Cyan
 Set-Location (Join-Path $ProjectRoot "src")
 New-Item -ItemType Directory -Force -Path (Join-Path $ProjectRoot "bin") | Out-Null
-& go build -ldflags "-s -w -H windowsgui -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=$Version" -o (Join-Path $ProjectRoot "bin\appsync.exe") .
-
-if ($LASTEXITCODE -ne 0) { throw "客户端编译失败" }
+& (Join-Path $PSScriptRoot "compile-windows.ps1") -Version $Version -OutputPath (Join-Path $ProjectRoot "bin\appsync.exe")
 $exe = Get-Item (Join-Path $ProjectRoot "bin\appsync.exe")
 Write-Host "[完成] 输出文件: $($exe.FullName) ($([math]::Round($exe.Length/1MB, 2)) MB)" -ForegroundColor Green

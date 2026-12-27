@@ -21,6 +21,7 @@ type MachineSummary struct {
 	UpdatedAt   string `json:"updatedAt"`
 	AppCount    int    `json:"appCount"`
 	IsCurrent   bool   `json:"isCurrent"`
+	RefreshMode string `json:"refreshMode,omitempty"` // Local UI only. Never written into a shared manifest.
 }
 
 // SaveLocalManifest 将本机清单写入 machines/<machineId>.json（分机存储，避免 Git 冲突）
@@ -107,6 +108,7 @@ func LoadManifest(filePath string) (*model.MachineManifest, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
+	m = WithoutWindowsInboxApps(m)
 	return &m, nil
 }
 
@@ -131,11 +133,13 @@ func ValidMachineID(id string) bool {
 
 // CompareManifests picks one local entry per remote entry and does not treat conflicting clues as proof of identity.
 func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
+	local, remote = WithoutWindowsInboxApps(local), WithoutWindowsInboxApps(remote)
 	result := model.DiffResult{
 		LocalMachineID: local.MachineID, LocalMachineName: local.MachineName,
 		RemoteMachineID: remote.MachineID, RemoteMachineName: remote.MachineName,
 		ComparedAt: model.NowRFC3339(), RemoteUpdatedAt: remote.UpdatedAt, Freshness: "cached",
-		Items: make([]model.DiffItem, 0, len(local.Apps)+len(remote.Apps)),
+		RemoteStoreScanIncomplete: remote.StoreScanIncomplete && (remote.OS == "" || remote.OS == "windows"),
+		Items:                     make([]model.DiffItem, 0, len(local.Apps)+len(remote.Apps)),
 	}
 	localKeys := make([]identityKeys, len(local.Apps))
 	localAvailable := make([]bool, len(local.Apps))
@@ -162,8 +166,8 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 			continue
 		}
 		key := newIdentityKeys(app)
-		if key.id != "" {
-			remoteIDs[key.id]++
+		if id := fold(app.AppID); id != "" {
+			remoteIDs[id]++
 		}
 		best := match{localIndex: -1}
 		for j, available := range localAvailable {
@@ -227,7 +231,7 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 			item.Status = model.DiffAmbiguous
 			item.InstallBlockedReason = "对方清单缺少软件标识"
 			result.AmbiguousCount++
-		case m.conflict || remoteIDs[newIdentityKeys(app).id] > 1:
+		case m.conflict || remoteIDs[fold(app.AppID)] > 1:
 			item.Status = model.DiffAmbiguous
 			item.InstallBlockedReason = "存在多条候选或来源身份冲突，请先核对软件"
 			result.AmbiguousCount++
@@ -300,7 +304,7 @@ func CompareManifests(local, remote model.MachineManifest) model.DiffResult {
 
 type identityKeys struct {
 	id, repo, winget, packageID, publisher, signer, name, exe string
-	legacySigner, product                                     string
+	legacySigner, product, productName                        string
 }
 
 func hasInventoryEntry(app model.AppEntry) bool {
@@ -311,9 +315,12 @@ func newIdentityKeys(app model.AppEntry) identityKeys {
 	key := identityKeys{
 		id: fold(app.AppID), repo: fold(app.Source.GitHubRepo), winget: fold(app.Source.WingetID),
 		packageID: fold(app.Source.MSIXFamily), publisher: scanner.NormalizePublisherKey(app.Publisher),
-		signer:  scanner.NormalizePublisherKey(app.SignerSubject),
-		product: scanner.NormalizePublisherKey(app.PEProductName),
-		name:    scanner.CanonicalAppKey(app.DisplayName), exe: nonGenericExeKey(app.ExeName),
+		signer: scanner.NormalizePublisherKey(app.SignerSubject), product: scanner.NormalizePublisherKey(app.PEProductName),
+		name: scanner.CanonicalAppKey(app.DisplayName), productName: scanner.CanonicalAppKey(app.PEProductName),
+		exe: nonGenericExeKey(app.ExeName),
+	}
+	if family := scanner.WindowsPackageFamily(app); family != "" {
+		key.packageID = family
 	}
 	// Releases through 0.5.1 truncated quoted certificate names at the
 	// first comma. Recognize only a standalone legal suffix, never an
@@ -324,11 +331,18 @@ func newIdentityKeys(app model.AppEntry) identityKeys {
 			key.legacySigner = scanner.NormalizePublisherKey(base)
 		}
 	}
-	if strings.HasPrefix(app.Source.ResolvedBy, "ai:") || strings.HasPrefix(app.Source.ResolvedBy, "ai_") {
+	provenance := fold(app.Source.ResolvedBy)
+	if strings.HasPrefix(provenance, "ai") || strings.HasPrefix(provenance, "manual") || provenance == "watcher_event" ||
+		app.Source.Kind == "cloud_share" || app.Source.Kind == scanner.MetadataWebsiteKind {
 		if strings.HasPrefix(key.id, "gh.") || key.id == key.winget {
 			key.id = ""
 		}
 		key.repo, key.winget = "", ""
+	} else if provenance == "registry_url" || provenance == "go_buildinfo" || provenance == "zone_id" {
+		if strings.HasPrefix(key.id, "gh.") {
+			key.id = ""
+		}
+		key.repo = ""
 	}
 	return key
 }
@@ -350,20 +364,27 @@ func (a identityKeys) match(b identityKeys) (strength int, conflict bool) {
 	different := func(key, other string) bool { return key != "" && other != "" && key != other }
 	legacyMatch := same(a.publisher, b.publisher) && same(a.product, b.product) && same(a.exe, b.exe) &&
 		(same(a.legacySigner, b.signer) || same(b.legacySigner, a.signer))
+	sameName, sameExe, sameProduct := same(a.name, b.name), same(a.exe, b.exe), same(a.productName, b.productName)
+	corroboratedExecutable := sameExe && sameProduct && same(a.publisher, b.publisher)
 	conflict = different(a.repo, b.repo) || different(a.winget, b.winget) || different(a.packageID, b.packageID) ||
 		different(a.publisher, b.publisher) || (different(a.signer, b.signer) && !legacyMatch)
 	switch {
-	case same(a.repo, b.repo) || same(a.winget, b.winget) || same(a.packageID, b.packageID):
+	case same(a.packageID, b.packageID):
+		return 4, false
+	case (same(a.repo, b.repo) || same(a.winget, b.winget)) && (sameName || (sameExe && sameProduct)):
 		return 4, conflict
+	case corroboratedExecutable:
+		return 3, conflict
 	case same(a.id, b.id):
+		conflict = conflict || (different(a.name, b.name) && different(a.exe, b.exe) && !sameProduct)
 		if strings.HasPrefix(a.id, "app.") || strings.HasPrefix(a.id, "portable.") {
 			return 2, conflict
 		}
 		return 3, conflict
-	case same(a.name, b.name):
-		return 2, conflict
-	case same(a.exe, b.exe):
-		return 1, conflict
+	case sameName:
+		return 2, conflict || (different(a.exe, b.exe) && different(a.productName, b.productName))
+	case sameExe:
+		return 1, true
 	default:
 		return 0, false
 	}

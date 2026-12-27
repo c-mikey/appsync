@@ -1,18 +1,24 @@
 package scanner
 
 import (
+	"bytes"
 	"debug/buildinfo"
 	"encoding/json"
+	"io"
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // ElectronPedigree Electron 应用的更新配置或 package.json 身世信息
 type ElectronPedigree struct {
+	Restricted bool
 	Provider   string
 	Owner      string
 	Repo       string
@@ -22,11 +28,14 @@ type ElectronPedigree struct {
 }
 
 func (e *ElectronPedigree) GitHubRepo() string {
-	if e == nil {
+	if e == nil || e.Restricted {
 		return ""
 	}
 	if strings.EqualFold(e.Provider, "github") {
 		return validGitHubRepo(e.Owner + "/" + e.Repo)
+	}
+	if e.Provider != "" && !strings.EqualFold(e.Provider, "generic") {
+		return ""
 	}
 	return extractGitHubReleaseRepo(e.URL)
 }
@@ -78,7 +87,7 @@ func parseGitHubURL(raw string) *url.URL {
 
 func extractGitHubReleaseRepo(raw string) string {
 	u := parseGitHubURL(raw)
-	if u == nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || path.Clean(u.Path) != strings.TrimSuffix(u.Path, "/") {
 		return ""
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
@@ -126,6 +135,32 @@ func DetectGoBuildInfo(exePath string) string {
 	return ""
 }
 
+// These are hints from software directories, including user-selected folders.
+// Never parse a truncated prefix as proof of a repository or update channel.
+func readSourceMetadata(name string, limit int64) ([]byte, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	file, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil || !current.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, os.ErrInvalid
+	}
+	return data, nil
+}
+
 // DetectElectronPedigree 检查同级或上级 resources/app-update.yml 与 resources/app/package.json
 func DetectElectronPedigree(exePath string) *ElectronPedigree {
 	dir := filepath.Dir(exePath)
@@ -148,19 +183,13 @@ func DetectElectronPedigree(exePath string) *ElectronPedigree {
 	hasData := false
 
 	updPath := filepath.Join(resDir, "app-update.yml")
-	if raw, err := os.ReadFile(updPath); err == nil {
-		txt := string(raw)
-		ep.Provider = matchYAMLField(txt, "provider")
-		ep.Owner = matchYAMLField(txt, "owner")
-		ep.Repo = matchYAMLField(txt, "repo")
-		ep.URL = matchYAMLField(txt, "url")
-		if ep.Provider != "" || ep.Repo != "" || ep.URL != "" {
-			hasData = true
-		}
+	if raw, err := readSourceMetadata(updPath, 256<<10); err == nil {
+		*ep = parseElectronUpdater(raw)
+		hasData = ep.Restricted || ep.Provider != "" || ep.Repo != "" || ep.URL != ""
 	}
 
 	pkgPath := filepath.Join(resDir, "app", "package.json")
-	if raw, err := os.ReadFile(pkgPath); err == nil {
+	if raw, err := readSourceMetadata(pkgPath, 1<<20); err == nil {
 		var pj map[string]any
 		if json.Unmarshal(raw, &pj) == nil {
 			if hp, ok := pj["homepage"].(string); ok && hp != "" {
@@ -198,12 +227,25 @@ func mayUseParentResources(dir string) bool {
 
 // AppUpdaterPedigree 现代桌面框架（NSH / Tauri / 自定义更新器）自带的 JSON 更新配置身世信息
 type AppUpdaterPedigree struct {
-	AppID       string
-	Name        string
-	Version     string
-	GitHubRepo  string
-	HomepageURL string
-	SourceFile  string
+	AppID                 string
+	Name                  string
+	Version               string
+	GitHubRepo            string
+	HomepageURL           string
+	SourceFile            string
+	ConflictingRepoClaims bool
+}
+
+func (p *AppUpdaterPedigree) addRepoClaim(repo string) {
+	if repo == "" || p.ConflictingRepoClaims {
+		return
+	}
+	if p.GitHubRepo == "" {
+		p.GitHubRepo = repo
+	} else if !strings.EqualFold(p.GitHubRepo, repo) {
+		p.GitHubRepo = ""
+		p.ConflictingRepoClaims = true
+	}
 }
 
 // DetectAppUpdaterPedigree 探测同级及常见子目录中的现代更新器清单（如 nsh/assets/nsh-updater.json、updater.json 等）
@@ -228,8 +270,8 @@ func DetectAppUpdaterPedigree(exePath string) *AppUpdaterPedigree {
 	found := false
 
 	for _, p := range cands {
-		raw, err := os.ReadFile(p)
-		if err != nil || len(raw) == 0 || len(raw) > 256*1024 {
+		raw, err := readSourceMetadata(p, 256<<10)
+		if err != nil || len(raw) == 0 {
 			continue
 		}
 		var obj map[string]any
@@ -251,48 +293,28 @@ func DetectAppUpdaterPedigree(exePath string) *AppUpdaterPedigree {
 				res.Version = strings.TrimSpace(v)
 			}
 		}
-		if res.GitHubRepo == "" {
-			if v, ok := obj["github"].(string); ok {
-				res.GitHubRepo = validGitHubRepo(v)
-				if res.GitHubRepo == "" {
-					res.GitHubRepo = extractGitHubRepoFromURL(v)
-				}
-			}
+		if v, ok := obj["github"].(string); ok {
+			res.addRepoClaim(firstNonEmpty(validGitHubRepo(v), extractGitHubRepoFromURL(v)))
 		}
 		if homepage, ok := obj["homepage"].(string); ok && res.HomepageURL == "" {
 			res.HomepageURL = metadataHomepage(homepage)
 		}
-		if feed, ok := obj["url"].(string); ok && res.GitHubRepo == "" {
-			res.GitHubRepo = extractGitHubReleaseRepo(feed)
+		if feed, ok := obj["url"].(string); ok {
+			res.addRepoClaim(extractGitHubReleaseRepo(feed))
 		}
 		if ch, ok := obj["channels"].(map[string]any); ok {
-			// Channel maps have no defined order. Conflicting feeds cannot
-			// provide one reliable repository for this application.
-			var feedRepo string
 			for _, v := range ch {
 				s, _ := v.(string)
-				repo := extractGitHubReleaseRepo(s)
-				if repo == "" {
-					continue
-				}
-				if feedRepo != "" && !strings.EqualFold(feedRepo, repo) {
-					feedRepo = ""
-					break
-				}
-				feedRepo = repo
-			}
-			if res.GitHubRepo == "" {
-				res.GitHubRepo = feedRepo
+				res.addRepoClaim(extractGitHubReleaseRepo(s))
 			}
 		}
 		if eps, ok := obj["endpoints"].([]any); ok {
 			for _, v := range eps {
-				if s, ok := v.(string); ok && res.GitHubRepo == "" {
-					res.GitHubRepo = extractGitHubReleaseRepo(s)
-				}
+				s, _ := v.(string)
+				res.addRepoClaim(extractGitHubReleaseRepo(s))
 			}
 		}
-		if res.GitHubRepo != "" || res.HomepageURL != "" {
+		if res.GitHubRepo != "" || res.HomepageURL != "" || res.ConflictingRepoClaims {
 			if res.SourceFile == "" {
 				res.SourceFile = filepath.Base(p)
 			}
@@ -306,18 +328,43 @@ func DetectAppUpdaterPedigree(exePath string) *AppUpdaterPedigree {
 	return res
 }
 
-func matchYAMLField(content, field string) string {
-	re := regexp.MustCompile(`(?m)^\s*` + field + `\s*:\s*['"]?([^'"\r\n]+)`)
-	m := re.FindStringSubmatch(content)
-	if len(m) >= 2 {
-		return strings.TrimSpace(m[1])
+// Electron's provider, owner and repository must come from one top-level
+// mapping. Combining nested keys or separate YAML documents can manufacture
+// a GitHub repository that the updater never used.
+func parseElectronUpdater(raw []byte) ElectronPedigree {
+	var config struct {
+		Provider string
+		Owner    string
+		Repo     string
+		URL      string
+		Host     string
+		Protocol string
+		Private  bool
+		Token    string
 	}
-	return ""
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	err := dec.Decode(&config)
+	if err == io.EOF {
+		return ElectronPedigree{}
+	}
+	if err != nil || dec.Decode(new(yaml.Node)) != io.EOF ||
+		config.Private || config.Token != "" ||
+		config.Host != "" && !strings.EqualFold(config.Host, "github.com") ||
+		config.Protocol != "" && !strings.EqualFold(config.Protocol, "https") {
+		return ElectronPedigree{Restricted: true}
+	}
+	ep := ElectronPedigree{Provider: config.Provider, Owner: config.Owner, Repo: config.Repo, URL: config.URL}
+	if strings.EqualFold(config.Provider, "github") && ep.URL != "" {
+		if repo := extractGitHubReleaseRepo(ep.URL); repo == "" || !strings.EqualFold(repo, ep.GitHubRepo()) {
+			return ElectronPedigree{Restricted: true}
+		}
+	}
+	return ep
 }
 
 // ReadZoneIdentifierURL 读取 NTFS Alternate Data Stream (:Zone.Identifier) 中的来源 URL
 func ReadZoneIdentifierURL(filePath string) string {
-	raw, err := os.ReadFile(filePath + ":Zone.Identifier")
+	raw, err := readSourceMetadata(filePath+":Zone.Identifier", 64<<10)
 	if err != nil {
 		return ""
 	}

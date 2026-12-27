@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/appsync-project/appsync/internal/installer"
@@ -56,6 +57,11 @@ func (s *AppService) readRemoteManifest(machineID string) (*model.MachineManifes
 			}
 			continue
 		}
+		if dir == s.peerCacheDir() && s.hasDirectPair(machineID) {
+			// Review and commit must use the same device snapshot as LAN refresh,
+			// even when a cloud copy carries a later wall-clock time.
+			return manifest, nil
+		}
 		if result == nil || manifestNewer(manifest.UpdatedAt, result.UpdatedAt) {
 			result = manifest
 		}
@@ -67,6 +73,16 @@ func (s *AppService) readRemoteManifest(machineID string) (*model.MachineManifes
 		readErr = errors.New("尚未收到该设备的清单")
 	}
 	return nil, readErr
+}
+
+var errOlderPeerSnapshot = errors.New("对方清单的扫描时间早于已有快照")
+
+func (s *AppService) savePairedBundle(bundle peer.PeerBundle) error {
+	if err := s.savePeerBundle(bundle); !errors.Is(err, errOlderPeerSnapshot) {
+		return err
+	}
+	// Renewing authorization should leave a newer inventory intact.
+	return nil
 }
 
 func (s *AppService) savePeerBundle(bundle peer.PeerBundle) error {
@@ -81,12 +97,13 @@ func (s *AppService) savePeerBundle(bundle peer.PeerBundle) error {
 	defer s.peerCacheMu.Unlock()
 	previous, err := syncer.LoadMachineByID(s.peerCacheDir(), bundle.Manifest.MachineID)
 	if err == nil && manifestNewer(previous.UpdatedAt, bundle.Manifest.UpdatedAt) {
-		return errors.New("对方清单的扫描时间早于已有快照")
+		return errOlderPeerSnapshot
 	}
-	if _, err := syncer.SaveLocalManifest(s.peerCacheDir(), syncer.ShareableManifest(bundle.Manifest)); err != nil {
+	shared := syncer.ShareableManifest(bundle.Manifest)
+	if _, err := syncer.SaveLocalManifest(s.peerCacheDir(), shared); err != nil {
 		return fmt.Errorf("保存设备快照失败: %w", err)
 	}
-	s.savePeerIcons(bundle.Manifest.MachineID, bundle.Icons)
+	s.savePeerIcons(shared.MachineID, peer.ManifestIcons(shared, bundle.Icons))
 	return nil
 }
 
@@ -101,10 +118,31 @@ func usedManifest(manifest model.MachineManifest) model.MachineManifest {
 	return syncer.ShareableManifest(shared)
 }
 
+// Discovery and UI polling need no filesystem probes or transfer planning.
+func (s *AppService) shareSummary() (machineID, machineName string, appCount int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.lastScan == nil {
+		return "", "", 0
+	}
+	return s.lastScan.Manifest.MachineID, s.lastScan.Manifest.MachineName, len(s.lastScan.SharedAppIDs)
+}
+
 func (s *AppService) sharedScan(fresh bool) (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+	return s.sharedScanWithContext(context.Background(), fresh)
+}
+
+func (s *AppService) sharedScanWithContext(ctx context.Context, fresh bool) (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
 	var err error
 	if fresh {
-		_, err = s.ScanLocalApps()
+		_, err = s.scanLocalApps(ctx)
+		if err == nil {
+			// A request from another computer can replace the local inventory
+			// while this window is idle. Let it read the result without rescanning.
+			s.mu.Lock()
+			s.peerScanRevision++
+			s.mu.Unlock()
+		}
 	} else {
 		_, err = s.GetLastScan()
 	}
@@ -116,17 +154,24 @@ func (s *AppService) sharedScan(fresh bool) (model.MachineManifest, map[string]s
 		return model.MachineManifest{}, nil, err
 	}
 	roots := s.portableRoots(cfg.PortableDirs)
+	// Scans publish immutable snapshots. Release the lock before touching
+	// portable folders, which can be on a disconnected or slow drive.
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	manifest := usedManifest(s.lastScan.Manifest)
+	scan, metadata := s.lastScan, s.localMeta
+	s.mu.RUnlock()
+	manifest := usedManifest(scan.Manifest)
 	local := make(map[string]scanner.LocalAppMeta, len(manifest.Apps))
 	for i := range manifest.Apps {
+		if err := ctx.Err(); err != nil {
+			return model.MachineManifest{}, nil, err
+		}
 		app := &manifest.Apps[i]
-		if meta, ok := s.localMeta[app.AppID]; ok {
+		app.PortableShareAvailable = false
+		if meta, ok := metadata[app.AppID]; ok {
 			local[app.AppID] = meta
 			_, versionKnown := syncer.CompareAppVersions(app.Version, app.Version)
-			if !app.CustomLocked && versionKnown {
-				_, folderErr := peer.PortableShareDir(meta, roots)
+			if app.InstallKind == model.InstallKindPortable && !app.CustomLocked && versionKnown && peer.SupportsPortableArchive(manifest.OS) {
+				_, folderErr := peer.PortableTransferDir(meta, roots)
 				app.PortableShareAvailable = folderErr == nil
 			}
 		}
@@ -150,20 +195,52 @@ func (s *AppService) SyncNow(confirmedRemoteURL string) (*syncer.GitSyncStatus, 
 	return &status, nil
 }
 
+// A saved manifest is not necessarily a live route. Describe how to
+// renew the selected copy without exposing pairing tokens or endpoints.
+func (s *AppService) machineRefreshMode(machineID, dir, repo string) string {
+	if s.hasDirectPair(machineID) {
+		return "direct"
+	}
+	if dir != s.peerCacheDir() && strings.TrimSpace(repo) != "" {
+		return "cloud"
+	}
+	if s.peerMgr != nil {
+		if info, ok := s.peerMgr.GetPairedPeer(machineID); ok {
+			if info.Mode == "public_relay" && !info.Durable {
+				return "relay"
+			}
+			if info.Durable && info.InboundToken != "" {
+				return "incoming"
+			}
+		}
+	}
+	return "saved"
+}
+
 func (s *AppService) ListSyncedMachines() ([]syncer.MachineSummary, error) {
 	cfg, err := s.store.Load()
 	if err != nil {
 		return nil, err
 	}
 	devices := make(map[string]syncer.MachineSummary)
+	direct := make(map[string]bool)
 	for _, dir := range s.manifestDirs(cfg.SyncRepoURL) {
 		list, err := syncer.ListMachines(dir, cfg.MachineID)
 		if err != nil {
 			return nil, err
 		}
 		for _, device := range list {
+			if direct[device.MachineID] {
+				continue
+			}
+			if dir == s.peerCacheDir() && s.hasDirectPair(device.MachineID) {
+				direct[device.MachineID] = true
+			}
 			old, exists := devices[device.MachineID]
 			if !exists || manifestNewer(device.UpdatedAt, old.UpdatedAt) {
+				if !device.IsCurrent {
+					device.RefreshMode = s.machineRefreshMode(device.MachineID, dir, cfg.SyncRepoURL)
+				}
 				devices[device.MachineID] = device
 			}
 		}
@@ -215,10 +292,22 @@ func (s *AppService) compareWithMachine(machineID string, refresh bool) (*model.
 	var refreshErr error
 	var remote *model.MachineManifest
 	if refresh {
-		if _, err := s.ScanLocalApps(); err != nil {
-			return nil, fmt.Errorf("刷新本机清单失败: %w", err)
+		// Both inventories are independent. Do not make the other computer
+		// wait for our scan, or publish its response if our own scan failed.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var wg sync.WaitGroup
+		var bundle *peer.PeerBundle
+		var err error
+		wg.Go(func() { bundle, err = s.peerMgr.RefreshLANPeer(ctx, machineID) })
+		_, localErr := s.ScanLocalApps()
+		if localErr != nil {
+			cancel()
 		}
-		bundle, err := s.peerMgr.RefreshLANPeer(context.Background(), machineID)
+		wg.Wait()
+		if localErr != nil {
+			return nil, fmt.Errorf("刷新本机清单失败: %w", localErr)
+		}
 		switch {
 		case err != nil:
 			refreshErr = err
@@ -281,6 +370,8 @@ func confirmedGitHubSource(app model.AppEntry) bool {
 		return strings.EqualFold(candidate.Source.GitHubRepo, repo)
 	}
 	switch strings.ToLower(repo) {
+	case "pingdotgg/t3code":
+		return runtime.GOOS == "windows" && scanner.IsT3CodeWindowsBeta(app)
 	case "joeseesun/sip":
 		return strings.EqualFold(app.DisplayName, "Sip") && strings.EqualFold(app.ExeName, "Sip.exe") && strings.EqualFold(app.PEProductName, "Sip")
 	case "git-for-windows/git":
@@ -319,7 +410,19 @@ func confirmedPeerWinGetSource(app model.AppEntry) bool {
 }
 
 func installChannel(app model.AppEntry, crossMachine bool) string {
+	if scanner.SourceReviewRequired(app) {
+		if backupMatchesVersion(app) {
+			return "private_vault"
+		}
+		return ""
+	}
 	src := app.Source
+	if app.InstallKind == model.InstallKindMSIX || src.MSIXFamily != "" {
+		if runtime.GOOS == "windows" && scanner.StoreListingURI(app) != "" {
+			return "microsoft_store"
+		}
+		return ""
+	}
 	if src.ResolvedBy == "product_catalog" {
 		if product, ok := scanner.WindowsCatalogProduct(app); runtime.GOOS == "windows" && ok && product.ID == src.WingetID {
 			return "winget_manifest"
@@ -341,23 +444,27 @@ func installChannel(app model.AppEntry, crossMachine bool) string {
 	if backupMatchesVersion(app) {
 		return "private_vault"
 	}
-	if installer.ManualDownloadPage(src) != "" {
+	if !metadataWebsiteOnly(src) && installer.ManualDownloadPage(src) != "" {
 		return "website"
 	}
 	return ""
 }
 
-func (s *AppService) canPullPortable(remote model.MachineManifest) bool {
-	if s.peerMgr == nil || remote.OS != runtime.GOOS || remote.Arch != runtime.GOARCH {
+func (s *AppService) hasDirectPair(machineID string) bool {
+	if s.peerMgr == nil {
 		return false
 	}
-	info, ok := s.peerMgr.GetPairedPeer(remote.MachineID)
+	info, ok := s.peerMgr.GetPairedPeer(machineID)
 	return ok && info.Durable && info.BaseURL != "" && info.AuthToken != ""
+}
+
+func metadataWebsiteOnly(src model.SourceInfo) bool {
+	return src.Kind == scanner.MetadataWebsiteKind && src.GitHubRepo == "" && src.WingetID == "" && src.MSIXFamily == ""
 }
 
 // Match legacy snapshots by multiple signals. Never override a user-specified source.
 func applyVerifiedSource(app *model.AppEntry) {
-	if app.CustomLocked || sourceIsManual(app.Source) || hasSource(app.Source) || sourceIsUnconfirmedAI(app.Source) {
+	if scanner.SourceReviewRequired(*app) || app.CustomLocked || sourceIsManual(app.Source) || (hasSource(app.Source) && !metadataWebsiteOnly(app.Source)) || sourceIsUnconfirmedAI(app.Source) {
 		return
 	}
 	eq := strings.EqualFold
@@ -377,28 +484,7 @@ func applyVerifiedSource(app *model.AppEntry) {
 // Older manifests may include several launchers from one physical installation.
 // Use directory evidence before ShareableManifest removes private paths.
 func compactSnapshot(remote model.MachineManifest) model.MachineManifest {
-	unique := make([]model.AppEntry, 0, len(remote.Apps))
-nextApp:
-	for _, app := range remote.Apps {
-		if app.LocationUnavailable || app.UserState == model.StateIgnored || scanner.IsRegistrationOnly(app) || scanner.IsFilteredInventoryEntry(app) {
-			continue
-		}
-		for i, prior := range unique {
-			if !scanner.IsDuplicateSnapshotEntry(prior, app) {
-				continue
-			}
-			if prior.CustomLocked || app.CustomLocked || sourceIsManual(prior.Source) || sourceIsManual(app.Source) {
-				continue
-			}
-			if app.InstallKind == model.InstallKindInstaller && prior.InstallKind != model.InstallKindInstaller {
-				unique[i] = app
-			}
-			continue nextApp
-		}
-		unique = append(unique, app)
-	}
-	remote.Apps = unique
-	return remote
+	return syncer.CompactSnapshot(remote)
 }
 
 func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.DiffResult {
@@ -409,13 +495,14 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 		if app.InstallKind == model.InstallKindPortable && (app.DiscoverySource == "muicache" || app.DiscoverySource == "shortcut") && !app.CustomLocked && !sourceIsManual(app.Source) {
 			legacyPortable[app.AppID] = true
 		}
+		scanner.NormalizeLegacyWebsiteSource(app)
 		discardStaleCatalogSource(app)
 		applyVerifiedSource(app)
 		if runtime.GOOS == "windows" && remote.OS == "windows" {
 			scanner.ApplyProductCatalog(app)
 			scanner.ApplyVerifiedProductPage(app)
 		}
-		if !app.CustomLocked && !sourceIsManual(app.Source) && !hasSource(app.Source) && scanner.ApplyKnownOfficialSource(*app, &app.Source) {
+		if !app.CustomLocked && !sourceIsManual(app.Source) && (!hasSource(app.Source) || metadataWebsiteOnly(app.Source)) && scanner.ApplyKnownOfficialSource(*app, &app.Source) {
 			app.SourceStatus = model.SourceIdentified
 		}
 	}
@@ -442,12 +529,14 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 		}
 	}
 	diff := syncer.CompareManifests(s.lastScan.Manifest, remote)
+	remoteOS := strings.ToLower(strings.TrimSpace(remote.OS))
 	// This view has a single direction. Version ordering never makes a local
 	// application eligible for remote installation, even with a forged selection.
 	missing := make([]model.DiffItem, 0, diff.MissingCount)
 	for _, item := range diff.Items {
 		if item.Status == model.DiffMissingOnLocal && item.RemoteApp != nil && item.LocalApp == nil {
-			if item.RemoteApp.InstallKind == model.InstallKindMSIX && s.lastScan.Summary.StoreScanError != "" {
+			if (remoteOS == "windows" || remoteOS == "") && item.RemoteApp.InstallKind == model.InstallKindMSIX &&
+				item.RemoteApp.Source.Kind != "app_store" && s.lastScan.Summary.StoreScanError != "" {
 				diff.AmbiguousCount++
 				continue
 			}
@@ -456,7 +545,11 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 	}
 	diff.Items, diff.MissingCount = missing, len(missing)
 	diff.OutdatedCount, diff.LocalNewerCount, diff.LocalOnlyCount, diff.SyncedCount, diff.VersionUnknownCount = 0, 0, 0, 0, 0
-	direct := s.canPullPortable(remote)
+	matchingPlatform := remote.OS == runtime.GOOS && remote.Arch == runtime.GOARCH
+	archiveSupported := peer.SupportsPortableArchive(remote.OS)
+	paired := s.hasDirectPair(remote.MachineID)
+	unavailable := paired && s.peerMgr.LANRouteUnavailable(remote.MachineID)
+	direct := matchingPlatform && archiveSupported && paired && !unavailable
 	for i := range diff.Items {
 		item := &diff.Items[i]
 		if item.InstallBlockedReason != "" {
@@ -475,22 +568,40 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 			item.RemoteApp = &app
 		}
 		item.InstallChannel = installChannel(app, true)
+		if item.InstallChannel == "microsoft_store" && remoteOS != "windows" {
+			item.InstallChannel = ""
+		}
 		if direct && app.InstallKind == model.InstallKindPortable && app.PortableShareAvailable {
 			item.InstallChannel = "lan_peer"
 		}
 		switch {
+		case item.InstallChannel == "" && scanner.SourceReviewRequired(app):
+			item.InstallBlockedReason = "更新配置无法确认公开下载来源。请在对方电脑的软件详情中核对来源后，再刷新清单。"
 		case item.InstallChannel == "" && app.Source.WingetID != "" && !strings.HasPrefix(strings.ToLower(app.Source.WingetID), "brew:"):
 			item.InstallBlockedReason = "无法核实 WinGet 包名与软件的对应关系，请核对产品网站"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindMSIX && (remoteOS == "darwin" || app.Source.Kind == "app_store"):
+			item.InstallBlockedReason = "仅识别到 Mac App Store 应用，请在 Mac App Store 或发布者网站查找"
 		case item.InstallChannel == "" && app.InstallKind == model.InstallKindMSIX:
-			item.InstallBlockedReason = "仅识别到 Windows 包名，请在 Microsoft Store 或发布者网站查找"
-		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && !app.PortableShareAvailable:
-			item.InstallBlockedReason = "清单中没有可直传的程序目录或下载来源"
-		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && (remote.OS != runtime.GOOS || remote.Arch != runtime.GOARCH):
+			item.InstallBlockedReason = scanner.RetiredStoreReason(app)
+			if item.InstallBlockedReason == "" {
+				item.InstallBlockedReason = "仅识别到 Windows 包名，请在 Microsoft Store 或发布者网站查找"
+			}
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && !archiveSupported:
+			item.InstallBlockedReason = "当前的目录直传无法保留 macOS 应用签名，请获取发布者提供的完整安装包"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && app.PortableShareAvailable && !matchingPlatform:
 			item.InstallBlockedReason = "两台电脑的系统或架构不一致，无法直传"
-		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && !direct:
-			item.InstallBlockedReason = "直传需要两台电脑在同一局域网重新配对"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && app.PortableShareAvailable && unavailable:
+			item.InstallBlockedReason = "当前无法直传，请在对方电脑开启共享后刷新清单"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable && app.PortableShareAvailable && !paired:
+			item.InstallBlockedReason = "对方尚无可用的直传地址，请在对方开启共享并刷新，或两端开启共享后重新配对"
+		case item.InstallChannel == "" && metadataWebsiteOnly(app.Source):
+			item.InstallBlockedReason = "应用登记的网站尚未核验，请核对发布者提供的下载来源"
+		case item.InstallChannel == "" && app.InstallKind == model.InstallKindPortable:
+			item.InstallBlockedReason = "清单中没有可直传的程序目录或下载来源"
 		case item.InstallChannel == "":
 			item.InstallBlockedReason = "缺少可用的下载来源，请在对方电脑补充后刷新"
+		case item.InstallChannel == "microsoft_store":
+			item.InstallTargetPath = "打开 Microsoft Store 产品页，由你决定是否获取"
 		case item.InstallChannel != "website" && !versionMatches(app.Version, app.Version):
 			if item.InstallChannel == "github_release" && app.Version == "" && trustedLatest(app) {
 				item.InstallChannel = "github_latest"

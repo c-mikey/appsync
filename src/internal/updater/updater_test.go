@@ -1,6 +1,8 @@
 package updater
 
 import (
+	"context"
+	"fmt"
 	"net/url"
 	"testing"
 
@@ -36,6 +38,11 @@ func TestLocalUpdateChannelUsesVerifiedSources(t *testing.T) {
 		{"WinGet only on Windows", "", false, func(app *model.AppEntry) { app.Source.GitHubRepo = "" }},
 		{"unverified WinGet ID", "", true, func(app *model.AppEntry) { app.Source.GitHubRepo, app.ExactSignals = "", nil }},
 		{"AI link", "", true, func(app *model.AppEntry) { app.Source.ResolvedBy = "ai_engine" }},
+		{"registration link alone", "", true, func(app *model.AppEntry) {
+			app.Source.ResolvedBy, app.Source.WingetID = "registry_url", ""
+		}},
+		{"unconfirmed metadata", "", true, func(app *model.AppEntry) { app.Source.Kind = "metadata_web" }},
+		{"conflicting feeds", "", true, func(app *model.AppEntry) { app.ClueSignals = []string{"conflicting_updater_repositories"} }},
 		{"locked", "", true, func(app *model.AppEntry) { app.CustomLocked = true }},
 		{"ignored", "", true, func(app *model.AppEntry) { app.UserState = model.StateIgnored }},
 		{"unavailable", "", true, func(app *model.AppEntry) { app.LocationUnavailable = true }},
@@ -50,6 +57,26 @@ func TestLocalUpdateChannelUsesVerifiedSources(t *testing.T) {
 				t.Fatalf("channel = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCancelledUpdateCheckReportsAllEligibleApps(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var apps []model.AppEntry
+	for i := 0; i < 25; i++ {
+		apps = append(apps, model.AppEntry{AppID: fmt.Sprint(i), InstallKind: model.InstallKindInstaller, Version: "1.0.0",
+			SourceStatus: model.SourceIdentified, Source: model.SourceInfo{GitHubRepo: "example/project", ResolvedBy: "known_source"}})
+	}
+	result := CheckUpdates(ctx, apps, "", nil)
+	if result.CheckedCount != len(apps) || result.UpdatesFound != 0 {
+		t.Fatal("an interrupted update check hid a result")
+	}
+	for _, app := range apps {
+		row := result.Results[app.AppID]
+		if !row.Failed || row.HasUpdate || row.Message == "" {
+			t.Fatal("queued update misreported", row)
+		}
 	}
 }
 

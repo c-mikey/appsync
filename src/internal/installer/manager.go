@@ -24,14 +24,22 @@ const (
 	StatusInstalling    TaskStatus = "installing"
 	StatusDone          TaskStatus = "done"
 	StatusOpenedBrowser TaskStatus = "opened_browser"
+	StatusOpenedStore   TaskStatus = "opened_store"
 	StatusUnverified    TaskStatus = "unverified"
 	StatusFailed        TaskStatus = "failed"
 	StatusCancelled     TaskStatus = "cancelled"
 )
 
 type InstallTask struct {
-	AppID           string     `json:"appId"`
-	VerifiedAppID   string     `json:"verifiedAppId,omitempty"`
+	// SHA256 covers the download. EntrySHA256 binds the installed executable
+	// to the staged archive without exposing an additional UI field.
+	EntrySHA256   string `json:"-"`
+	Unpacked      bool   `json:"unpacked,omitempty"`
+	AppID         string `json:"appId"`
+	VerifiedAppID string `json:"verifiedAppId,omitempty"`
+	// Observing an entry in a subsequent scan never proves who installed it.
+	DetectedAppID   string     `json:"detectedAppId,omitempty"`
+	DetectedVersion string     `json:"detectedVersion,omitempty"`
 	DisplayName     string     `json:"displayName"`
 	Status          TaskStatus `json:"status"`
 	Channel         string     `json:"channel,omitempty"`
@@ -44,17 +52,24 @@ type InstallTask struct {
 }
 
 type InstallBatchState struct {
-	Running    bool          `json:"running"`
-	StartedAt  string        `json:"startedAt"`
-	FinishedAt string        `json:"finishedAt,omitempty"`
-	Total      int           `json:"total"`
-	Completed  int           `json:"completed"`
-	Succeeded  int           `json:"succeeded"`
-	Failed     int           `json:"failed"`
-	Tasks      []InstallTask `json:"tasks"`
+	// A terminal task can fail before the first write. Only real deployment
+	// attempts need a final inventory reconciliation.
+	ApplyStarted bool          `json:"-"`
+	RefreshError string        `json:"refreshError,omitempty"`
+	Running      bool          `json:"running"`
+	StartedAt    string        `json:"startedAt"`
+	FinishedAt   string        `json:"finishedAt,omitempty"`
+	Total        int           `json:"total"`
+	Completed    int           `json:"completed"`
+	Succeeded    int           `json:"succeeded"`
+	Failed       int           `json:"failed"`
+	Tasks        []InstallTask `json:"tasks"`
 }
 
 type BatchOptions struct {
+	BeforeBatch        func(context.Context) error
+	Reconcile          func() error
+	PeerEntryDigests   map[string]string
 	TargetDirs         map[string]string
 	ExpectedVersions   map[string]string
 	Channels           map[string]string
@@ -70,6 +85,7 @@ type BatchOptions struct {
 type Manager struct {
 	mu           sync.RWMutex
 	state        InstallBatchState
+	requests     []model.AppEntry
 	downloadRoot string
 	targetDirs   map[string]string
 	cancel       context.CancelFunc
@@ -101,6 +117,18 @@ func (m *Manager) GetState() InstallBatchState {
 	return m.snapshot()
 }
 
+// SnapshotForReview binds a finished task to the product it was started
+// for, independent of the selected computer or changes to its shared list.
+// Inputs stay in the native process, outside the serializable task state.
+func (m *Manager) SnapshotForReview() (InstallBatchState, []model.AppEntry) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.state.Running {
+		return m.snapshot(), nil
+	}
+	return m.snapshot(), append([]model.AppEntry(nil), m.requests...)
+}
+
 func (m *Manager) StartBatch(apps []model.AppEntry, portableRoot string, pairedPeer *peer.PairedPeerInfo, token string, onFinished func()) (InstallBatchState, error) {
 	return m.startBatch(apps, portableRoot, pairedPeer, token, BatchOptions{OnFinished: onFinished}, true)
 }
@@ -122,6 +150,7 @@ func (m *Manager) startBatch(apps []model.AppEntry, portableRoot string, pairedP
 	options.TargetDirs = maps.Clone(options.TargetDirs)
 	options.ExpectedVersions = maps.Clone(options.ExpectedVersions)
 	options.Channels = maps.Clone(options.Channels)
+	options.PeerEntryDigests = maps.Clone(options.PeerEntryDigests)
 	options.GitHubPackages = maps.Clone(options.GitHubPackages)
 	options.CatalogPackages = maps.Clone(options.CatalogPackages)
 	options.WingetUpgrades = maps.Clone(options.WingetUpgrades)
@@ -140,25 +169,38 @@ func (m *Manager) startBatch(apps []model.AppEntry, portableRoot string, pairedP
 			Message: "排队等待中", ExpectedVersion: strings.TrimSpace(options.ExpectedVersions[app.AppID]),
 		}
 	}
+	if options.BeforeBatch != nil {
+		tasks[0].Status, tasks[0].Message = StatusVerifying, "正在核对本机软件，尚未下载或安装"
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.state = InstallBatchState{Running: true, StartedAt: model.NowRFC3339(), Total: len(tasks), Tasks: tasks}
-	go m.runBatch(ctx, cancel, append([]model.AppEntry(nil), apps...), portableRoot, pairedPeer, token, options)
+	m.requests = append([]model.AppEntry(nil), apps...)
+	go m.runBatch(ctx, cancel, m.requests, portableRoot, pairedPeer, token, options)
 	return m.snapshot(), nil
 }
 
 func (m *Manager) runBatch(ctx context.Context, cancel context.CancelFunc, apps []model.AppEntry, portableRoot string, pairedPeer *peer.PairedPeerInfo, token string, options BatchOptions) {
 	defer cancel()
+	var initialErr error
+	if options.BeforeBatch != nil && ctx.Err() == nil {
+		initialErr = options.BeforeBatch(ctx)
+	}
 	for i, app := range apps {
 		if ctx.Err() != nil {
 			m.finishTask(i, StatusCancelled, "已停止")
+			continue
+		}
+		if initialErr != nil {
+			m.finishTask(i, StatusFailed, "无法核对本机软件，未开始安装："+initialErr.Error())
 			continue
 		}
 		job := installJob{
 			ctx: ctx, manager: m, index: i, app: app, root: portableRoot, targetDir: options.TargetDirs[app.AppID],
 			version: strings.TrimSpace(options.ExpectedVersions[app.AppID]), token: token, authorize: options.Authorize,
 			githubPackage: options.GitHubPackages[app.AppID], wingetUpgrade: options.WingetUpgrades[app.AppID],
-			catalogPackage: options.CatalogPackages[app.AppID],
+			catalogPackage:  options.CatalogPackages[app.AppID],
+			peerEntryDigest: options.PeerEntryDigests[app.AppID],
 		}
 		job.change(func(task *InstallTask) { job.channel = task.Channel })
 		result := job.checkAuthorization()
@@ -179,6 +221,13 @@ func (m *Manager) runBatch(ctx context.Context, cancel context.CancelFunc, apps 
 				m.finishTask(k, StatusCancelled, "前一项需要重启 Windows，此项尚未开始，重启后请重新选择")
 			}
 			break
+		}
+	}
+	if options.Reconcile != nil && m.GetState().ApplyStarted {
+		if err := options.Reconcile(); err != nil {
+			m.mu.Lock()
+			m.state.RefreshError = err.Error()
+			m.mu.Unlock()
 		}
 	}
 	if options.OnFinished != nil {
@@ -209,7 +258,7 @@ func (m *Manager) Cancel() InstallBatchState {
 
 func terminalStatus(status TaskStatus) bool {
 	switch status {
-	case StatusDone, StatusFailed, StatusCancelled, StatusOpenedBrowser, StatusUnverified:
+	case StatusDone, StatusFailed, StatusCancelled, StatusOpenedBrowser, StatusOpenedStore, StatusUnverified:
 		return true
 	}
 	return false
@@ -227,12 +276,13 @@ func (m *Manager) finishTask(i int, status TaskStatus, message string) {
 		task.Progress = 100
 	case StatusFailed:
 		m.state.Failed++
-	case StatusOpenedBrowser, StatusUnverified:
-		task.Progress = 100
+	case StatusOpenedBrowser, StatusOpenedStore, StatusUnverified, StatusCancelled:
+		task.Progress = 0
 	}
 }
 
 type installJob struct {
+	peerEntryDigest    string
 	catalogPackage     CatalogPackage
 	githubPackage      GitHubPackage
 	wingetUpgrade      bool
@@ -269,7 +319,7 @@ func (j installJob) checkAuthorization() installResult {
 	if err := j.ctx.Err(); err != nil {
 		return failedInstallation(err)
 	}
-	if j.refreshBeforeApply != nil && j.channel != "website" {
+	if j.refreshBeforeApply != nil && j.channel != "website" && j.channel != "microsoft_store" {
 		var prior InstallTask
 		j.change(func(t *InstallTask) {
 			prior = *t
@@ -287,11 +337,28 @@ func (j installJob) checkAuthorization() installResult {
 		})
 	}
 	if j.authorize != nil {
-		if err := j.authorize(j.ctx, j.app); err != nil {
+		err := j.authorize(j.ctx, j.app)
+		if cancelErr := j.ctx.Err(); cancelErr != nil {
+			return failedInstallation(cancelErr)
+		}
+		if err != nil {
 			return installResult{status: StatusUnverified, message: "安装条件已变更，请重新确认：" + err.Error()}
 		}
 	}
 	return installResult{}
+}
+
+// Serialize the last cancellation check with Cancel before dispatching a
+// real installer or committing a directory. Once dispatched, never claim that
+// a third-party installer was rolled back by cancelling this batch.
+func (j installJob) beginApply() error {
+	j.manager.mu.Lock()
+	defer j.manager.mu.Unlock()
+	if err := j.ctx.Err(); err != nil {
+		return err
+	}
+	j.manager.state.ApplyStarted = true
+	return nil
 }
 
 func (j installJob) change(fn func(*InstallTask)) {
@@ -309,7 +376,7 @@ func (j installJob) progress(channel string, status TaskStatus, pct int, message
 func (j installJob) verifyInstallation(result installResult, verify func(context.Context, model.AppEntry, *InstallTask) error) (out installResult) {
 	if finish := result.finishVerification; finish != nil {
 		defer func() {
-			if note := finish(out.status == StatusDone && j.ctx.Err() == nil); note != "" {
+			if note := finish(out.status == StatusDone); note != "" {
 				out.message += "。" + note
 			}
 		}()

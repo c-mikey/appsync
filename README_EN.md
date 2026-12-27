@@ -22,21 +22,23 @@
 
 </div>
 
-<img src="./docs/assets/missing.png" alt="Two of the five missing apps selected for installation in AppSync" width="100%" />
+<img src="./docs/assets/missing.png" alt="Everything and Notepad++ selected from three missing portable apps in AppSync" width="100%" />
 
-*Main branch test on Windows. Two isolated AppSync instances paired over loopback on one computer. Within the test scope, B shared 11 apps and A already had six. Five remain for selection. No installation has started.*
+*Two isolated AppSync instances paired over loopback on one Windows computer. B shared five portable apps from its test folder. A already had two, so the missing list shows the other three. Two are selected. Installation has yet to start.*
 
 ## Choose what to install
 
-**Missing apps (差异清单)** shows only shared apps absent from this computer. An older local version still counts as installed. Filter by installation method and review the source, version and destination. Alternative versions and previews require a separate selection. Website links require manual installation.
+**Missing apps (差异清单)** shows only shared apps absent from this computer. An older local version still counts as installed. Use **可选装** to review the source, version and destination before installation. Alternative versions and previews require a separate selection. **需手动获取** opens a website, release page or Microsoft Store listing. Refresh the local list after finishing there. **暂不可安装** explains missing evidence and discontinued products. Conflicting identities are held back to prevent duplicate installs.
 
 ## Manage installed apps
 
-**Local apps (本机软件)** lists installed software. Open an app to see its original installation channel, any verified AppSync installation record and the available download source. An unknown original channel stays unrecorded.
+AppSync lists installed and portable apps. It skips known Windows inbox tools such as Calculator, Photos and Clock when scanning and comparing devices. Other Microsoft Store apps remain eligible.
 
-<img src="./docs/assets/local.png" alt="Six Windows packaged apps with their icons, publishers and installed versions" width="100%" />
+**Local apps (本机软件)** lists installed software. Open an app to see its original installation channel, any verified AppSync installation record and the available download source. An unknown original channel stays unrecorded. A catalog match only identifies a possible download.
 
-*Both images replay recorded scan and pairing results in the current frontend. A found six Windows apps in the test scope. Their icons come from installed packages or the Start menu. The missing apps received their icons from B.*
+<img src="./docs/assets/local.png" alt="Rufus and SumatraPDF with their icons, publishers and versions in the local app list" width="100%" />
+
+*Both images replay recorded scan and pairing results in the current frontend. The local list shows Rufus and SumatraPDF from A’s test folder with icons extracted from their executables. The missing list received its icons from B.*
 
 - **Updates** come from supported GitHub releases and, on Windows, WinGet or selected vendor installers. Lock a custom version to exclude it from updates. Check for AppSync itself in Settings.
 - **Uninstall** from the app details. Check the version and installation scope on Windows. Each confirmation applies only to the installation you reviewed. Review leftovers after removal. Managed portable apps can be removed from their dedicated folders. Back up important data first.
@@ -47,7 +49,11 @@
 
 Check the files available on [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest) against `SHA256SUMS.txt`. On Windows x64, use the EXE and keep its data folder when upgrading. On macOS, use the arm64 DMG for Apple Silicon or amd64 for Intel. Mac builds are ad hoc signed and have no Apple notarization.
 
-Enable sharing on both devices before pairing on a trusted LAN. Re-enable it after restarting. Internet codes exchange encrypted snapshots through ntfy.sh. Refresh Local apps on both computers, then refresh Missing apps. Exchange a new code for a new internet snapshot.
+In **Local apps**, refresh the list and select **仅看共享清单** to review the apps being shared. Open **配对与共享** in **Missing apps**.
+
+- On a trusted LAN, enable sharing on both devices before pairing. Re-enable it after restarting. **刷新清单** checks both computers. With a one-way connection, ask the other device to enable sharing and request a refresh to establish the return route.
+- Internet codes exchange encrypted snapshots through ntfy.sh. **刷新本机** rescans this device. Exchange a new code for a fresh remote snapshot.
+- Direct file transfer requires a trusted LAN and an eligible self-contained portable directory. For installed software the receiving device needs its own installer. It can download supported packages from a vendor or GitHub, or open a page for manual installation.
 
 After downloading, AppSync checks whether the app has already been installed or updated. If a browser or wizard opens, finish the installation there. If Windows requires a restart, AppSync stops the remaining tasks. After restarting, refresh Local apps and select the remaining apps again.
 
@@ -82,7 +88,7 @@ tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*') &&
 - The receiving computer checks GitHub project identity before offering installation. Unconfirmed repositories lead to a release page for manual review. Windows portable upgrades keep a recovery directory if verification fails or local changes could be lost.
 - In Local apps, select **仅看共享清单** to preview which apps the current scan would share. The filter does not change what you share. Pairing exchanges device names, app names, versions, shareable sources and icons. The relay controls snapshot retention. LAN sharing uses HTTP. Only use trusted networks and peers.
 - Git sync commits the local inventory separately from paired snapshots. Choose a private repository. Portable backups include selected program files only. Back up personal data and app settings separately.
-- Clipboard capture for cloud links defaults to off on new configurations. Existing settings are preserved. Optional AI services receive app metadata for identification.
+- Automatic recording starts paused and clipboard capture for cloud links defaults to off on new configurations. Existing settings are preserved. Optional AI services receive app metadata for identification.
 - Review cleanup items individually. Some uninstall operations cannot be undone.
 
 [Changelog](./CHANGELOG.md) · [Roadmap](./docs/roadmap.md) · [Contributing](./CONTRIBUTING.md)

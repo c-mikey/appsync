@@ -78,13 +78,21 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 			continue
 		}
 		channel := localUpdateChannel(app, runtime.GOOS == "windows")
-		if channel == "" || ctx.Err() != nil {
+		if channel == "" {
 			continue
 		}
 
+		// Work that timed out in the queue must not disappear from the
+		// summary. That used to make a partial scan look fully up to date.
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			mu.Lock()
+			out.CheckedCount++
+			out.Results[app.AppID] = UpdateInfo{AppID: app.AppID, DisplayName: app.DisplayName,
+				CurrentVersion: app.Version, CheckedAt: now, Channel: channel,
+				Failed: true, Message: "更新检查未完成，请稍后重试"}
+			mu.Unlock()
 			continue
 		}
 		wg.Add(1)
@@ -115,7 +123,11 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 				info = checkWingetLatest(appCtx, a, now)
 			}
 			info.Channel = checkedChannel
-			if info.LatestVersion != "" {
+			if appCtx.Err() != nil && info.LatestVersion == "" {
+				info.Failed = true
+				info.Message = "更新检查未完成，请稍后重试"
+			}
+			if info.LatestVersion != "" && !info.Failed {
 				order, known := syncer.CompareAppVersions(info.LatestVersion, info.CurrentVersion)
 				info.HasUpdate = known && order > 0
 				switch {
@@ -124,6 +136,8 @@ func CheckUpdates(ctx context.Context, apps []model.AppEntry, githubToken string
 					info.Message = "无法确认本机和新发布的版本顺序"
 				case info.HasUpdate:
 					info.Message = fmt.Sprintf("发现新版本 %s（当前 %s）", info.LatestVersion, info.CurrentVersion)
+				case order < 0:
+					info.Message = "本机版本高于当前下载来源提供的版本，无需降级"
 				default:
 					info.Message = "已是最新版本"
 				}
@@ -147,7 +161,8 @@ var githubRepoPattern = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
 func localUpdateChannel(app model.AppEntry, windows bool) string {
 	if app.LocationUnavailable || app.CustomLocked || app.UserState == model.StateIgnored ||
 		strings.HasPrefix(strings.ToLower(strings.TrimSpace(app.Source.ResolvedBy)), "ai") ||
-		app.SourceStatus == model.SourceNeedsAI || app.SourceStatus == model.SourceUnresolved {
+		app.SourceStatus == model.SourceNeedsAI || app.SourceStatus == model.SourceUnresolved ||
+		app.Source.Kind == scanner.MetadataWebsiteKind || scanner.SourceReviewRequired(app) {
 		return ""
 	}
 	switch app.InstallKind {
@@ -163,7 +178,7 @@ func localUpdateChannel(app model.AppEntry, windows bool) string {
 	repo := strings.TrimSpace(source.GitHubRepo)
 	if githubRepoPattern.MatchString(repo) && !strings.HasSuffix(repo, "/.") && !strings.HasSuffix(repo, "/..") {
 		switch resolved {
-		case "electron_meta", "app_updater_meta", "registry_url", "builtin_catalog", "known_source", "manual_user":
+		case "electron_meta", "app_updater_meta", "builtin_catalog", "known_source", "manual_user":
 			return "github_release"
 		}
 	}

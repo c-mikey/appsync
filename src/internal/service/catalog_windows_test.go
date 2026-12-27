@@ -2,6 +2,7 @@ package service
 
 import (
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -11,6 +12,68 @@ import (
 	"github.com/appsync-project/appsync/internal/scanner"
 	"github.com/appsync-project/appsync/internal/syncer"
 )
+
+func TestDesktopCatalogRoutesSurviveShareAndReadWithoutPrivateDiscovery(t *testing.T) {
+	s := testService(t)
+	remote := model.MachineManifest{MachineID: "peer", OS: "windows", Apps: []model.AppEntry{
+		{AppID: "gh.pingdotgg.t3code", DisplayName: "T3 Code (Beta) 0.1.18", Version: "0.1.18", Publisher: "T3 Tools",
+			PEProductName: "T3 Code (Beta)", ExeName: "T3 Code (Beta).exe", SignerSubject: "T3 Tools Inc",
+			DiscoverySource: "registry", InstallKind: model.InstallKindInstaller, ActuallyUsed: true,
+			Source: model.SourceInfo{Kind: "github_release", GitHubRepo: "pingdotgg/t3code", ResolvedBy: "electron_meta"}},
+		{AppID: "pythonsoftwarefo.python", DisplayName: "Python 3.15.1 (64-bit)", Version: "3.15.1",
+			ExeName: "python.exe", Publisher: "Python Software Foundation", PEProductName: "Python", ActuallyUsed: true,
+			SignerSubject: "Python Software Foundation", DiscoverySource: "registry", InstallKind: model.InstallKindInstaller},
+		{AppID: "workbuddy", DisplayName: "WorkBuddy 5.12.3", Version: "5.12.3", Publisher: "Tencent Technology (Shenzhen) Company Limited",
+			ExeName: "WorkBuddy.exe", PEProductName: "WorkBuddy", SignerSubject: "Tencent Technology (Shenzhen) Company Limited",
+			DiscoverySource: "registry", InstallKind: model.InstallKindInstaller, ActuallyUsed: true},
+		{AppID: "ima", DisplayName: "ima", Version: "2.7.0.5512", Publisher: "The ima.copilot Authors",
+			ExeName: "ima.copilot.exe", PEProductName: "ima.copilot", SignerSubject: "Tencent Technology (Shenzhen) Company Limited",
+			DiscoverySource: "registry", InstallKind: model.InstallKindInstaller, ActuallyUsed: true},
+		{AppID: "jianying", DisplayName: "剪映专业版", Version: "11.8.0.14778", Publisher: "Shenzhen Lianmeng Technology",
+			ExeName: "JianyingPro.exe", PEProductName: "剪映专业版", SignerSubject: "深圳市脸萌科技有限公司",
+			DiscoverySource: "registry", InstallKind: model.InstallKindInstaller, ActuallyUsed: true},
+	}}
+	for i := range remote.Apps {
+		scanner.ApplyProductCatalog(&remote.Apps[i])
+	}
+	snapshot := syncer.ShareableManifest(syncer.ShareableManifest(remote))
+	diff := s.planComparisonLocked(snapshot)
+	want := map[string]string{"gh.pingdotgg.t3code": "github_release", "pythonsoftwarefo.python": "winget_manifest",
+		"workbuddy": "winget_manifest", "ima": "winget_manifest", "jianying": "winget_manifest"}
+	if len(diff.Items) != len(want) {
+		t.Fatalf("lost apps: %+v", diff)
+	}
+	for _, item := range diff.Items {
+		if !eligibleItem(item) || item.InstallChannel != want[item.AppID] || item.RemoteApp.DiscoverySource != "" {
+			t.Errorf("wrong channel after redaction: %+v %+v", item, item.RemoteApp)
+		}
+	}
+}
+
+func TestT3DesktopRequiresPublisherEntryAndEdition(t *testing.T) {
+	app := model.AppEntry{DisplayName: "T3 Code (Beta) 0.1.18", Version: "0.1.18", Publisher: "T3 Tools",
+		PEProductName: "T3 Code (Beta)", ExeName: "T3 Code (Beta).exe", SignerSubject: "T3 Tools Inc",
+		DiscoverySource: "registry", InstallKind: model.InstallKindInstaller,
+		Source: model.SourceInfo{Kind: "github_release", GitHubRepo: "pingdotgg/t3code", ResolvedBy: "electron_meta"}}
+	if !confirmedGitHubSource(app) || installChannel(app, true) != "github_release" {
+		t.Fatal("desktop release unavailable")
+	}
+	for _, edit := range []func(*model.AppEntry){
+		func(a *model.AppEntry) { a.DisplayName = "T3 Code" },
+		func(a *model.AppEntry) { a.SignerSubject = "" },
+		func(a *model.AppEntry) { a.ExeName = "t3.exe" },
+		func(a *model.AppEntry) { a.PEProductName = "T3 CLI" },
+		func(a *model.AppEntry) { a.Publisher = "Other" },
+		func(a *model.AppEntry) { a.Source.GitHubRepo = "other/t3code" },
+		func(a *model.AppEntry) { a.Source.ResolvedBy = "ai" },
+	} {
+		changed := app
+		edit(&changed)
+		if confirmedGitHubSource(changed) {
+			t.Fatalf("wrong desktop edition: %+v", changed)
+		}
+	}
+}
 
 func TestWindowsVerifiedVersionRequiresExecutableEvidence(t *testing.T) {
 	for _, tt := range []struct {
@@ -45,16 +108,16 @@ func TestCatalogReviewRejectsIdentityAndVersionDrift(t *testing.T) {
 	}
 	p := installer.CatalogPackage{ID: "RARLab.WinRAR", Scope: "machine", Version: "1.3", Architecture: map[string]string{"amd64": "x64", "arm64": "arm64", "386": "x86"}[runtime.GOARCH], Target: target}
 	a := model.AppEntry{Version: "1.3", Source: model.SourceInfo{WingetID: p.ID}}
-	if !verifiedCatalogDeployment(p, m, a, "1.3") {
+	if !verifiedCatalogDeployment(t.Context(), p, m, a, "1.3") {
 		t.Fatal("matching binary and registration rejected")
 	}
 	m.ExeVersion = "1.2"
-	if verifiedCatalogDeployment(p, m, a, "1.3") {
+	if verifiedCatalogDeployment(t.Context(), p, m, a, "1.3") {
 		t.Fatal("registry version confirmed an outdated binary")
 	}
 	m.ExeVersion = "1.3"
 	m.RegKeyPath = strings.Replace(m.RegKeyPath, "HKLM", "HKCU", 1)
-	if verifiedCatalogDeployment(p, m, a, "1.3") {
+	if verifiedCatalogDeployment(t.Context(), p, m, a, "1.3") {
 		t.Fatal("per-user install reported as original machine-wide upgrade")
 	}
 }
@@ -65,8 +128,18 @@ func TestPeerCannotAssignRepositoryToUnrelatedProduct(t *testing.T) {
 	for _, provenance := range []string{"manual_user", "electron_meta", "known_source", "builtin_catalog", "registry_url"} {
 		a.Source.ResolvedBy = provenance
 		diff := s.planComparisonLocked(model.MachineManifest{MachineID: "peer", OS: "windows", Apps: []model.AppEntry{a}})
-		if len(diff.Items) != 1 || diff.Items[0].InstallChannel != "website" {
+		if len(diff.Items) != 1 {
 			t.Fatal(provenance, diff.Items)
+		}
+		row := diff.Items[0]
+		if provenance == "registry_url" {
+			if eligibleItem(row) || row.InstallChannel != "" || row.RemoteApp == nil ||
+				row.RemoteApp.Source.GitHubRepo != "" || row.RemoteApp.Source.Kind != scanner.MetadataWebsiteKind ||
+				!strings.Contains(row.InstallBlockedReason, "未核验") {
+				t.Fatal("registry-only clue became an actionable repository", row)
+			}
+		} else if row.InstallChannel != "website" {
+			t.Fatal(provenance, row)
 		}
 	}
 	a.Source.GitHubRepo = "joeseesun/sip"
@@ -177,5 +250,55 @@ func TestCatalogQQRequiresMatchingNTMetadata(t *testing.T) {
 	a.Version = "9.5.3.28008"
 	if _, ok := scanner.WindowsCatalogProduct(a); ok {
 		t.Fatal("legacy QQ is not QQ NT")
+	}
+}
+
+func TestVendorBuildIsOnlyAcceptedForRegisteredTailscale(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "tailscale-ipn.exe")
+	if err := os.Link(exe, binary); err != nil {
+		data, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binary, data, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const upgradeCode = "{97CFFA70-7F18-4B2D-A038-285B45D0B4D0}"
+	meta := scanner.LocalAppMeta{RawExePath: binary, ExeVersion: "1.104.7-tfb3b9b296-g0651cc45e", InstallKind: model.InstallKindInstaller, BundleUpgradeCode: upgradeCode,
+		RegKeyPath: `HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{AD4872D7-FD95-4DD8-A390-1BE09883198C}`}
+	app := model.AppEntry{DisplayName: "Tailscale", ExeName: "tailscale-ipn.exe", Publisher: "Tailscale Inc.", PEProductName: "Tailscale", SignerSubject: "Tailscale Inc.", InstallKind: model.InstallKindInstaller, Version: "1.104.7"}
+	scanner.ApplyProductCatalog(&app)
+	pkg := installer.CatalogPackage{ID: "Tailscale.Tailscale", Scope: "machine", Version: app.Version, Architecture: map[string]string{"amd64": "x64", "arm64": "arm64", "386": "x86"}[runtime.GOARCH]}
+	if !verifiedCatalogDeployment(t.Context(), pkg, meta, app, app.Version) {
+		t.Fatal("legitimate build rejected")
+	}
+	for _, v := range []string{"1.104.7-preview", "1.104.7-tfb3b9b296-g0651cc45e-preview", "1.104.7-tfoo-gbar", "1.104.6-tfb3b9b296-g0651cc45e", "1.104.7-tfb3b9b296-g0651cc45x"} {
+		other := meta
+		other.ExeVersion = v
+		if verifiedCatalogDeployment(t.Context(), pkg, other, app, app.Version) {
+			t.Errorf("unexpectedly accepted %q", v)
+		}
+	}
+	other := app
+	other.SignerSubject = ""
+	if verifiedCatalogDeployment(t.Context(), pkg, meta, other, app.Version) {
+		t.Error("missing signer accepted")
+	}
+	other = app
+	other.Source.WingetID = "RARLab.WinRAR"
+	different := pkg
+	different.ID = other.Source.WingetID
+	if verifiedCatalogDeployment(t.Context(), different, meta, other, app.Version) {
+		t.Error("build exception leaked to another product")
+	}
+	meta.BundleUpgradeCode = ""
+	if verifiedCatalogDeployment(t.Context(), pkg, meta, app, app.Version) {
+		t.Error("missing bundle identity accepted")
 	}
 }

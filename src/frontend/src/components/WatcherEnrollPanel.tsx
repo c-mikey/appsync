@@ -1,407 +1,255 @@
-import React, { useEffect, useState } from "react";
-import {
-  Activity,
-  CheckCircle2,
-  Download,
-  FilePlus2,
-  FolderPlus,
-  Link2,
-  Loader2,
-  MousePointerClick,
-  PackagePlus,
-  Power,
-  RefreshCw,
-  ShieldCheck,
-  X,
-} from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ChevronDown, FilePlus2, Loader2, RefreshCw, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import type { CapturedEvent, InspectExeResult, WatcherStatus } from "../types";
+import type { AppEntry, CapturedEvent, InspectExeResult, WatcherStatus } from "../types";
+import { readableVersion } from "../workflow";
+import { Sheet } from "./Sheet";
 
 interface Props {
+  isMac: boolean;
   pendingEnrollPath?: string;
   onClearPendingEnroll: () => void;
-  onEnrolled: (msg: string) => void;
+  onEnrolled: (app: AppEntry, known: boolean) => void;
   onNotify: (type: "ok" | "err", text: string) => void;
+  onReviewChange: (open: boolean) => void;
 }
 
+const quiet = "text-xs leading-relaxed text-[var(--ink-secondary)]";
+const secondary = "apple-press rounded-lg bg-[var(--bg-surface-alt)] px-3.5 py-2 text-xs font-medium disabled:opacity-50";
+const primary = "apple-press inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent-fill)] px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-50";
+const labels: Record<CapturedEvent["kind"], string> = {
+  download_detected: "下载文件", portable_extracted: "新增文件夹",
+  registry_installed: "新增安装记录", manual_enrolled: "手动添加", cloud_link_captured: "网盘链接",
+};
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 export function WatcherEnrollPanel({
-  pendingEnrollPath,
-  onClearPendingEnroll,
-  onEnrolled,
-  onNotify,
+  isMac, pendingEnrollPath, onClearPendingEnroll, onEnrolled, onNotify, onReviewChange,
 }: Props) {
   const [status, setStatus] = useState<WatcherStatus | null>(null);
-  const [ctxMenuOn, setCtxMenuOn] = useState(false);
-  const [busyCtx, setBusyCtx] = useState(false);
+  const [statusError, setStatusError] = useState("");
+  const [menu, setMenu] = useState<boolean | null>(null);
+  const [operation, setOperation] = useState<"toggle" | "menu" | "dismiss" | null>(null);
   const [picking, setPicking] = useState(false);
   const [inspecting, setInspecting] = useState<InspectExeResult | null>(null);
-  const [customName, setCustomName] = useState("");
+  const [name, setName] = useState("");
   const [enrolling, setEnrolling] = useState(false);
+  const [failed, setFailed] = useState("");
+  const [removing, setRemoving] = useState<CapturedEvent | null>(null);
+  const revision = useRef(0);
+  const selecting = useRef(false);
+  const busy = !!operation;
+  const reviewing = !!(inspecting || picking || removing);
+  const events = status?.recentEvents || [];
 
-  async function refreshStatus() {
-    try {
-      const [st, cm] = await Promise.all([api.getWatcherStatus(), api.isContextMenuInstalled()]);
-      setStatus(st);
-      setCtxMenuOn(cm);
-    } catch {
-      // ignore
+  async function refresh() {
+    const id = ++revision.current;
+    const [st, cm] = await Promise.allSettled([api.getWatcherStatus(), isMac ? Promise.resolve(false) : api.isContextMenuInstalled()]);
+    if (id !== revision.current) return;
+    if (st.status === "fulfilled") {
+      setStatus(st.value);
+      setStatusError("");
+    } else {
+      setStatusError("暂时无法读取记录，请刷新重试。" + errorText(st.reason));
     }
+    setMenu(cm.status === "fulfilled" ? cm.value : null);
   }
 
   useEffect(() => {
-    void refreshStatus();
-    const timer = setInterval(() => void refreshStatus(), 5000);
-    return () => clearInterval(timer);
-  }, []);
+    onReviewChange(reviewing);
+    return () => onReviewChange(false);
+  }, [reviewing, onReviewChange]);
 
   useEffect(() => {
-    if (!pendingEnrollPath) return;
-    (async () => {
-      try {
-        const res = await api.inspectExePath(pendingEnrollPath);
-        setInspecting(res);
-        setCustomName(res.suggestedName);
-      } catch (e: unknown) {
-        onNotify("err", `读取右键收录文件失败: ${String(e)}`);
-      } finally {
-        onClearPendingEnroll();
-      }
-    })();
-  }, [pendingEnrollPath]);
-
-  async function handleToggleWatcher() {
-    if (!status) return;
-    try {
-      const next = await api.toggleWatcher(!status.running);
-      setStatus(next);
-      onNotify("ok", next.running ? "已开启后台来源自动记账" : "已暂停后台记账");
-    } catch (e: unknown) {
-      onNotify("err", String(e));
+    if (busy || reviewing) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll(first = false) {
+      if (first || !document.hidden) await refresh();
+      if (live) timer = setTimeout(() => void poll(), 8000);
     }
-  }
+    void poll(true);
+    return () => { live = false; ++revision.current; clearTimeout(timer); };
+  }, [busy, reviewing, isMac]);
 
-  async function handleToggleContextMenu() {
-    setBusyCtx(true);
-    try {
-      const installed = await api.toggleContextMenu(!ctxMenuOn);
-      setCtxMenuOn(installed);
-      onNotify(
-        "ok",
-        installed
-          ? "已开启右键菜单：右键程序 .exe 即可一键收录"
-          : "已移除资源管理器右键菜单"
-      );
-    } catch (e: unknown) {
-      onNotify("err", String(e));
-    } finally {
-      setBusyCtx(false);
-    }
-  }
-
-  async function handlePickExe() {
+  async function choose(path?: string) {
+    if (selecting.current) return;
+    selecting.current = true;
     setPicking(true);
     try {
-      const res = await api.pickExeForEnroll();
-      if (res) {
-        setInspecting(res);
-        setCustomName(res.suggestedName);
+      const result = path ? await api.inspectExePath(path) : await api.pickExeForEnroll();
+      if (result) {
+        setInspecting(result);
+        setFailed("");
+        setName(result.suggestedName);
       }
-    } catch (e: unknown) {
-      onNotify("err", String(e));
+    } catch (e) {
+      onNotify("err", errorText(e));
     } finally {
+      if (path) onClearPendingEnroll();
+      selecting.current = false;
       setPicking(false);
     }
   }
 
-  async function handleConfirmEnroll(e: React.FormEvent) {
-    e.preventDefault();
-    if (!inspecting) return;
+  useEffect(() => {
+    if (pendingEnrollPath && !reviewing) void choose(pendingEnrollPath);
+  }, [pendingEnrollPath, reviewing]);
+
+  async function change(task: NonNullable<typeof operation>) {
+    if (operation) return;
+    ++revision.current;
+    setOperation(task);
+    try {
+      if (task === "menu" && menu !== null) {
+        setMenu(await api.toggleContextMenu(!menu));
+      } else if (task === "toggle" && status) {
+        setStatus(await api.toggleWatcher(!status.running));
+      } else if (task === "dismiss" && removing) {
+        setStatus(await api.dismissWatcherEvent(removing.id));
+        setRemoving(null);
+        onNotify("ok", "已删除这条本机记录");
+      }
+    } catch (err) {
+      onNotify("err", errorText(err));
+    } finally {
+      setOperation(null);
+    }
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!inspecting || enrolling || failed || picking) return;
     setEnrolling(true);
     try {
-      await api.confirmManualEnroll(inspecting.rawExePath, customName, "");
-      const name = customName || inspecting.suggestedName;
+      const added = await api.confirmManualEnroll(inspecting.confirmationId, inspecting.alreadyKnown ? "" : name.trim());
       setInspecting(null);
-      setCustomName("");
-      await refreshStatus();
-      onEnrolled(`已将「${name}」收录到本机软件清单`);
-    } catch (err: unknown) {
-      onNotify("err", String(err));
+      onEnrolled(added, inspecting.alreadyKnown);
+    } catch (e) {
+      // A confirmation is single-use, even when the file or its metadata changed.
+      setFailed(errorText(e));
     } finally {
       setEnrolling(false);
     }
   }
 
-  async function handleDismiss(id: string) {
-    try {
-      setStatus(await api.dismissWatcherEvent(id));
-    } catch {
-      // ignore
-    }
-  }
-
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-3 gap-3">
-        <div className="apple-surface flex items-center justify-between rounded-[16px] p-4">
-          <div className="flex items-center gap-3">
-            <div
-              className="flex h-9 w-9 items-center justify-center rounded-[10px]"
-              style={{
-                background: status?.running ? "var(--ok-soft)" : "var(--bg-surface-alt)",
-                color: status?.running ? "var(--ok)" : "var(--ink-muted)",
-              }}
-            >
-              <Activity className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-                后台来源记账
-              </div>
-              <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                {status?.running ? (status.enableCloudLinkClip ? "下载记录与网盘记忆已开启" : "记录下载 · 网盘记忆已关闭") : "已暂停"}
-              </div>
-            </div>
-          </div>
-          <button
-            onClick={handleToggleWatcher}
-            className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold"
-            style={{
-              background: status?.running ? "var(--bg-surface-alt)" : "var(--ok-soft)",
-              color: status?.running ? "var(--ink-secondary)" : "var(--ok)",
-            }}
-          >
-            {status?.running ? "暂停" : "开启"}
-          </button>
+    <div className="space-y-5 pb-6">
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold">手动添加与本机记录</h2>
+          <p className={quiet}>扫描遗漏了软件？选择已安装的{isMac ? "应用（.app）" : "主程序（.exe）"}，请勿选择安装包。</p>
         </div>
-
-        <div className="apple-surface flex items-center justify-between rounded-[16px] p-4">
-          <div className="flex items-center gap-3">
-            <div
-              className="flex h-9 w-9 items-center justify-center rounded-[10px]"
-              style={{
-                background: ctxMenuOn ? "var(--accent-soft)" : "var(--bg-surface-alt)",
-                color: ctxMenuOn ? "var(--accent)" : "var(--ink-muted)",
-              }}
-            >
-              <MousePointerClick className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-                右键菜单收录
-              </div>
-              <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                {ctxMenuOn ? "右键 .exe 一键收录" : "免管理员权限开启"}
-              </div>
-            </div>
-          </div>
-          <button
-            onClick={handleToggleContextMenu}
-            disabled={busyCtx}
-            className="apple-press rounded-full px-3 py-1 text-[11px] font-semibold"
-            style={{
-              background: ctxMenuOn ? "var(--bg-surface-alt)" : "var(--accent-soft)",
-              color: ctxMenuOn ? "var(--ink-secondary)" : "var(--accent)",
-            }}
-          >
-            {ctxMenuOn ? "关闭" : "开启"}
-          </button>
-        </div>
-
-        <button
-          onClick={handlePickExe}
-          disabled={picking}
-          className="apple-surface apple-press flex items-center justify-between rounded-[16px] p-4 text-left"
-        >
-          <div className="flex items-center gap-3">
-            <div
-              className="flex h-9 w-9 items-center justify-center rounded-[10px]"
-              style={{ background: "var(--accent)", color: "#fff" }}
-            >
-              {picking ? <Loader2 className="h-4 w-4 animate-spin" /> : <FilePlus2 className="h-4 w-4" />}
-            </div>
-            <div>
-              <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-                手动收录软件
-              </div>
-              <div className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                选中 .exe 自动认领身世
-              </div>
-            </div>
-          </div>
+        <button className={primary} disabled={picking} onClick={() => void choose()}>
+          {picking ? <Loader2 className="animate-spin" size={15}/> : <FilePlus2 size={15}/>}
+          {picking ? "正在读取…" : isMac ? "选择应用…" : "选择主程序…"}
         </button>
       </div>
-
-      {/* Apple Inset Grouped Timeline */}
-      <div>
-        <div className="mb-2 flex items-center justify-between px-1">
-          <span className="text-[11px] font-semibold" style={{ color: "var(--ink-muted)" }}>
-            最近自动记录的下载、网盘提取码与新装事件（{status?.totalCaptured ?? 0}）
+      <div className="apple-surface divide-y divide-[var(--border-hairline)] rounded-[15px] px-4">
+        <label className="flex items-center justify-between gap-6 py-3">
+          <span>
+            <span className="block text-[13px] font-medium">自动记录{isMac ? "下载" : "下载和安装活动"}</span>
+            <span className={quiet}>
+              {statusError ? "状态未知。" : !status ? "正在读取状态…" : status.running ?
+                (status.enableCloudLinkClip ? "已开启，也会记录复制的网盘链接和提取码。" : "已开启，不读取剪贴板。") :
+                "已暂停，仍可手动添加软件。"}
+              只保留最近 200 条记录，仅在本机可见。
+            </span>
           </span>
-          <button
-            onClick={() => void refreshStatus()}
-            className="inline-flex items-center gap-1 text-[11px] font-medium"
-            style={{ color: "var(--accent)" }}
-          >
-            <RefreshCw className="h-3 w-3" /> 刷新
+          <input type="checkbox" className="settings-switch shrink-0" role="switch" aria-label="自动记录本机活动"
+            checked={!!status?.running} disabled={!status || !!statusError || busy} onChange={() => void change("toggle")}/>
+        </label>
+        {!isMac && <label className="flex items-center justify-between gap-6 py-3">
+          <span>
+            <span className="block text-[13px] font-medium">在资源管理器右键菜单中显示</span>
+            <span className={quiet}>{menu === null && status ? "暂时无法读取右键菜单状态，请刷新重试。" : "右键单击 .exe 文件，即可在 AppSync 核对并添加。"}</span>
+          </span>
+          <input type="checkbox" className="settings-switch shrink-0" role="switch" aria-label="在资源管理器右键菜单中显示"
+            checked={!!menu} disabled={menu === null || busy} onChange={() => void change("menu")}/>
+        </label>}
+      </div>
+      <section aria-label="最近记录">
+        <div className="mb-1.5 flex items-center justify-between">
+          <h3 className="text-[13px] font-semibold">最近记录{events.length > 0 && " · " + events.length}</h3>
+          <button onClick={() => void refresh()} disabled={busy} className="inline-flex min-h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-[var(--accent)]">
+            <RefreshCw size={13}/>刷新记录
           </button>
         </div>
-
-        <div className="apple-surface overflow-hidden rounded-[16px]">
-          {(status?.recentEvents || []).map((ev, idx) => (
-            <EventRow key={ev.id} ev={ev} isLast={idx === (status?.recentEvents.length ?? 0) - 1} onDismiss={handleDismiss} />
-          ))}
-          {(!status || status.recentEvents.length === 0) && (
-            <div className="px-6 py-14 text-center">
-              <div className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
-                正在静默守候新下载与新装软件
-              </div>
-              <p className="mx-auto mt-1 max-w-md text-xs" style={{ color: "var(--ink-muted)" }}>
-                开启记账后可在这里查看捕获的下载记录。网盘链接记忆需在设置中单独开启。
-              </p>
-            </div>
-          )}
+        {(statusError || status?.storageError) && <p role="alert" className="mb-3 break-words text-xs text-[var(--danger)]">{statusError || status?.storageError}</p>}
+        <div className="apple-surface divide-y divide-[var(--border-hairline)] rounded-[15px] px-4">
+          {events.map(ev => <RecordRow key={ev.id} record={ev} remove={() => setRemoving(ev)}/>)}
+          {!events.length && !statusError && <div className="py-9 text-center">
+            <p className="text-[13px] font-medium">{!status ? "正在读取…" : status.running ? "暂无记录" : "自动记录已暂停"}</p>
+            <p className={quiet}>{status?.running ? "新记录会出现在这里。下载文件本身不能证明软件已安装。" :
+              "本机软件清单和两台电脑的差异对比仍可正常使用。"}</p>
+          </div>}
         </div>
-      </div>
+      </section>
+      {inspecting && <Sheet label="添加本机软件" width={468} onClose={() => setInspecting(null)} busy={enrolling || picking}>
+        <form onSubmit={submit} className="apple-glass animate-quicklook max-h-[88vh] overflow-auto rounded-[20px] p-5">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <h2 className="text-base font-semibold">{inspecting.alreadyKnown ? "已在本机软件中" : "添加到本机软件"}</h2>
+            <button type="button" aria-label="取消添加" disabled={enrolling || picking} onClick={() => setInspecting(null)}
+              className="rounded-full bg-[var(--bg-surface-alt)] p-1.5 text-[var(--ink-secondary)]"><X size={16}/></button>
+          </div>
+          {inspecting.alreadyKnown ? <p className={quiet}>已找到相同位置的程序，将打开现有详情，不会重复添加。</p> :
+            <label className="mb-3 block text-xs text-[var(--ink-secondary)]">软件名称
+              <input value={name} maxLength={100} placeholder={inspecting.suggestedName}
+                disabled={enrolling || !!failed} onChange={e => setName(e.target.value)}
+                className="mt-1.5 w-full rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 text-sm text-[var(--ink-primary)]"/>
+            </label>}
+          <div className="mt-3 space-y-1.5 rounded-[12px] bg-[var(--bg-surface-alt)] p-3 text-xs leading-relaxed">
+            <p className="break-words font-medium">{inspecting.suggestedName} · {readableVersion(inspecting.version)}</p>
+            {inspecting.publisher && <p className="break-words">发布者信息　{inspecting.publisher}</p>}
+            <p className="select-text break-all text-[var(--ink-secondary)]">{inspecting.displayPath}</p>
+          </div>
+          {!inspecting.alreadyKnown && <p className={"mt-2 " + quiet}>只添加到清单，不运行或移动文件。下载来源可在详情中核对。</p>}
+          {failed && <p role="alert" className="mt-3 break-words text-xs leading-relaxed text-[var(--danger)]">{failed}</p>}
+          <div className="mt-5 flex justify-end gap-2">
+            <button type="button" disabled={enrolling || picking} className={secondary} onClick={() => setInspecting(null)}>取消</button>
+            {failed ? <button type="button" disabled={picking} className={primary} onClick={() => void choose()}>重新选择…</button> :
+              <button type="submit" disabled={enrolling} className={primary}>
+                {enrolling && <Loader2 size={14} className="animate-spin"/>}
+                {enrolling ? "正在核对清单…" : inspecting.alreadyKnown ? "查看详情" : "确认添加"}
+              </button>}
+          </div>
+        </form>
+      </Sheet>}
 
-      {inspecting && (
-        <div
-          onClick={() => setInspecting(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[4px]"
-        >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={handleConfirmEnroll}
-            className="apple-glass animate-quicklook w-full max-w-md rounded-[22px] p-5"
-          >
-            <div className="mb-3 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-                <PackagePlus className="h-4 w-4" style={{ color: "var(--accent)" }} />
-                收录到本机软件清单
-              </div>
-              <button
-                type="button"
-                onClick={() => setInspecting(null)}
-                className="rounded-full p-1"
-                style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="space-y-3 text-xs">
-              <div>
-                <label className="mb-1 block text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                  软件名称
-                </label>
-                <input
-                  value={customName}
-                  onChange={(e) => setCustomName(e.target.value)}
-                  className="w-full rounded-[11px] border px-3 py-2 text-sm outline-none"
-                  style={{
-                    background: "var(--bg-surface)",
-                    borderColor: "var(--border-hairline)",
-                    color: "var(--ink-primary)",
-                  }}
-                />
-              </div>
-              <div className="space-y-1.5 rounded-[13px] p-3" style={{ background: "var(--bg-surface-alt)" }}>
-                <div className="truncate font-mono text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                  {inspecting.displayPath}
-                </div>
-                <div style={{ color: "var(--ink-primary)" }}>
-                  {inspecting.source.githubRepo
-                    ? `GitHub · ${inspecting.source.githubRepo}`
-                    : inspecting.source.downloadPageUrl ||
-                      inspecting.source.homepageUrl ||
-                      "收录后可交由 AI 后台认领来源（无需手贴网址）"}
-                </div>
-              </div>
-            </div>
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setInspecting(null)}
-                className="apple-press rounded-full px-4 py-1.5 text-xs font-medium"
-                style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={enrolling}
-                className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white"
-                style={{ background: "var(--accent)" }}
-              >
-                {enrolling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-                确认收录
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      {removing && <Sheet label="删除本机记录" width={410} onClose={() => setRemoving(null)} busy={busy}>
+        <section className="apple-glass max-h-[85vh] overflow-auto rounded-[20px] p-5">
+          <h3 className="break-all text-base font-semibold">删除「{removing.appName || removing.fileName || "此项目"}」的记录？</h3>
+          <p className={"mt-2 " + quiet}>这条记录将从本机历史中永久移除。已下载的文件和软件清单不受影响。</p>
+          <div className="mt-5 flex justify-end gap-2">
+            <button disabled={busy} className={secondary} onClick={() => setRemoving(null)}>取消</button>
+            <button disabled={busy} className="apple-press rounded-lg bg-[var(--danger)] px-3.5 py-2 text-xs font-semibold text-white" onClick={() => void change("dismiss")}>删除记录</button>
+          </div>
+        </section>
+      </Sheet>}
     </div>
   );
 }
 
-function EventRow({
-  ev,
-  isLast,
-  onDismiss,
-}: {
-  ev: CapturedEvent;
-  isLast: boolean;
-  onDismiss: (id: string) => void;
-}) {
-  const meta: Record<CapturedEvent["kind"], [string, string, React.ReactNode]> = {
-    download_detected: ["var(--accent)", "新下载", <Download key="d" className="h-3.5 w-3.5" />],
-    portable_extracted: ["var(--ok)", "发现已解压程序", <FolderPlus key="p" className="h-3.5 w-3.5" />],
-    registry_installed: ["var(--accent)", "新装软件", <CheckCircle2 key="r" className="h-3.5 w-3.5" />],
-    manual_enrolled: ["var(--ink-primary)", "手动收录", <PackagePlus key="m" className="h-3.5 w-3.5" />],
-    cloud_link_captured: ["var(--warn)", "网盘分享", <Link2 key="c" className="h-3.5 w-3.5" />],
-  };
-  const [color, label, icon] = meta[ev.kind] || meta.download_detected;
-
-  return (
-    <div
-      className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
-      style={{ borderBottom: isLast ? "none" : "1px solid var(--border-hairline)" }}
-    >
-      <div className="flex min-w-0 items-center gap-3">
-        <div
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px]"
-          style={{ background: "var(--bg-surface-alt)", color }}
-        >
-          {icon}
-        </div>
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold" style={{ color: "var(--ink-primary)" }}>
-              {ev.appName}
-            </span>
-            <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-              {label} · {ev.timestamp.slice(11, 19)}
-            </span>
-            {ev.shareCode && (
-              <span
-                className="rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold"
-                style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
-              >
-                提取码 {ev.shareCode}
-              </span>
-            )}
-          </div>
-          <div className="mt-0.5 truncate font-mono text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-            {ev.sourceUrl || ev.displayPath || ev.fileName || "已记录本地事件"}
-          </div>
-        </div>
+function RecordRow({ record, remove }: {record: CapturedEvent; remove: () => void}) {
+  const stamp = new Date(record.timestamp);
+  const title = record.appName || record.fileName || labels[record.kind] || "本机活动";
+  const date = Number.isFinite(stamp.valueOf()) ? stamp.toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" }) : "";
+  return <div className="flex items-start justify-between gap-3 py-3">
+    <div className="min-w-0 flex-1 text-xs">
+      <div className="flex items-baseline gap-3">
+        <span className="truncate text-[13px] font-medium" title={title}>{title}</span>
+        <span className="shrink-0 text-[var(--ink-secondary)]">{labels[record.kind] || "本机活动"}　{date}</span>
       </div>
-      <button
-        title="删除本地记录" aria-label="删除本地记录"
-        onClick={() => onDismiss(ev.id)}
-        className="rounded-full p-1 transition hover:opacity-80"
-        style={{ color: "var(--ink-muted)" }}
-      >
-        <X className="h-3.5 w-3.5" />
-      </button>
+      {record.displayPath && <p className="mt-1 select-text truncate text-[var(--ink-secondary)]" title={record.displayPath}>{record.displayPath}</p>}
+      {(record.sourceUrl || record.shareCode) && <details className="mt-0.5">
+        <summary className="inline-flex min-h-7 cursor-pointer list-none items-center gap-1 text-[var(--accent)]">
+          {record.sourceDomain || "下载地址"} · 查看链接{record.shareCode && "和提取码"}<ChevronDown size={12}/>
+        </summary>
+        <p className="select-text break-all leading-relaxed">{record.sourceUrl}</p>
+        {record.shareCode && <p className="select-text leading-relaxed">提取码　{record.shareCode}</p>}
+      </details>}
     </div>
-  );
+    <button title="删除本机记录" aria-label={"删除记录 " + title} onClick={remove}
+      className="apple-press shrink-0 rounded-lg p-2 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"><Trash2 size={15}/></button>
+  </div>;
 }

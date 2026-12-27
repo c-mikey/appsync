@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,7 +24,7 @@ var assets embed.FS
 //go:embed build/trayicon.png
 var trayIconPNG []byte
 
-func main() {
+func runApp() {
 	dataDir := resolveLocalDataDir()
 	enroll := enrollmentRequest(os.Args)
 	releaseLock, ok := acquireSingleInstance(dataDir)
@@ -36,7 +37,6 @@ func main() {
 		return
 	}
 	defer releaseLock()
-	selfupdate.CleanupOldBinary()
 	var windowsOptions application.WindowsOptions
 	if runtime.GOOS == "windows" {
 		if exe, err := os.Executable(); err == nil {
@@ -49,6 +49,7 @@ func main() {
 		log.Fatalf("初始化本地配置目录失败: %v", err)
 	}
 	appSvc := service.NewAppService(store)
+	go service.PrepareInitialInventory(appSvc)
 
 	startMinimized := false
 	for i := 1; i < len(os.Args); i++ {
@@ -107,6 +108,14 @@ func main() {
 		URL: "/",
 	}
 	mainWindow := app.Window.NewWithOptions(winOpts)
+	// WebView initialization alone does not prove that the React application
+	// mounted. Either signal may arrive first, including a hidden tray launch.
+	markRuntime, markUI := startupSignals(func() {
+		selfupdate.MarkRestartReady()
+		selfupdate.CleanupOldBinary()
+	})
+	mainWindow.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) { markRuntime() })
+	service.RegisterWindowReadyHandler(appSvc, markUI)
 
 	var realQuit atomic.Bool
 	// 原生系统托盘（使用定制 AppSync 专属高清图标，适配浅/深色任务栏与悬停提示）
@@ -114,7 +123,7 @@ func main() {
 	tray.SetIcon(trayIconPNG)
 	tray.SetDarkModeIcon(trayIconPNG)
 	tray.SetLabel("AppSync")
-	tray.SetTooltip("AppSync · 后台同步运行中（点击打开主界面）")
+	tray.SetTooltip("AppSync · 点击打开主界面")
 
 	service.RegisterQuitHandler(appSvc, func() {
 		realQuit.Store(true)
@@ -153,10 +162,10 @@ func main() {
 		mainWindow.Show()
 		mainWindow.Focus()
 	})
-	trayMenu.Add("后台立即扫描本机软件").OnClick(func(ctx *application.Context) {
-		go func() {
-			_, _ = appSvc.ScanLocalApps()
-		}()
+	trayMenu.Add("刷新本机软件列表").OnClick(func(ctx *application.Context) {
+		// Route through the same in-flight scan and reconciliation as the list
+		// button, including while the window is hidden in the tray.
+		app.Event.Emit("appsync:refresh-inventory")
 	})
 	trayMenu.AddSeparator()
 	trayMenu.Add("退出 AppSync").OnClick(func(ctx *application.Context) {
@@ -170,11 +179,28 @@ func main() {
 	}
 }
 
-// A locked .old after CleanupOldBinary indicates that the outgoing process
-// may still own its WebView2 profile. Reusing that profile can leave the new
-// window blank. Keep the actual AppSync store and pairing data in place.
+func startupSignals(ready func()) (func(), func()) {
+	var runtimeReady, mounted atomic.Bool
+	once := sync.OnceFunc(ready)
+	return func() {
+			runtimeReady.Store(true)
+			if mounted.Load() {
+				once()
+			}
+		},
+		func() {
+			mounted.Store(true)
+			if runtimeReady.Load() {
+				once()
+			}
+		}
+}
+
+// Legacy launches may still have an outgoing process owning the WebView2
+// profile. A validated update handoff waits for it and deliberately keeps
+// the previous binary until the new user interface is ready.
 func updateWebviewPath(exe, dataDir, version string) string {
-	if _, err := os.Lstat(exe + ".old"); !os.IsNotExist(err) {
+	if _, err := os.Lstat(exe + ".old"); !os.IsNotExist(err) && !selfupdate.IsRestartLaunch() {
 		return filepath.Join(dataDir, "update-webview", version)
 	}
 	// New portable installs keep WebView2 state beside the config. Existing

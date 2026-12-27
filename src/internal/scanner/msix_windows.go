@@ -65,7 +65,13 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$startApps = @(Get-StartApps | Where-Object { $_.AppID -like '*!*' })
+$inbox = @{}
+foreach ($family in ('` + windowsInboxFamilies + `'.Trim() -split '\s+')) {
+  $inbox[$family] = $true
+}
+$startApps = @(Get-StartApps | Where-Object {
+  $_.AppID -like '*!*' -and !$inbox.ContainsKey(($_.AppID -split '!', 2)[0])
+})
 $launchableFamilies = @{}
 foreach ($app in $startApps) {
   $launchableFamilies[($app.AppID -split '!', 2)[0]] = $true
@@ -129,10 +135,7 @@ $packages = @(
 	return inventory.launchablePackages(windowsDir, userAssistRuns), nil
 }
 
-var (
-	msixFamilyPattern = regexp.MustCompile(`^[a-z0-9.-]{3,50}_[a-z0-9]{13}$`)
-	msixAppKeyPattern = regexp.MustCompile(`^[a-z0-9._-]{1,64}$`)
-)
+var msixAppKeyPattern = regexp.MustCompile(`^[a-z0-9._-]{1,64}$`)
 
 func parseMSIXAppID(appID string) (family, appKey string) {
 	family, appKey, ok := strings.Cut(strings.ToLower(strings.TrimSpace(appID)), "!")
@@ -170,7 +173,7 @@ func (inventory msixInventory) launchablePackages(windowsDir string, userAssistR
 			Name:           name,
 			StartID:        startID,
 			Version:        pkg.Version,
-			Publisher:      firstNonEmpty(msixDisplayText(pkg.PublisherDisplayName), extractSignerCN(pkg.Publisher)),
+			Publisher:      firstNonEmpty(msixDisplayText(pkg.PublisherDisplayName), SignerCommonName(pkg.Publisher)),
 			Family:         pkg.Family,
 			SignatureKind:  pkg.SignatureKind,
 			UserAssistRuns: runs,
@@ -188,12 +191,7 @@ func (pkg msixPackageRecord) isUserApp(family, windowsDir string) bool {
 	if rel, err := filepath.Rel(windowsDir, pkg.InstallLocation); err == nil && filepath.IsLocal(rel) {
 		return false
 	}
-	switch family {
-	case "microsoft.windowsstore_8wekyb3d8bbwe", "microsoft.storepurchaseapp_8wekyb3d8bbwe",
-		"microsoft.desktopappinstaller_8wekyb3d8bbwe", "microsoft.sechealthui_8wekyb3d8bbwe":
-		return false
-	}
-	return true
+	return !IsWindowsInboxFamily(family)
 }
 
 func packageStartNameAndRuns(pkg msixPackageRecord, apps []msixStartApp, userAssistRuns map[string]int) (string, string, int) {

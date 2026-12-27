@@ -46,6 +46,10 @@ type GitHubPackage struct {
 
 type taggedReleaseLookup func(context.Context, string, string, string) (*netutil.GitHubRelease, error)
 
+// ErrGitHubVersionMissing is returned only when *every* exact tag was
+// absent. A failed integrity check or a missing preview is a different error.
+var ErrGitHubVersionMissing = errors.New("GitHub 未找到所选版本")
+
 // ErrNoCompatibleAsset means the confirmed release has no appropriate package for the requested installation.
 var ErrNoCompatibleAsset = errors.New("所选发布没有兼容安装包")
 
@@ -59,6 +63,9 @@ func preflightGitHubPackage(ctx context.Context, app model.AppEntry, version, to
 		return GitHubPackage{}, errors.New("GitHub 来源尚未确认或已被锁定")
 	}
 	repo := strings.TrimSpace(app.Source.GitHubRepo)
+	if runtime.GOOS == "windows" && strings.EqualFold(repo, "pingdotgg/t3code") && !scanner.IsT3CodeWindowsBeta(app) {
+		return GitHubPackage{}, errors.New("无法核实 T3 Code 桌面版的发布者或版本系列，请在发布页核对")
+	}
 	tags := githubTagCandidates(version)
 	if strings.EqualFold(repo, "git-for-windows/git") {
 		tags = gitWindowsTags(version)
@@ -93,7 +100,7 @@ func preflightGitHubPackage(ctx context.Context, app model.AppEntry, version, to
 		}
 		return confirmedGitHubPackage(ctx, repo, release, asset)
 	}
-	return GitHubPackage{}, fmt.Errorf("无法在 GitHub 找到所选版本 %s，请刷新后重新确认", version)
+	return GitHubPackage{}, fmt.Errorf("%w %s，请查看发布页", ErrGitHubVersionMissing, version)
 }
 
 var capwiseReleaseVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)

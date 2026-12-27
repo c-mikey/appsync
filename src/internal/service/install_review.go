@@ -57,11 +57,16 @@ type installPlan struct {
 	packages          map[string]installer.GitHubPackage
 	catalog           map[string]installer.CatalogPackage
 	channels          map[string]string
+	peerDigests       map[string]string
+	vaultRepo         string
 	versions          map[string]string
 	updateMeta        scanner.LocalAppMeta
 }
 
-func (s *AppService) PrepareInstall(machine string, ids []string, root string) (*InstallReview, error) {
+func (s *AppService) PrepareInstall(request context.Context, machine string, ids []string, root string) (*InstallReview, error) {
+	if err := request.Err(); err != nil {
+		return nil, err
+	}
 	if len(ids) == 0 || (machine == "" && len(ids) != 1) {
 		return nil, errors.New("请先选择软件")
 	}
@@ -80,7 +85,7 @@ func (s *AppService) PrepareInstall(machine string, ids []string, root string) (
 		id: rand.Text(), machine: machine, root: root,
 		items: map[string]model.DiffItem{}, packages: map[string]installer.GitHubPackage{},
 		catalog:  map[string]installer.CatalogPackage{},
-		channels: map[string]string{}, versions: map[string]string{},
+		channels: map[string]string{}, versions: map[string]string{}, peerDigests: map[string]string{}, vaultRepo: cfg.SyncRepoURL,
 	}
 	review := &InstallReview{ID: plan.id, Root: root, Roots: roots}
 	s.mu.Lock()
@@ -110,6 +115,10 @@ func (s *AppService) PrepareInstall(machine string, ids []string, root string) (
 			s.mu.Unlock()
 			return nil, errors.New("清单已改变，请返回列表重新选择")
 		}
+		if len(ids) > 1 && (item.InstallChannel == "website" || item.InstallChannel == "microsoft_store") {
+			s.mu.Unlock()
+			return nil, errors.New("需要手动获取的软件请单独打开，不能批量安装")
+		}
 		if _, exists := plan.items[id]; exists {
 			continue
 		}
@@ -132,36 +141,75 @@ func (s *AppService) PrepareInstall(machine string, ids []string, root string) (
 		}
 		review.Items = append(review.Items, row)
 	}
+	if err := request.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
 	s.pendingInstall = plan
 	s.mu.Unlock()
 	token := s.store.DecryptGitHubToken(cfg)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	var paired *peer.PairedPeerInfo
+	if s.peerMgr != nil && machine != "" {
+		if info, ok := s.peerMgr.GetPairedPeer(machine); ok && info.MachineID == machine {
+			paired = &info
+		}
+	}
+	ctx, cancel := context.WithTimeout(request, 60*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	packages := make([]installer.GitHubPackage, len(review.Items))
 	catalog := make([]installer.CatalogPackage, len(review.Items))
 	for i := range review.Items {
-		slots <- struct{}{}
+		if review.Items[i].Reason != "" {
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			review.Items[i].Reason = "安装包核对超时，请稍后重新核对"
+			continue
+		}
 		wg.Go(func() {
 			defer func() { <-slots }()
 			row := &review.Items[i]
 			item := plan.items[row.AppID]
-			if row.Reason != "" {
+			if ctx.Err() != nil {
+				row.Reason = "安装包核对超时，请稍后重新核对"
 				return
 			}
 			if row.Channel == "winget_manifest" {
 				catalog[i] = prepareCatalog(ctx, row, item, plan.updateMeta)
 			} else {
 				packages[i] = preparePackage(ctx, row, item, root, token)
+				if row.Reason == "" && row.Channel == "lan_peer" {
+					digest, e := installer.PreflightPeerEntry(ctx, *item.RemoteApp, paired)
+					if e != nil {
+						row.Reason = e.Error()
+					} else {
+						row.Digest = digest
+						row.File = item.RemoteApp.ExeName
+					}
+				}
+				if row.Reason == "" && row.Channel == "private_vault" {
+					preparePrivateVault(row, *item.RemoteApp, cfg.SyncRepoURL, token)
+				}
+			}
+			if ctx.Err() != nil && row.Reason != "" {
+				row.Reason = "安装包核对超时，请稍后重新核对"
 			}
 		})
 	}
 	wg.Wait()
+	markConflictingPortableTargets(review.Items)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingInstall != plan {
 		return nil, errors.New("请使用最近一次核对的安装信息")
+	}
+	if err := request.Err(); err != nil {
+		s.pendingInstall = nil
+		return nil, err
 	}
 	for i, row := range review.Items {
 		if row.Reason != "" {
@@ -170,6 +218,9 @@ func (s *AppService) PrepareInstall(machine string, ids []string, root string) (
 		}
 		plan.channels[row.AppID] = row.Channel
 		plan.versions[row.AppID] = row.Version
+		if row.Channel == "lan_peer" {
+			plan.peerDigests[row.AppID] = row.Digest
+		}
 		if row.Channel == "github_release" {
 			plan.packages[row.AppID] = packages[i]
 		}
@@ -232,6 +283,7 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 			row.Reason = "该项目未确认可用的发布来源"
 			return
 		}
+		row.ManualURL = "https://github.com/" + row.Source + "/releases"
 		release, err := netutil.ResolveGitHubLatestRelease(ctx, row.Source, token)
 		if err != nil || release == nil || release.Prerelease || release.Draft || !versionMatches(release.TagName, release.TagName) {
 			row.Reason = "无法确认 GitHub 最新正式版"
@@ -246,8 +298,11 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 			row.Reason = "无法在本机核实软件与仓库的对应关系，请查看发布页"
 			return
 		}
+		if gitHubRepoPattern.MatchString(row.Source) && !strings.Contains(row.Source, "..") {
+			row.ManualURL = "https://github.com/" + row.Source + "/releases"
+		}
 		var err error
-		pkg, err = installer.PreflightGitHubPackage(ctx, app, row.Version, token, row.Target != "")
+		pkg, err = reviewGitHubPackage(ctx, row, item, token, installer.PreflightGitHubPackage, netutil.ResolveGitHubLatestRelease)
 		if err != nil {
 			row.Reason = err.Error()
 			// Only a genuinely absent architecture may offer an alternate
@@ -261,6 +316,10 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 			}
 			return
 		}
+		if item.InstallChannel == "github_latest" && (pkg.Prerelease || pkg.Version != row.Version) {
+			row.Reason = "发布内容已变更，无法确认最新正式版，请重新核对"
+			return
+		}
 		row.Prerelease = pkg.Prerelease
 		row.File, row.Tag, row.Digest, row.Kind = pkg.Name, pkg.Version, pkg.Digest, pkg.Kind
 		if runtime.GOOS == "windows" && row.Kind == "portable" && item.LocalApp != nil && row.Target == "" {
@@ -272,11 +331,8 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 			row.Reason = "无法核实 WinGet 包名与软件的对应关系，请核对产品网站"
 			return
 		}
-		for _, raw := range []string{app.Source.DownloadPageURL, app.Source.HomepageURL} {
-			if sourceURL(raw) && strings.HasPrefix(raw, "https://") && !scanner.IsMachineUpdaterURL(raw) {
-				row.ManualURL = raw
-				break
-			}
+		if page := installer.ManualDownloadPage(app.Source); strings.HasPrefix(page, "https://") {
+			row.ManualURL = page
 		}
 		if row.Target != "" {
 			row.Reason = "WinGet 无法覆盖原便携目录"
@@ -287,6 +343,13 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 		} else {
 			row.Version = resolved
 		}
+	case "microsoft_store":
+		if runtime.GOOS != "windows" || item.LocalApp != nil || scanner.StoreListingURI(app) == "" {
+			row.Reason = "无法核对 Microsoft Store 应用标识"
+			return
+		}
+		row.Source = "Microsoft Store · " + app.Source.MSIXFamily
+		return
 	case "website":
 		row.Source = installer.ManualDownloadPage(app.Source)
 		if row.Source == "" {
@@ -306,8 +369,10 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 	if runtime.GOOS == "windows" && row.Kind == "portable" && row.Target == "" && row.Reason == "" {
 		row.ChooseRoot = true
 		row.Target = installer.PortableInstallDirectory(root, app.DisplayName)
-		if !filepath.IsAbs(row.Target) {
-			row.Reason = "请在设置中填写完整的便携软件目录"
+		if e := installer.ValidatePortableRoot(root); e != nil {
+			row.Reason = e.Error()
+		} else if !strings.EqualFold(filepath.Ext(app.ExeName), ".exe") || filepath.Base(app.ExeName) != app.ExeName {
+			row.Reason = "清单中没有可核实的主程序名称，请在对方刷新后重试"
 		} else if _, err := os.Lstat(row.Target); !os.IsNotExist(err) {
 			row.Reason = "目标已存在或无法访问。请更换目录，避免覆盖原文件"
 		}

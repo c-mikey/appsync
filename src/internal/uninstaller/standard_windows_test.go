@@ -19,6 +19,34 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+func TestUnavailablePlansDoNotAuthorizeSuiteOrMissingTargets(t *testing.T) {
+	meta := scanner.LocalAppMeta{
+		AppID: "word", DisplayName: "Word", SuiteName: "Microsoft 365 - zh-cn",
+		InstallKind: model.InstallKindInstaller, ExeVersion: "16.0.123.4",
+		RegKeyPath: `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\AppSyncFixture`, UninstallString: "uninstall.exe",
+	}
+	plan := BuildPlan(meta)
+	if plan.RecommendedFlow != "unavailable" || plan.HasUninstaller || plan.UninstallCmd != "" || plan.CanOpenInstalledApps ||
+		!strings.Contains(plan.UnavailableReason, meta.SuiteName) || CanScanLeftovers(meta) || plan.Version != meta.ExeVersion {
+		t.Fatalf("unsafe suite plan: %+v", plan)
+	}
+	plain := meta
+	plain.SuiteName, plain.UninstallString = "", ""
+	if SameUninstallMetadata(meta, plain) {
+		t.Fatal("suite membership changes must invalidate the preview")
+	}
+	if p := BuildPlan(plain); p.HasUninstaller || !p.CanOpenInstalledApps || p.UnavailableReason == "" {
+		t.Fatalf("no recovery path: %+v", p)
+	}
+	dir := t.TempDir()
+	if _, _, err := resolveUninstallCommand("missing.exe", dir, dir); err != ErrMissingUninstaller {
+		t.Fatalf("missing program not distinguished: %v", err)
+	}
+	if _, _, err := resolveUninstallCommand("invalid.dll", dir, dir); err == nil || err == ErrMissingUninstaller {
+		t.Fatalf("bad target must remain a hard error: %v", err)
+	}
+}
+
 func TestSplitRegisteredCommand(t *testing.T) {
 	for _, tt := range []struct{ command, exe, args string }{
 		{`"C:\Program Files\Example\uninstall.exe" /uninstall "quoted value"`, `C:\Program Files\Example\uninstall.exe`, `/uninstall "quoted value"`},
@@ -63,6 +91,21 @@ func TestUninstallPlanQuietFallback(t *testing.T) {
 	}
 }
 
+func TestOrdinaryUninstallCommandCanStillBeUnattended(t *testing.T) {
+	const exe = `"C:\Program Files\Editor\unins000.exe"`
+	for _, tail := range []string{"/VERYSILENT", "/silent /norestart", "/S", "--uninstall --silent", "--force-uninstall", `"/quiet"`, "/X{12345678-1234-1234-1234-123456789ABC} /qn", "/passive"} {
+		m := scanner.LocalAppMeta{UninstallString: exe + " " + tail, QuietUninstallString: "another.exe /q"}
+		if cmd, quiet := preferredUninstallCommand(m); !quiet || cmd != m.UninstallString {
+			t.Errorf("did not warn before %q", tail)
+		}
+	}
+	for _, cmd := range []string{exe, exe + " --uninstall", exe + ` /log="C:\App Data\silent.log"`, exe + " --silent=false", `C:\Program Files\Quiet\uninstall.exe /standard`} {
+		if _, quiet := preferredUninstallCommand(scanner.LocalAppMeta{UninstallString: cmd}); quiet {
+			t.Errorf("unexpected warning: %q", cmd)
+		}
+	}
+}
+
 func TestRegisteredLauncherReportsActualChildExitAndLaunchFailure(t *testing.T) {
 	systemDir, err := windows.GetSystemDirectory()
 	if err != nil {
@@ -101,7 +144,8 @@ func TestStandardUninstallOnlyScansAfterVerifiedExit(t *testing.T) {
 	} {
 		called := false
 		got := assessStandardUninstall(tt.launch, func() string { called = true; return tt.remaining })
-		if called != tt.check || got.Success != tt.ok || got.Skipped != tt.skipped || got.ExitCode != tt.launch.Code {
+		pending := tt.launch.State == "exited" && tt.launch.Code == 0 && tt.remaining != ""
+		if called != tt.check || got.Success != tt.ok || got.Skipped != tt.skipped || got.ExitCode != tt.launch.Code || got.ReviewPending != pending {
 			t.Errorf("%+v: check = %v, result = %+v", tt, called, got)
 		}
 	}

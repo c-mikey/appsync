@@ -82,6 +82,12 @@ type brokenCatalogStream struct{}
 func (brokenCatalogStream) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 func TestCatalogVersionAliasesAndExplicitAlternative(t *testing.T) {
+	if v, err := selectCatalogVersion([]string{"26.218.1108.0006", "26.210.1022.0001"}, "26.228.1122.0005", true); v != "" || err != errCatalogOlder {
+		t.Fatalf("do not downgrade a newer peer: version %q, error %v", v, err)
+	}
+	if _, err := selectCatalogVersion(nil, "1.2.3", true); err != errMissingManifest {
+		t.Fatalf("missing directory mistaken for an older release: %v", err)
+	}
 	for _, tc := range []struct {
 		versions []string
 		want     string
@@ -100,6 +106,126 @@ func TestCatalogVersionAliasesAndExplicitAlternative(t *testing.T) {
 		if got != tc.result || (err == nil) != (tc.result != "") {
 			t.Errorf("%+v: %q %v", tc, got, err)
 		}
+	}
+}
+
+func TestPythonCatalogRequiresExactBurnFamilyAndNewInstallation(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("x64-only installation route")
+	}
+	const id = "Python.Python.3.15"
+	product, ok := scanner.WindowsCatalogByID(id)
+	if !ok || !catalogSignerMatches(id, "Python Software Foundation") {
+		t.Fatal("missing verified publisher")
+	}
+	const manifest = `PackageIdentifier: Python.Python.3.15
+PackageVersion: 3.15.3
+ManifestType: installer
+Installers:
+- Architecture: x64
+  InstallerType: burn
+  Scope: user
+  InstallerUrl: https://www.python.org/ftp/python/3.15.3/python-3.15.3-amd64.exe
+  InstallerSha256: FE13FF24929B14629D05DF373260205465162C847E940ECD00AFE7A30B182403
+  ProductCode: '{6b860fcb-6f76-490d-b2cf-bb6a0bec5aa7}'
+  AppsAndFeaturesEntries:
+  - UpgradeCode: '{6EA9D647-C064-5462-B172-7CD89592450E}'
+`
+	reg := CatalogTarget{Entry: "C:/Python/python.exe", Architecture: "amd64", Scope: "user",
+		Registration: "HKCU/Uninstall/{282cf187-a021-420e-8c80-5d74141ed8f6}", BundleUpgradeCode: python315UpgradeCode}
+	fresh, err := parseCatalog([]byte(manifest), product, "3.15.3", CatalogTarget{})
+	if err != nil || fresh.Scope != "" || !fresh.validDownload() || !fresh.MatchesInstallation(reg) {
+		t.Fatalf("verified installer was not offered: %+v %v", fresh, err)
+	}
+	if _, err := parseCatalog([]byte(manifest), product, "3.15.3", reg); err == nil {
+		t.Fatal("must not automate an upgrade with user-selectable scope")
+	}
+	reg.BundleUpgradeCode = tailscaleUpgradeCode
+	if fresh.MatchesInstallation(reg) {
+		t.Fatal("accepted wrong registration family")
+	}
+	for _, edit := range [][2]string{{"burn", "exe"}, {"6EA9D647", "9EA9D647"}, {"user", "machine"}, {"python-3.15.3-", "python-3.15.2-"}, {"amd64.exe", "arm64.exe"}, {"www.python.org", "example.com"}} {
+		bad := strings.Replace(manifest, edit[0], edit[1], 1)
+		if _, err := parseCatalog([]byte(bad), product, "3.15.3", CatalogTarget{}); err == nil {
+			t.Fatalf("invalid package accepted after replacing %q", edit[0])
+		}
+	}
+}
+
+func TestVendorPackageScopeAndUpgradeFamily(t *testing.T) {
+	const google = "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.42.0-6194469217894400/windows-x64/Antigravity-x64.exe"
+	const tailscale = "https://pkgs.tailscale.com/stable/tailscale-setup-full-1.106.6.exe"
+	for _, tc := range []struct {
+		id, version, typ, scope, url, code, entries, signer string
+		target                                              CatalogTarget
+		bad                                                 [][2]string
+	}{
+		{"Google.Antigravity", "2.42.0", "nullsoft", "user", google, antigravityCode, "", "Google LLC",
+			CatalogTarget{Entry: "C:/App/Antigravity.exe", Registration: "HKCU/Uninstall/" + antigravityCode, Scope: "user", Architecture: "amd64"},
+			[][2]string{{"windows-x64", "windows-arm"}, {"6194469217894400", "untrusted"}, {"2.42.0-", "2.40.0-"}, {"user", "machine"}, {"121a0be4", "12345678"}, {"antigravity-public", "other"}}},
+		{"Tailscale.Tailscale", "1.106.6", "burn", "machine", tailscale, "{8F12E4AF-DEB8-4BDA-903A-A650B14BC62D}",
+			"  AppsAndFeaturesEntries:\n  - UpgradeCode: '" + tailscaleUpgradeCode + "'\n", "Tailscale Inc.",
+			CatalogTarget{Entry: "C:/App/tailscale-ipn.exe", Registration: "HKLM/Uninstall/{AD4872D7-FD95-4DD8-A390-1BE09883198C}", Scope: "machine", Architecture: "amd64", BundleUpgradeCode: tailscaleUpgradeCode},
+			[][2]string{{"machine", "user"}, {"97CFFA70", "87CFFA70"}, {"8F12E4AF", "invalid"}, {"stable/", "unstable/"}, {"1.106.6.exe", "1.104.7.exe"}, {"setup-full", "setup"}}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			product, ok := scanner.WindowsCatalogByID(tc.id)
+			if !ok || !catalogSignerMatches(tc.id, tc.signer) || catalogSignerMatches(tc.id, tc.signer+" Inc.") {
+				t.Fatal("product and signer not bound")
+			}
+			manifest := fmt.Sprintf("PackageIdentifier: %s\nPackageVersion: %s\nScope: %s\nManifestType: installer\nInstallers:\n- Architecture: x64\n  InstallerType: %s\n  InstallerUrl: %s\n  InstallerSha256: %s\n  ProductCode: '%s'\n%s",
+				tc.id, tc.version, tc.scope, tc.typ, tc.url, strings.Repeat("b", 64), tc.code, tc.entries)
+			got, err := parseCatalog([]byte(manifest), product, tc.version, tc.target)
+			if err != nil || !got.validDownload() || !got.MatchesInstallation(tc.target) || got.URL != tc.url || got.Target != tc.target {
+				t.Fatal(got, err)
+			}
+			if runtime.GOARCH == "amd64" {
+				fresh, err := parseCatalog([]byte(manifest), product, tc.version, CatalogTarget{})
+				if err != nil || !fresh.validDownload() || !fresh.MatchesInstallation(tc.target) {
+					t.Fatal(fresh, err)
+				}
+			}
+			for _, change := range append(tc.bad, [2]string{"Architecture: x64", "Architecture: arm64"}, [2]string{"InstallerType: " + tc.typ, "InstallerType: exe"}, [2]string{"https://", "http://"}) {
+				bad := strings.Replace(manifest, change[0], change[1], 1)
+				if _, err := parseCatalog([]byte(bad), product, tc.version, tc.target); err == nil {
+					t.Errorf("accepted %v", change)
+				}
+			}
+			for _, change := range []func(*CatalogPackage){
+				func(p *CatalogPackage) { p.Scope = "" },
+				func(p *CatalogPackage) { p.Name = "renamed.exe" },
+				func(p *CatalogPackage) { p.Version = "5.0.1" },
+				func(p *CatalogPackage) { p.Architecture = "unknown" },
+				func(p *CatalogPackage) { p.ID = strings.ToLower(p.ID) },
+			} {
+				bad := got
+				change(&bad)
+				if bad.validDownload() {
+					t.Error("download allowed after change", bad)
+				}
+			}
+			switched := tc.target
+			switched.Registration = filepath.Join(filepath.Dir(switched.Registration), "{8F12E4AF-DEB8-4BDA-903A-A650B14BC62D}")
+			if got.MatchesInstallation(switched) != (tc.id == "Tailscale.Tailscale") {
+				t.Error("bad upgrade family decision")
+			}
+			switched.BundleUpgradeCode = "{97CFFA70-7F18-4B2D-A038-285B45D0B4D1}"
+			if got.MatchesInstallation(switched) {
+				t.Error("accepted a different upgrade family")
+			}
+			for _, change := range []func(*CatalogTarget){
+				func(t *CatalogTarget) { t.Entry = "C:/Other/" + filepath.Base(t.Entry) },
+				func(t *CatalogTarget) { t.Scope = "" },
+				func(t *CatalogTarget) { t.Architecture = "386" },
+				func(t *CatalogTarget) { t.Registration = "another/" + filepath.Base(t.Registration) },
+			} {
+				other := tc.target
+				change(&other)
+				if got.MatchesInstallation(other) {
+					t.Error("accepted different target", other)
+				}
+			}
+		})
 	}
 }
 
@@ -265,10 +391,10 @@ func TestVerifiedPackageLockedUntilLaunch(t *testing.T) {
 	if err := os.WriteFile(file, body, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lockVerifiedPackage(file, strings.Repeat("0", 64)); err == nil {
+	if _, err := lockVerifiedPackage(t.Context(), file, strings.Repeat("0", 64)); err == nil {
 		t.Fatal("accepted modified file")
 	}
-	f, err := lockVerifiedPackage(file, fmt.Sprintf("%x", sha256.Sum256(body)))
+	f, err := lockVerifiedPackage(t.Context(), file, fmt.Sprintf("%x", sha256.Sum256(body)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,5 +432,96 @@ func TestGitWindowsRegistrationRoundTrip(t *testing.T) {
 		if j.matchesGitHubPackageVersion() {
 			t.Fatal("accepted different build")
 		}
+	}
+}
+
+func TestSignedDesktopManifestRequiresExactVendorPackage(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("these installers are only available on Windows x64")
+	}
+	const tencent = "Tencent Technology (Shenzhen) Company Limited"
+	for _, row := range []struct {
+		id, v, code, entry, typ, scope, custom, url, change string
+		signed                                              signedWindowsFile
+	}{
+		{"Tencent.WorkBuddy", "5.12.3", workBuddyCode, "WorkBuddy.exe", "nullsoft", "user", "/currentuser", "https://download.codebuddy.cn/workbuddy/saas/win32-x64-user/WorkBuddy-win32-x64-user-5.12.3.45538627-ecf7b820.exe", "ecf7b820",
+			signedWindowsFile{Signer: tencent, Company: tencent, Product: "WorkBuddy"}},
+		{"Tencent.ima-copilot", "2.7.0.5512", imaCode, "ima.copilot.exe", "exe", "", "", "https://app-dl.ima.qq.com/win_channel/ima.copilot_win_x64_1018_2.7.0_5512.exe", "1018",
+			signedWindowsFile{Signer: tencent, Company: "Tencent", Product: "ima installer", Original: "ima_installer.exe"}},
+		{"ByteDance.JianyingPro", "11.8.0.14778", jianyingCode, "JianyingPro.exe", "exe", "user", "", "https://lf3-package.vlabstatic.com/obj/faceu-packages/Jianying_11_8_0_14778_jianyingpro_0_creatortool.exe", "_creatortool",
+			signedWindowsFile{Signer: "深圳市脸萌科技有限公司", Company: "ByteDance", Original: "JianyingPro"}},
+	} {
+		t.Run(row.id, func(t *testing.T) {
+			product, ok := scanner.WindowsCatalogByID(row.id)
+			if !ok || !catalogSignerMatches(row.id, row.signed.Signer) || catalogSignerMatches(row.id, "Unrelated publisher") {
+				t.Fatal("unexpected vendor")
+			}
+			manifest := fmt.Sprintf(`PackageIdentifier: %s
+PackageVersion: %s
+ManifestType: installer
+InstallerType: %s
+ProductCode: %s
+Installers:
+- Architecture: x64
+  Scope: '%s'
+  InstallerSwitches:
+    Custom: '%s'
+    Silent: /quiet
+  InstallerUrl: %s
+  InstallerSha256: %s
+`, row.id, row.v, row.typ, row.code, row.scope, row.custom, row.url, strings.Repeat("a", 64))
+			pkg, err := parseCatalog([]byte(manifest), product, row.v, CatalogTarget{})
+			target := CatalogTarget{Entry: "C:/App/" + row.entry, Registration: "HKCU/Uninstall/" + row.code, Architecture: "amd64", Scope: "user"}
+			if err != nil || !pkg.validDownload() || !pkg.MatchesInstallation(target) || pkg.URL != row.url {
+				t.Fatalf("installer: %+v %v", pkg, err)
+			}
+			if (pkg.Scope == "user") != (row.id == "ByteDance.JianyingPro") {
+				t.Fatal("wrong interactive scope")
+			}
+			if _, err := parseCatalog([]byte(manifest), product, row.v, target); (err == nil) != (row.id == "ByteDance.JianyingPro") {
+				t.Fatal("wrong upgrade route", err)
+			}
+			for _, bad := range []string{
+				strings.Replace(manifest, "x64", "x86", 1), strings.Replace(manifest, product.Host, "example.com", 1),
+				strings.Replace(manifest, "ProductCode: "+row.code, "ProductCode: other", 1),
+				strings.Replace(manifest, row.change, "other", 1), strings.Replace(manifest, "Scope: '"+row.scope+"'", "Scope: 'machine'", 1),
+				strings.Replace(manifest, row.url, row.url+"?override=1", 1),
+			} {
+				if _, err := parseCatalog([]byte(bad), product, row.v, CatalogTarget{}); err == nil {
+					t.Fatal("accepted mismatched manifest", bad)
+				}
+			}
+			altered := pkg
+			altered.Version = row.v + "1"
+			target.Registration += ".other"
+			if altered.validDownload() || pkg.MatchesInstallation(target) {
+				t.Fatal("stale version or wrong product code accepted")
+			}
+			identity := row.signed
+			identity.FileVersion, identity.ProductVersion = row.v, row.v
+			if !matchesDesktopInstaller(pkg, identity) {
+				t.Fatal("expected installer metadata rejected")
+			}
+			other := identity
+			other.Company = "Another company"
+			if matchesDesktopInstaller(pkg, other) {
+				t.Fatal("wrong company accepted")
+			}
+			identity.ProductVersion += "1"
+			if matchesDesktopInstaller(pkg, identity) {
+				t.Fatal("wrong installer version accepted")
+			}
+		})
+	}
+}
+
+func TestLargeInstallerSignatureBudgetAndCancellation(t *testing.T) {
+	if signatureTimeout(1<<30) <= signatureTimeout(1<<20) || signatureTimeout(maxDownloadSize*2) != signatureTimeout(maxDownloadSize) {
+		t.Fatal("large packages require a bounded, size-aware verification timeout")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := verifiedWindowsFile(ctx, "missing.exe"); err != context.Canceled {
+		t.Fatal("cancelled check tried to open a file", err)
 	}
 }

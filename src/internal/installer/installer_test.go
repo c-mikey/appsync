@@ -6,10 +6,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"debug/pe"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -83,7 +85,7 @@ func TestCancelRunningBatch(t *testing.T) {
 		BaseURL:     srv.URL,
 		AuthToken:   "tok",
 		Durable:     true,
-	}, "", BatchOptions{ExpectedVersions: map[string]string{"slow-app": "1.0"}})
+	}, "", BatchOptions{ExpectedVersions: map[string]string{"slow-app": "1.0"}, PeerEntryDigests: map[string]string{"slow-app": strings.Repeat("a", 64)}})
 	if err != nil {
 		t.Fatalf("StartBatch failed: %v", err)
 	}
@@ -134,15 +136,17 @@ func TestWindowsPeerUpgradePreservesEntryAndUsesConfirmedChannel(t *testing.T) {
 			return
 		}
 		w.Header().Set("X-AppSync-App-Version", version)
+		w.Header().Set("X-AppSync-Machine-ID", "peer")
 		_, _ = w.Write(data)
 	}))
 	defer server.Close()
 	mgr := NewManager(filepath.Join(dir, "downloads"))
 	app := model.AppEntry{AppID: id, DisplayName: "Sip", ExeName: "Sip.exe", Version: version,
 		InstallKind: model.InstallKindPortable, PortableShareAvailable: true}
-	_, err = mgr.StartBatchWithOptions([]model.AppEntry{app}, "", &peer.PairedPeerInfo{BaseURL: server.URL, AuthToken: "fake-token", Durable: true}, "", BatchOptions{
+	_, err = mgr.StartBatchWithOptions([]model.AppEntry{app}, "", &peer.PairedPeerInfo{MachineID: "peer", BaseURL: server.URL, AuthToken: "fake-token", Durable: true}, "", BatchOptions{
 		Channels: map[string]string{id: "lan_peer"}, TargetDirs: map[string]string{id: target},
 		ExpectedVersions: map[string]string{id: version},
+		PeerEntryDigests: map[string]string{id: fmt.Sprintf("%x", sha256.Sum256(newExe))},
 		Verify: func(_ context.Context, _ model.AppEntry, task *InstallTask) error {
 			task.VerifiedAppID = "local.sip"
 			if task.Channel != "lan_peer" || task.ExpectedVersion != version || task.TargetPath != wantEntry {
@@ -197,6 +201,29 @@ func TestPickBestWindowsAsset(t *testing.T) {
 	name, url := PickBestWindowsAsset(rel)
 	if name != "Obsidian-1.8.4-win-x64-setup.exe" || url != "https://example.com/win64.exe" {
 		t.Fatalf("expected win64 setup exe, got %s (%s)", name, url)
+	}
+}
+
+func TestT3DesktopOnlySelectsSignedInstallerEdition(t *testing.T) {
+	const repo, tag = "pingdotgg/t3code", "v0.1.18"
+	assets := []netutil.GitHubAsset{
+		{Name: "t3-0.1.18-win32-x64.zip"}, {Name: "T3-Code-0.1.18-x64.zip"},
+		{Name: "T3-Code-0.1.18-x64.exe"}, {Name: "T3-Code-0.1.18-arm64.exe"},
+	}
+	for arch, want := range map[string]string{"amd64": assets[2].Name, "arm64": assets[3].Name, "386": ""} {
+		if got := platformReleaseAsset(repo, tag, assets, arch, false); got.Name != want {
+			t.Errorf("unexpected %s asset: %+v", arch, got)
+		}
+	}
+	if platformReleaseAsset(repo, tag, assets[:2], "amd64", false).Name != "" ||
+		platformReleaseAsset(repo, tag, assets, "amd64", true).Name != "" ||
+		platformReleaseAsset(repo, "v0.1.19", assets, "amd64", false).Name != "" ||
+		platformReleaseAsset(repo, tag, append(assets, assets[2]), "amd64", false).Name != "" {
+		t.Fatal("the CLI, a portable archive, wrong version or ambiguous executable cannot substitute for the desktop installer")
+	}
+	app := model.AppEntry{DisplayName: "T3", Source: model.SourceInfo{GitHubRepo: repo}}
+	if _, err := preflightGitHubPackage(t.Context(), app, "0.1.18", "", false, nil); err == nil {
+		t.Fatal("desktop identity was not required before lookup")
 	}
 }
 
@@ -417,12 +444,27 @@ func TestWinGetRequiresAConfirmedVersionAndRequestsInteractiveInstall(t *testing
 }
 
 func testExecutable(marker string) []byte {
-	raw := make([]byte, 512)
+	raw := make([]byte, 1024)
 	copy(raw, "MZ")
 	binary.LittleEndian.PutUint32(raw[0x3c:], 64)
 	copy(raw[64:], "PE\x00\x00")
 	binary.LittleEndian.PutUint16(raw[68:], pe.IMAGE_FILE_MACHINE_I386)
-	copy(raw[256:], marker)
+	binary.LittleEndian.PutUint16(raw[70:], 1) // one executable section
+	binary.LittleEndian.PutUint16(raw[84:], 224)
+	binary.LittleEndian.PutUint16(raw[86:], pe.IMAGE_FILE_EXECUTABLE_IMAGE)
+	opt := raw[88:]
+	binary.LittleEndian.PutUint16(opt, 0x10b)
+	binary.LittleEndian.PutUint32(opt[16:], 0x1000)
+	binary.LittleEndian.PutUint16(opt[68:], pe.IMAGE_SUBSYSTEM_WINDOWS_GUI)
+	binary.LittleEndian.PutUint32(opt[92:], 16)
+	section := opt[224:]
+	copy(section, ".text")
+	binary.LittleEndian.PutUint32(section[8:], 512)
+	binary.LittleEndian.PutUint32(section[12:], 0x1000)
+	binary.LittleEndian.PutUint32(section[16:], 512)
+	binary.LittleEndian.PutUint32(section[20:], 512)
+	binary.LittleEndian.PutUint32(section[36:], pe.IMAGE_SCN_MEM_EXECUTE|pe.IMAGE_SCN_CNT_CODE)
+	copy(raw[512:], marker)
 	return raw
 }
 
@@ -453,5 +495,59 @@ func writeFixture(t *testing.T, path string, contents []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, contents, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPortableZIPBindsTheOriginalEntry(t *testing.T) {
+	for _, channel := range []string{"lan_peer", "private_vault", "github_release"} {
+		t.Run(channel, func(t *testing.T) {
+			job, dest, root := testPortableDeployment(t)
+			job.app.ExeName = "ZTool.exe"
+			archive := makeZIP(t, root, map[string][]byte{"Sip.exe": testExecutable("different product")})
+			if got := job.installArchive(channel, archive); got.status != StatusFailed {
+				t.Fatalf("substitute entry was deployed: %+v", got)
+			}
+			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatalf("unexpected changes to target after rejection: %v", err)
+			}
+			archive = makeZIP(t, root, map[string][]byte{
+				"Sip.exe": testExecutable("different product"), "ZTool.EXE": testExecutable("right"),
+			})
+			if got := job.installArchive(channel, archive); !got.needsVerification {
+				t.Fatalf("original entry was not found: %+v", got)
+			}
+			task := job.manager.GetState().Tasks[0]
+			if filepath.Base(task.TargetPath) != "ZTool.EXE" || len(task.EntrySHA256) != 64 {
+				t.Fatalf("entry was not bound to original bytes: %+v", task)
+			}
+		})
+	}
+}
+
+func TestWindowsEntryRequiresRunnableImage(t *testing.T) {
+	testEXE, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyWindowsExecutable(testEXE); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func([]byte){
+		"object":             func(b []byte) { b[86] = 0 },
+		"dll":                func(b []byte) { b[87] = 0x20 },
+		"driver":             func(b []byte) { b[88+68] = 1 },
+		"wrong arch":         func(b []byte) { binary.LittleEndian.PutUint16(b[68:], pe.IMAGE_FILE_MACHINE_AMD64) },
+		"entry outside code": func(b []byte) { binary.LittleEndian.PutUint32(b[88+16:], 0x9000) },
+		"missing code":       func(b []byte) { binary.LittleEndian.PutUint32(b[88+224+20:], 4096) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "example.exe")
+			data := testExecutable("bad")
+			mutate(data)
+			writeFixture(t, file, data)
+			if err := verifyWindowsExecutable(file); err == nil {
+				t.Fatal("accepted unusable application")
+			}
+		})
 	}
 }

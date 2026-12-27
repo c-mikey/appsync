@@ -18,6 +18,11 @@ import (
 	"github.com/appsync-project/appsync/internal/peer"
 )
 
+// Windows launcher registrations cannot be validated on macOS.
+func (CatalogPackage) VerifyLauncherVersion(context.Context, CatalogTarget, string) bool {
+	return false
+}
+
 // ResolveWingetVersion reports the Windows-only catalog as unavailable.
 func ResolveWingetVersion(context.Context, string, string) (string, error) {
 	return "", errors.New("WinGet 仅在 Windows 上可用")
@@ -75,6 +80,9 @@ func (j installJob) installHomebrew(cask string) installResult {
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
+	if err := j.beginApply(); err != nil {
+		return failedInstallation(err)
+	}
 	if out, err := exec.Command(brew, action, "--cask", cask).CombinedOutput(); err != nil {
 		return failedInstallation(fmt.Errorf("Homebrew 操作失败：%w（%s）", err, outputExcerpt(out)))
 	}
@@ -125,6 +133,9 @@ func (j installJob) openMacInstaller(file, note string) installResult {
 		return result
 	}
 	if j.targetDir == "" && j.ctx.Err() == nil {
+		if err := j.beginApply(); err != nil {
+			return failedInstallation(err)
+		}
 		if err := exec.CommandContext(j.ctx, "open", file).Run(); err == nil {
 			return installResult{status: StatusUnverified, message: note + "。已打开安装向导，请手动完成"}
 		}
@@ -232,14 +243,35 @@ func (j installJob) installMacBundle(source string, contentsOnly bool) installRe
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
-	if err := commitInstallDirectory(j.ctx, next, dest, j.targetDir != ""); err != nil {
+	if err := j.beginApply(); err != nil {
+		return failedInstallation(err)
+	}
+	backup, err := deployInstallDirectory(j.ctx, next, dest, j.targetDir != "")
+	if err != nil {
+		var recovery *installRecoveryError
+		if errors.As(err, &recovery) {
+			return installResult{status: StatusUnverified, message: recovery.Error()}
+		}
 		return failedInstallation(err)
 	}
 	j.change(func(task *InstallTask) { task.TargetPath = dest })
+	message := "macOS 应用包已部署"
 	if contentsOnly {
-		return completedInstallation("已部署恢复的 macOS 应用包")
+		message = "已部署恢复的 macOS 应用包"
 	}
-	return completedInstallation("macOS 应用包已部署")
+	result := completedInstallation(message)
+	if backup != nil {
+		result.finishVerification = func(verified bool) string {
+			if !verified {
+				return "旧版可在此找回：" + backup.path
+			}
+			if err := backup.discard(); err != nil {
+				return "旧备份未能完全清理，请检查：" + filepath.Dir(backup.path)
+			}
+			return ""
+		}
+	}
+	return result
 }
 
 func chooseMacBundle(ctx context.Context, root, exeName, displayName string) (string, error) {

@@ -8,7 +8,14 @@ import (
 
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
+	"github.com/appsync-project/appsync/internal/vault"
 )
+
+// SupportsPortableArchive reports whether the program-only format preserves the application's structure.
+func SupportsPortableArchive(platform string) bool {
+	// macOS app bundles need signed resources that the portable ZIP filter omits.
+	return !strings.EqualFold(strings.TrimSpace(platform), "darwin")
+}
 
 // PortableShareDir identifies a dedicated app directory inside a configured portable root.
 func PortableShareDir(meta scanner.LocalAppMeta, roots []string) (string, error) {
@@ -37,6 +44,18 @@ func PortableShareDir(meta scanner.LocalAppMeta, roots []string) (string, error)
 		}
 	}
 	return "", deny
+}
+
+// PortableTransferDir also requires an entry the program-only archive can include.
+func PortableTransferDir(meta scanner.LocalAppMeta, roots []string) (string, error) {
+	dir, err := PortableShareDir(meta, roots)
+	if err != nil {
+		return "", err
+	}
+	if !vault.PortableArchiveEntryAllowed(dir, meta.RawExePath) {
+		return "", errors.New("主程序不在可分享的程序文件范围内")
+	}
+	return dir, nil
 }
 
 func samePath(a, b string) bool {

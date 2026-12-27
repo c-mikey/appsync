@@ -5,8 +5,6 @@ package selfupdate
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +16,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,14 +54,16 @@ type SelfUpdateState struct {
 }
 
 type Manager struct {
-	mu      sync.RWMutex
-	checkMu sync.Mutex
-	apiBase string
-	webBase string
-	repo    string
-	proxyFn func() (*url.URL, error)
-	state   SelfUpdateState
-	last    *SelfUpdateInfo
+	mu           sync.RWMutex
+	checkMu      sync.Mutex
+	apiBase      string
+	webBase      string
+	repo         string
+	proxyFn      func() (*url.URL, error)
+	state        SelfUpdateState
+	last         *SelfUpdateInfo
+	updateCtx    context.Context
+	updateCancel context.CancelFunc
 }
 
 func NewManager() *Manager {
@@ -91,10 +90,10 @@ func (m *Manager) GetState() SelfUpdateState {
 }
 
 func CleanupOldBinary() {
-	if bundle := findRunningAppBundle(); bundle != "" {
-		_ = os.RemoveAll(bundle + ".old")
-	}
+	cleanupPreviousUpdate(runningUpdateTarget(), os.RemoveAll)
 }
+
+func runningUpdateTarget() string { return findRunningAppBundle() }
 
 func findRunningAppBundle() string {
 	exe, err := os.Executable()
@@ -250,6 +249,9 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 	}
 
 	latest := normalizeVer(rel.TagName)
+	if err := validReleaseVersions(latest, cur); err != nil {
+		return SelfUpdateInfo{}, err
+	}
 	var assetName, assetURL, assetDigest, sumsURL string
 	var assetSize int64
 	for _, a := range rel.Assets {
@@ -269,7 +271,7 @@ func (m *Manager) checkWithClient(ctx context.Context, client *http.Client, apiB
 		}
 	}
 
-	hasUpdate := latest != "" && CompareSemVer(latest, cur) > 0
+	hasUpdate := CompareSemVer(latest, cur) > 0
 	note := "当前已是最新版本"
 	if hasUpdate {
 		note = fmt.Sprintf("发现 macOS 新版本 v%s，支持一键下载校验并重启更新", latest)
@@ -346,6 +348,9 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 	}
 
 	latest := normalizeVer(tag)
+	if err := validReleaseVersions(latest, cur); err != nil {
+		return SelfUpdateInfo{}, err
+	}
 	assetName := releaseAssetName(tag)
 	expectedSHA := ""
 	sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, tag)
@@ -357,7 +362,7 @@ func (m *Manager) checkViaWebRedirect(ctx context.Context, baseClient *http.Clie
 		releaseURL = webBase + releaseURL
 	}
 	downloadURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, tag, assetName)
-	hasUpdate := latest != "" && CompareSemVer(latest, cur) > 0
+	hasUpdate := CompareSemVer(latest, cur) > 0
 	note := "当前已是最新版本"
 	if hasUpdate {
 		note = fmt.Sprintf("发现 macOS 新版本 v%s，支持一键下载校验并重启更新", latest)
@@ -410,7 +415,7 @@ func (m *Manager) StartUpdate(ghToken string, onReadyToQuit func()) (SelfUpdateS
 		return m.GetState(), err
 	}
 	m.mu.Lock()
-	if updating(m.state.Stage) || m.state.Stage == "checking" || m.last == nil || m.last.AssetName != info.AssetName || m.last.ExpectedSHA256 != info.ExpectedSHA256 {
+	if m.updateCtx != nil || updating(m.state.Stage) || m.state.Stage == "checking" || m.last == nil || m.last.AssetName != info.AssetName || m.last.ExpectedSHA256 != info.ExpectedSHA256 {
 		st := m.state
 		m.mu.Unlock()
 		return st, errors.New("更新状态已改变，请重新检查")
@@ -422,175 +427,156 @@ func (m *Manager) StartUpdate(ghToken string, onReadyToQuit func()) (SelfUpdateS
 		TotalBytes: info.AssetSize,
 		Info:       info,
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.updateCtx, m.updateCancel = ctx, cancel
 	snap := m.state
 	m.mu.Unlock()
 
-	go m.applyMacUpdate(*info, ghToken, onReadyToQuit)
+	go func() {
+		defer m.finishUpdate(ctx)
+		m.applyMacUpdate(ctx, *info, ghToken, onReadyToQuit)
+	}()
 	return snap, nil
 }
 
-func (m *Manager) applyMacUpdate(info SelfUpdateInfo, ghToken string, onReadyToQuit func()) {
-	appBundle := findRunningAppBundle()
-	if appBundle == "" {
+func (m *Manager) applyMacUpdate(updateCtx context.Context, info SelfUpdateInfo, ghToken string, onReadyToQuit func()) {
+	bundle := runningUpdateTarget()
+	if bundle == "" {
 		m.setError("当前非 .app 打包模式运行，请前往 GitHub 发布页下载最新 macOS 安装包")
 		return
 	}
-
-	tmpDir, err := os.MkdirTemp("", "appsync-selfupd-*")
+	exe, err := os.Executable()
 	if err != nil {
-		m.setError(err.Error())
+		m.setError("无法定位当前程序：" + err.Error())
 		return
 	}
-	defer os.RemoveAll(tmpDir)
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil || filepath.Dir(exe) != filepath.Join(bundle, "Contents", "MacOS") {
+		m.setError("无法确认当前应用的启动文件")
+		return
+	}
+	relative := filepath.Join("Contents", "MacOS", filepath.Base(exe))
+	tmp, err := os.MkdirTemp("", "appsync-selfupd-*")
+	if err != nil {
+		m.setError("无法创建下载暂存目录：" + err.Error())
+		return
+	}
+	defer os.RemoveAll(tmp)
 
-	zipPath := filepath.Join(tmpDir, info.AssetName)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	zipPath := filepath.Join(tmp, "update.zip")
+	ctx, cancel := context.WithTimeout(updateCtx, 6*time.Minute)
 	defer cancel()
-
-	var resp *http.Response
 	var dlErr error
 	var detectedProxy string
-	for idx, att := range m.buildAttemptClients(6 * time.Minute) {
-		if att.proxyAddr != "" {
-			detectedProxy = att.proxyAddr
-		}
-		if idx > 0 {
-			m.setStage("downloading", 5, fmt.Sprintf("切换直连通道重试下载 AppSync v%s...", info.LatestVersion))
-		}
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
-		if rErr != nil {
-			dlErr = rErr
+	for i, attempt := range m.buildAttemptClients(6 * time.Minute) {
+		if ctx.Err() != nil {
+			dlErr = ctx.Err()
 			break
 		}
-		req.Header.Set("User-Agent", "AppSync-macOS-SelfUpdater")
-		if ghToken != "" {
-			req.Header.Set("Authorization", "Bearer "+ghToken)
+		if attempt.proxyAddr != "" {
+			detectedProxy = attempt.proxyAddr
 		}
-		resp, dlErr = att.client.Do(req)
+		if i > 0 {
+			m.setStage("downloading", 5, "尝试通过直连通道重新下载 AppSync…")
+		}
+		dlErr = m.downloadUpdateFile(ctx, attempt.client, info, ghToken, zipPath)
 		if dlErr == nil {
 			break
 		}
+		_ = os.Remove(zipPath)
 	}
 	if dlErr != nil {
 		m.setError("下载更新包失败：" + formatFriendlyNetError(dlErr, detectedProxy))
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		m.setError(fmt.Sprintf("下载失败：HTTP %d", resp.StatusCode))
+	m.setStage("verifying", 88, "正在校验 SHA-256 并解压新版应用…")
+	zipSHA, err := updateFileSHA256(ctx, zipPath)
+	if err != nil || !strings.EqualFold(zipSHA, info.ExpectedSHA256) {
+		m.setError("无法确认下载包的 SHA-256，已中止更新")
 		return
 	}
-
-	out, err := os.Create(zipPath)
-	if err != nil {
-		m.setError(err.Error())
-		return
-	}
-	hasher := sha256.New()
-	total := resp.ContentLength
-	if total <= 0 {
-		total = info.AssetSize
-	}
-	buf := make([]byte, 64*1024)
-	var downloaded int64
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			_, _ = out.Write(buf[:n])
-			_, _ = hasher.Write(buf[:n])
-			downloaded += int64(n)
-			if total > 0 {
-				pct := int(downloaded * 80 / total)
-				if pct > 82 {
-					pct = 82
-				}
-				m.mu.Lock()
-				m.state.Progress = pct
-				m.state.Downloaded = downloaded
-				m.state.TotalBytes = total
-				m.mu.Unlock()
-			}
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			out.Close()
-			m.setError("下载中断：" + rErr.Error())
-			return
-		}
-	}
-	out.Close()
-
-	m.setStage("verifying", 88, "正在校验 SHA-256 并解压新版应用...")
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if !strings.EqualFold(actualSHA, info.ExpectedSHA256) {
-		m.setError("SHA-256 校验不匹配，已中止更新")
-		return
-	}
-
-	extractDir := filepath.Join(tmpDir, "unpacked")
-	if err := exec.Command("ditto", "-xk", zipPath, extractDir).Run(); err != nil {
+	extracted := filepath.Join(tmp, "unpacked")
+	if err := exec.CommandContext(ctx, "/usr/bin/ditto", "-xk", zipPath, extracted).Run(); err != nil {
 		m.setError("解压新版 .app 失败：" + err.Error())
 		return
 	}
-	var newApp string
-	_ = filepath.WalkDir(extractDir, func(path string, d os.DirEntry, err error) error {
-		if err == nil && d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
-			newApp = path
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	if newApp == "" {
+	newApp := filepath.Join(extracted, "AppSync.app")
+	if app, err := os.Lstat(newApp); err != nil || !app.IsDir() {
 		m.setError("更新包中未找到 AppSync.app")
 		return
 	}
 
-	m.setStage("applying", 95, "正在原地替换 AppSync.app...")
-	stageDir, err := os.MkdirTemp(filepath.Dir(appBundle), ".appsync-update-*")
+	stage, err := os.MkdirTemp(filepath.Dir(bundle), updateStagePrefix)
 	if err != nil {
-		m.setError("无法准备临时目录：" + err.Error())
+		m.setError("无法准备替换目录：" + err.Error())
 		return
 	}
-	defer os.RemoveAll(stageDir)
-	staged := filepath.Join(stageDir, "AppSync.app")
-	if err := exec.Command("ditto", newApp, staged).Run(); err != nil {
-		m.setError("复制更新包失败，保留现有版本：" + err.Error())
+	preserveStage := false
+	defer func() {
+		if !preserveStage {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	staged := filepath.Join(stage, "AppSync.app")
+	if err := exec.CommandContext(ctx, "/usr/bin/ditto", newApp, staged).Run(); err != nil {
+		m.setError("复制更新包失败，现有版本仍可使用：" + err.Error())
 		return
 	}
-	if err := exec.Command("codesign", "--verify", "--deep", "--strict", staged).Run(); err != nil {
-		m.setError("新版应用签名校验失败，保留现有版本")
+	if err := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--deep", "--strict", staged).Run(); err != nil {
+		m.setError("新版应用签名校验失败，现有版本仍可使用")
 		return
 	}
-	oldBundle := appBundle + ".old"
-	_ = os.RemoveAll(oldBundle)
-	if err := os.Rename(appBundle, oldBundle); err != nil {
-		m.setError("替换旧版 AppSync.app 失败（请检查目录写权限）：" + err.Error())
+	newExe := filepath.Join(staged, relative)
+	if file, err := os.Lstat(newExe); err != nil || !file.Mode().IsRegular() || file.Mode().Perm()&0111 == 0 {
+		m.setError("新版应用缺少匹配的启动文件")
 		return
 	}
-	if err := os.Rename(staged, appBundle); err != nil {
-		if restoreErr := os.Rename(oldBundle, appBundle); restoreErr != nil {
-			m.setError("替换失败，原应用保留在 " + oldBundle)
+	priorSHA, err := updateFileSHA256(ctx, exe)
+	if err != nil {
+		m.setError("无法校验旧版启动文件：" + err.Error())
+		return
+	}
+	nextSHA, err := updateFileSHA256(ctx, newExe)
+	if err != nil {
+		m.setError("无法校验新版启动文件：" + err.Error())
+		return
+	}
+	if err := m.startReplacement(ctx, "校验通过，正在替换 AppSync.app…"); err != nil {
+		m.setError(err.Error())
+		return
+	}
+	handoff, err := reserveUpdateHandoff(bundle, stage)
+	if err != nil {
+		m.setError(err.Error())
+		return
+	}
+	if err := applyMacReplacement(handoff, staged); err != nil {
+		if actual, readErr := updateFileSHA256(context.Background(), exe); readErr == nil && actual == priorSHA {
+			handoff.discardPending()
+		} else {
+			preserveStage = true
+		}
+		m.setError(err.Error())
+		return
+	}
+	_ = os.RemoveAll(tmp)
+	if err := startMacRestart(handoff, relative, priorSHA, nextSHA); err != nil {
+		if restoreErr := restoreMacReplacement(handoff); restoreErr != nil {
+			preserveStage = true
+			m.setError("重启安排和恢复未完成。请核对备份 " + handoff.backup() + "：" + restoreErr.Error())
 			return
 		}
-		m.setError("替换失败，已恢复旧版：" + err.Error())
+		handoff.discardPending()
+		m.setError("无法安排重启，已恢复旧版：" + err.Error())
 		return
 	}
-	_ = os.Remove(stageDir)
-	m.setStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启...", info.LatestVersion))
-	if err := exec.Command("/bin/sh", "-c", `pid="$1"; app="$2"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.15; i=$((i+1)); done; sleep 0.2; open -n "$app"`, "_", strconv.Itoa(os.Getpid()), appBundle).Start(); err != nil {
-		m.setError("已写入新版本，请退出后重新打开 AppSync")
-		return
-	}
-	time.Sleep(250 * time.Millisecond)
+	preserveStage = true
+	m.setStage("restarting", 100, fmt.Sprintf("AppSync v%s 已就绪，正在关闭旧版并重启…", info.LatestVersion))
 	if onReadyToQuit != nil {
 		go onReadyToQuit()
 		time.Sleep(1200 * time.Millisecond)
-		os.Exit(0)
-	} else {
-		os.Exit(0)
 	}
+	os.Exit(0)
 }
 
 func isLoopbackHost(host string) bool {
@@ -667,18 +653,24 @@ func formatFriendlyNetError(err error, proxyAddr string) string {
 
 func (m *Manager) setStage(stage string, pct int, msg string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.updateCtx != nil && m.updateCtx.Err() == context.Canceled {
+		return
+	}
 	m.state.Stage = stage
 	m.state.Progress = pct
 	m.state.Message = msg
-	m.mu.Unlock()
 }
 
 func (m *Manager) setError(msg string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.updateCtx != nil && m.updateCtx.Err() == context.Canceled {
+		return
+	}
 	m.state.Stage = "error"
 	m.state.Error = msg
 	m.state.Message = msg
-	m.mu.Unlock()
 }
 
 func fetchSums(ctx context.Context, client *http.Client, sumsURL, targetAsset, ghToken string) (string, error) {
@@ -710,59 +702,4 @@ func fetchSums(ctx context.Context, client *http.Client, sumsURL, targetAsset, g
 		}
 	}
 	return "", nil
-}
-
-func normalizeVer(v string) string {
-	v = strings.TrimSpace(v)
-	v = strings.TrimPrefix(v, "v")
-	v = strings.TrimPrefix(v, "V")
-	return v
-}
-
-func CompareSemVer(a, b string) int {
-	pa, pb := parseVer(a), parseVer(b)
-	n := len(pa)
-	if len(pb) > n {
-		n = len(pb)
-	}
-	for i := 0; i < n; i++ {
-		var va, vb int
-		if i < len(pa) {
-			va = pa[i]
-		}
-		if i < len(pb) {
-			vb = pb[i]
-		}
-		if va > vb {
-			return 1
-		}
-		if va < vb {
-			return -1
-		}
-	}
-	// The stable release supersedes a preview of the same numeric version.
-	coreA, _, _ := strings.Cut(a, "+")
-	coreB, _, _ := strings.Cut(b, "+")
-	preA, preB := strings.Contains(coreA, "-"), strings.Contains(coreB, "-")
-	if preA != preB {
-		if preA {
-			return -1
-		}
-		return 1
-	}
-	return 0
-}
-
-func parseVer(v string) []int {
-	v = normalizeVer(v)
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		v = v[:idx]
-	}
-	parts := strings.Split(v, ".")
-	out := make([]int, 0, len(parts))
-	for _, p := range parts {
-		n, _ := strconv.Atoi(strings.TrimSpace(p))
-		out = append(out, n)
-	}
-	return out
 }

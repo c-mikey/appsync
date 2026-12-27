@@ -3,9 +3,14 @@
 package scanner
 
 import (
+	"context"
+	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/appsync-project/appsync/internal/model"
@@ -30,7 +35,13 @@ func windowsSource(c candidateApp, app model.AppEntry, electron *ElectronPedigre
 	if publicMetadataURL(fileOrigin) != nil {
 		clues = append(clues, "file_download_origin:zone_identifier")
 	}
-	if ApplyKnownOfficialSource(app, &source) {
+	app.ClueSignals = append(append([]string(nil), app.ClueSignals...), clues...)
+	if registeredInputMethod(c, app, source) {
+		// An input method can be a set of services without a standalone
+		// launcher. Offer only the product page, never a helper executable.
+		source = model.SourceInfo{Kind: "official_web", HomepageURL: "https://shurufa.doubao.com/", Confidence: .90, ResolvedBy: "builtin_catalog"}
+		exact = append(exact, "builtin_catalog")
+	} else if ApplyKnownOfficialSource(app, &source) {
 		exact = append(exact, "builtin_catalog")
 	}
 
@@ -41,6 +52,9 @@ func windowsSource(c candidateApp, app model.AppEntry, electron *ElectronPedigre
 		}
 		return source, exact, clues
 	}
+	if SourceReviewRequired(app) {
+		return source, exact, clues
+	}
 	if id := corroboratedWinGetPackage(c, app); id != "" {
 		addWinGetDownloadSource(&source, id, "winget_catalog")
 		exact = append(exact, "winget_catalog_match")
@@ -48,7 +62,21 @@ func windowsSource(c candidateApp, app model.AppEntry, electron *ElectronPedigre
 	return source, exact, clues
 }
 
+func registeredInputMethod(c candidateApp, app model.AppEntry, source model.SourceInfo) bool {
+	const key = `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D9B2B61B-E2A4-473A-9BE5-4081E2FBA1C4}_is1`
+	return c.DiscoverySource == "registry" && c.InstallKind == model.InstallKindInstaller &&
+		c.ExePath == "" && app.DisplayName == "豆包输入法" && c.Name == app.DisplayName &&
+		c.Publisher == "Beijing Chuntian Zhiyun Technology Co., Ltd." && app.Publisher == c.Publisher &&
+		strings.EqualFold(c.RegKeyPath, key) && strings.EqualFold(filepath.Base(filepath.Clean(c.InstallLocation)), "DoubaoIME") &&
+		filepath.IsAbs(c.InstallLocation) && strings.EqualFold(filepath.Clean(c.DisplayIcon), filepath.Join(c.InstallLocation, "doubao_logo.ico")) &&
+		source.Kind == "unknown" && source.ResolvedBy == "" && c.URLInfo == "" && c.WinGetPackageID == "" &&
+		!SourceReviewRequired(app)
+}
+
 func addWinGetDownloadSource(src *model.SourceInfo, packageID, resolvedBy string) {
+	if src.Kind == MetadataWebsiteKind {
+		*src = model.SourceInfo{Kind: "unknown"}
+	}
 	src.WingetID = packageID
 	if src.Kind == "" || src.Kind == "unknown" {
 		src.Kind = "winget"
@@ -57,16 +85,90 @@ func addWinGetDownloadSource(src *model.SourceInfo, packageID, resolvedBy string
 	}
 }
 
-func hasVerifiedCatalogSigner(exePath string, app model.AppEntry) bool {
-	key := officialProductKey(app.DisplayName)
-	spec, exists := knownOfficialSources[key]
-	if !exists || !spec.matchesPublisher(app.SignerSubject) || key != officialProductKey(app.PEProductName) {
-		return false
+func (c candidateApp) displayName(pe peMeta) string {
+	if (c.DiscoverySource == "muicache" || c.DiscoverySource == "portable_dir") && strings.TrimSpace(pe.ProductName) != "" {
+		return pe.ProductName
 	}
-	if app.DiscoverySource == "registry" && spec.matchesPublisher(app.Publisher) {
-		return false
+	return c.Name
+}
+
+// Verify native results while the fallback process reads language-specific
+// resources. Keep the two maps separate until both readers have finished.
+// Only one pool calls WinVerifyTrust at a time, even on a mixed batch.
+func verifyDesktopMetadata(ctx context.Context, candidates []candidateApp, native map[string]peMeta, fallback []string,
+	readFallback func(context.Context, []string) map[string]peMeta, verify func(string) bool,
+) (map[string]peMeta, []bool) {
+	if len(fallback) == 0 {
+		return native, verifyCatalogSigners(ctx, candidates, native, verify)
 	}
-	return TrustedWindowsFile(exePath)
+	var additional map[string]peMeta
+	var wg sync.WaitGroup
+	wg.Go(func() { additional = readFallback(ctx, fallback) })
+	verified := verifyCatalogSigners(ctx, candidates, native, verify)
+	wg.Wait()
+	if len(additional) > 0 {
+		for i, ok := range verifyCatalogSigners(ctx, candidates, additional, verify) {
+			verified[i] = verified[i] || ok
+		}
+		maps.Copy(native, additional)
+	}
+	return native, verified
+}
+
+// WinVerifyTrust reads the executable. Bound concurrent reads, and only share
+// a result between eligible entries for the exact same file in this scan.
+func verifyCatalogSigners(ctx context.Context, candidates []candidateApp, peMap map[string]peMeta, verify func(string) bool) []bool {
+	verified := make([]bool, len(candidates))
+	checks := make(map[string][]int)
+	for i, c := range candidates {
+		if c.ExePath == "" {
+			continue
+		}
+		pe, found := peMap[windowsPathKey(c.ExePath)]
+		if !found {
+			continue
+		}
+		key := officialProductKey(c.displayName(pe))
+		spec, exists := knownOfficialSources[key]
+		if !exists || !spec.matchesPublisher(pe.Signer) || key != officialProductKey(pe.ProductName) ||
+			(c.DiscoverySource == "registry" && spec.matchesPublisher(c.Publisher)) {
+			continue
+		}
+		checks[c.ExePath] = append(checks[c.ExePath], i)
+	}
+	const limit = 3
+	paths := make([]string, 0, len(checks))
+	sizes := make(map[string]int64, len(checks))
+	for path := range checks {
+		paths = append(paths, path)
+		if len(checks) > limit {
+			if info, err := os.Stat(path); err == nil {
+				sizes[path] = info.Size()
+			}
+		}
+	}
+	// Start the largest executables first so a single late read does not
+	// dominate the latency of the entire inventory.
+	sort.Slice(paths, func(i, j int) bool { return sizes[paths[i]] > sizes[paths[j]] })
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, limit)
+	for _, path := range paths {
+		if ctx.Err() != nil {
+			break
+		}
+		indexes := checks[path]
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if ctx.Err() == nil && verify(path) {
+				for _, i := range indexes {
+					verified[i] = true
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return verified
 }
 
 // TrustedWindowsFile verifies Authenticode using the Windows trust store.

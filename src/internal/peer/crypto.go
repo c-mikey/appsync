@@ -25,21 +25,38 @@ var codeWords = []string{
 }
 
 // GenerateSixDigitPIN 生成 6 位局域网配对 PIN（如 482-916）
-func GenerateSixDigitPIN() string {
-	n, err := rand.Int(rand.Reader, big.NewInt(900000))
+func GenerateSixDigitPIN() (string, error) {
+	return generateSixDigitPIN(rand.Reader)
+}
+
+func generateSixDigitPIN(random io.Reader) (string, error) {
+	n, err := rand.Int(random, big.NewInt(900000))
 	if err != nil {
-		return "528-194"
+		return "", err
 	}
 	v := 100000 + n.Int64()
-	return fmt.Sprintf("%03d-%03d", v/1000, v%1000)
+	return fmt.Sprintf("%03d-%03d", v/1000, v%1000), nil
 }
 
 // GeneratePublicPairCode 生成易读的公网配对码（如 8492-jade-fox）
-func GeneratePublicPairCode() string {
-	num, _ := rand.Int(rand.Reader, big.NewInt(9000))
-	w1Idx, _ := rand.Int(rand.Reader, big.NewInt(int64(len(codeWords))))
-	w2Idx, _ := rand.Int(rand.Reader, big.NewInt(int64(len(codeWords))))
-	return fmt.Sprintf("%04d-%s-%s", 1000+num.Int64(), codeWords[w1Idx.Int64()], codeWords[w2Idx.Int64()])
+func GeneratePublicPairCode() (string, error) {
+	return generatePublicPairCode(rand.Reader)
+}
+
+func generatePublicPairCode(random io.Reader) (string, error) {
+	num, err := rand.Int(random, big.NewInt(9000))
+	if err != nil {
+		return "", err
+	}
+	w1Idx, err := rand.Int(random, big.NewInt(int64(len(codeWords))))
+	if err != nil {
+		return "", err
+	}
+	w2Idx, err := rand.Int(random, big.NewInt(int64(len(codeWords))))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%04d-%s-%s", 1000+num.Int64(), codeWords[w1Idx.Int64()], codeWords[w2Idx.Int64()]), nil
 }
 
 // NormalizeCode 规范化用户输入的配对码/PIN（忽略空格与大小写）

@@ -37,7 +37,7 @@ func TestWindowsDirectoryMoveRetriesSharingLock(t *testing.T) {
 	}
 	released := make(chan error, 1)
 	time.AfterFunc(180*time.Millisecond, func() { released <- windows.CloseHandle(lock) })
-	err = commitInstallDirectory(t.Context(), staged, dest, false)
+	_, err = deployInstallDirectory(t.Context(), staged, dest, false)
 	if unlockErr := <-released; unlockErr != nil {
 		t.Fatal(unlockErr)
 	}
@@ -83,7 +83,10 @@ func TestWindowsUpgradeWaitsForStagingWithOriginalAvailable(t *testing.T) {
 	unlock := lockWindowsStagedDirectory(t, staged)
 
 	result := make(chan error, 1)
-	go func() { result <- commitInstallDirectory(t.Context(), staged, dest, true) }()
+	go func() {
+		_, err := deployInstallDirectory(t.Context(), staged, dest, true)
+		result <- err
+	}()
 	waitForWindowsReadyStage(t, root)
 
 	deadline := time.Now().Add(5200 * time.Millisecond)
@@ -119,7 +122,10 @@ func TestWindowsUpgradeRejectsDirectoryChangedDuringStaging(t *testing.T) {
 	unlock := lockWindowsStagedDirectory(t, staged)
 
 	result := make(chan error, 1)
-	go func() { result <- commitInstallDirectory(t.Context(), staged, dest, true) }()
+	go func() {
+		_, err := deployInstallDirectory(t.Context(), staged, dest, true)
+		result <- err
+	}()
 	waitForWindowsReadyStage(t, root)
 
 	if err := os.Rename(dest, filepath.Join(root, "previous")); err != nil {

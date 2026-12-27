@@ -23,7 +23,7 @@ var knownOfficialSources = map[string]knownSourceSpec{
 	"visualstudiocode": {homepageURL: "https://code.visualstudio.com/download", publishers: []string{"Microsoft Corporation"}},
 	"7zip":             {homepageURL: "https://www.7-zip.org/", publishers: []string{"Igor Pavlov"}},
 	"obsidian":         {homepageURL: "https://obsidian.md/", githubRepo: "obsidianmd/obsidian-releases", publishers: []string{"Obsidian", "Dynalist Inc."}},
-	"everything":       {homepageURL: "https://www.voidtools.com/", publishers: []string{"voidtools", "David Carpenter"}},
+	"everything":       {homepageURL: "https://www.voidtools.com/downloads/", publishers: []string{"voidtools", "David Carpenter"}},
 	"notepadplusplus":  {homepageURL: "https://notepad-plus-plus.org/", githubRepo: "notepad-plus-plus/notepad-plus-plus", publishers: []string{"Notepad++ Team", "Don Ho"}},
 	"powertoys":        {homepageURL: "https://learn.microsoft.com/windows/powertoys/", githubRepo: "microsoft/PowerToys", publishers: []string{"Microsoft Corporation"}},
 	"cloudflared":      {homepageURL: "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/", githubRepo: "cloudflare/cloudflared", publishers: []string{"Cloudflare, Inc."}},
@@ -48,14 +48,29 @@ var knownOfficialSources = map[string]knownSourceSpec{
 	"antigravity":      {homepageURL: "https://antigravity.google/", publishers: []string{"Google", "Google LLC"}},
 }
 
+var knownOfficialProductNames = map[string][]string{
+	"git":          {"gitforwindows"},
+	"vlc":          {"vlcmediaplayer"},
+	"wechat":       {"weixin", "微信"},
+	"微信":           {"weixin", "wechat"},
+	"feishu":       {"feishulauncher"},
+	"飞书":           {"feishu", "feishulauncher"},
+	"baidunetdisk": {"baiduyunguanjiaapplication", "百度网盘"},
+	"百度网盘":         {"baiduyunguanjiaapplication", "baidunetdisk"},
+	"thunder":      {"迅雷"},
+	"迅雷":           {"thunder"},
+}
+
 // ApplyKnownOfficialSource fills available download sources from corroborated
 // product metadata. It does not identify the original installation channel.
 func ApplyKnownOfficialSource(app model.AppEntry, src *model.SourceInfo) bool {
 	if src == nil || app.CustomLocked || strings.HasPrefix(src.ResolvedBy, "manual") ||
-		src.Kind == "cloud_share" || src.MSIXFamily != "" || src.WingetID != "" {
+		src.Kind == "cloud_share" || src.MSIXFamily != "" || src.WingetID != "" ||
+		SourceReviewRequired(app) || src.ResolvedBy == "review_required" {
 		return false
 	}
-	spec, exists := knownOfficialSources[officialProductKey(app.DisplayName)]
+	key, peProduct := officialProductKey(app.DisplayName), officialProductKey(app.PEProductName)
+	spec, exists := knownOfficialSources[key]
 	if !exists {
 		return false
 	}
@@ -65,18 +80,19 @@ func ApplyKnownOfficialSource(app model.AppEntry, src *model.SourceInfo) bool {
 	matchesPublisher := spec.matchesPublisher(app.Publisher)
 	website := publicMetadataURL(src.HomepageURL)
 	catalogWebsite := publicMetadataURL(spec.homepageURL)
-	// Large publishers have many products on one domain. Require a product-
-	// specific URL, a matching registered publisher, or a matching updater repo.
+	// Website metadata can corroborate a product-specific page when the
+	// registered publisher or the signature establishes product identity.
 	matchesWebsite := src.ResolvedBy != "builtin_catalog" && website != nil && catalogWebsite != nil &&
 		strings.EqualFold(website.Hostname(), catalogWebsite.Hostname()) &&
 		(src.ResolvedBy == "registry_url" || src.ResolvedBy == "electron_meta" || src.ResolvedBy == "app_updater_meta") &&
 		(catalogWebsite.Path == "/" || catalogWebsite.Path == "" || website.Path == catalogWebsite.Path) &&
 		(app.Publisher == "" || matchesPublisher || len(spec.publishers) == 0)
-	matchesRepo := src.GitHubRepo != "" && (src.ResolvedBy == "app_updater_meta" || src.ResolvedBy == "electron_meta" || src.ResolvedBy == "registry_url")
-	matchesRegistration := app.DiscoverySource == "registry" && matchesPublisher
+	matchesRepo := src.GitHubRepo != "" && (src.ResolvedBy == "app_updater_meta" || src.ResolvedBy == "electron_meta")
+	matchesRegistration := app.DiscoverySource == "registry" && matchesPublisher &&
+		(peProduct == "" || peProduct == key || slices.Contains(knownOfficialProductNames[key], peProduct))
 	matchesSigner := slices.Contains(app.ClueSignals, "verified_product_signer") && spec.matchesPublisher(app.SignerSubject) &&
-		officialProductKey(app.PEProductName) == officialProductKey(app.DisplayName)
-	if !matchesWebsite && !matchesRepo && !matchesRegistration && !matchesSigner {
+		peProduct == key
+	if !matchesRepo && !matchesRegistration && !matchesSigner {
 		return false
 	}
 	if src.HomepageURL != "" && !matchesWebsite && !matchesRepo {
@@ -99,6 +115,11 @@ func ApplyKnownOfficialSource(app model.AppEntry, src *model.SourceInfo) bool {
 			src.ResolvedBy = "builtin_catalog"
 			src.Confidence = 0.90
 		}
+	}
+	if src.Kind == MetadataWebsiteKind && matchesWebsite {
+		src.Kind, src.ResolvedBy, src.Confidence = "official_web", "builtin_catalog", 0.90
+		src.HomepageURL = spec.homepageURL
+		changed = true
 	}
 	return changed
 }

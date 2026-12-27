@@ -9,7 +9,29 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+
+	"golang.org/x/mod/semver"
 )
+
+func normalizeVer(v string) string {
+	v = strings.TrimSpace(v)
+	if strings.HasPrefix(v, "v") || strings.HasPrefix(v, "V") {
+		return v[1:]
+	}
+	return v
+}
+
+func validReleaseVersions(latest, current string) error {
+	if !semver.IsValid("v"+latest) || !semver.IsValid("v"+current) {
+		return errors.New("无法核对 AppSync 版本号，请稍后重新检查")
+	}
+	return nil
+}
+
+// CompareSemVer follows the same release and prerelease ordering on both OSes.
+func CompareSemVer(a, b string) int {
+	return semver.Compare("v"+normalizeVer(a), "v"+normalizeVer(b))
+}
 
 func releaseAssetName(tag string) string {
 	if runtime.GOOS == "darwin" {

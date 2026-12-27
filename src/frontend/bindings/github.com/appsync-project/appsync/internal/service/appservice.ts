@@ -40,27 +40,43 @@ import * as watcher$0 from "../watcher/models.js";
 // @ts-ignore: Unused imports
 import * as $models from "./models.js";
 
-export function BackupAppToPrivateVault(appID: string, confirmedFolder: string, confirmedRepo: string, confirmedVersion: string): $CancellablePromise<model$0.BackupAsset | null> {
-    return $Call.ByID(2583523558, appID, confirmedFolder, confirmedRepo, confirmedVersion).then(($result: any) => {
+/**
+ * AddPortableDirectory is used only after the user chooses to include this
+ * folder in future scans. A subsequent review binds the new destination.
+ */
+export function AddPortableDirectory(path: string): $CancellablePromise<config$0.PublicConfig | null> {
+    return $Call.ByID(2352412954, path).then(($result: any) => {
         return $$createType1($result);
+    });
+}
+
+export function BackupAppToPrivateVault(appID: string, confirmationID: string): $CancellablePromise<model$0.BackupAsset | null> {
+    return $Call.ByID(2583523558, appID, confirmationID).then(($result: any) => {
+        return $$createType3($result);
+    });
+}
+
+export function CancelAppSelfUpdate(): $CancellablePromise<selfupdate$0.SelfUpdateState> {
+    return $Call.ByID(3376403945).then(($result: any) => {
+        return $$createType4($result);
     });
 }
 
 export function CancelBatchIdentify(): $CancellablePromise<$models.BatchIdentifyState> {
     return $Call.ByID(181145237).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType5($result);
     });
 }
 
 export function CancelInstallBatch(): $CancellablePromise<installer$0.InstallBatchState> {
     return $Call.ByID(3593324822).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType6($result);
     });
 }
 
 export function CheckAllUpdates(): $CancellablePromise<updater$0.CheckAllResult | null> {
     return $Call.ByID(2501080456).then(($result: any) => {
-        return $$createType5($result);
+        return $$createType8($result);
     });
 }
 
@@ -69,7 +85,7 @@ export function CheckAllUpdates(): $CancellablePromise<updater$0.CheckAllResult 
  */
 export function CheckAppSelfUpdate(): $CancellablePromise<selfupdate$0.SelfUpdateInfo> {
     return $Call.ByID(1905554501).then(($result: any) => {
-        return $$createType6($result);
+        return $$createType9($result);
     });
 }
 
@@ -78,31 +94,45 @@ export function CheckAppSelfUpdate(): $CancellablePromise<selfupdate$0.SelfUpdat
  */
 export function CleanAppLeftovers(appID: string, items: uninstaller$0.LeftoverItem[]): $CancellablePromise<uninstaller$0.CleanResult | null> {
     return $Call.ByID(2438220043, appID, items).then(($result: any) => {
-        return $$createType8($result);
+        return $$createType11($result);
     });
 }
 
 export function CompareWithMachine(machineID: string): $CancellablePromise<model$0.DiffResult | null> {
     return $Call.ByID(1063859057, machineID).then(($result: any) => {
-        return $$createType10($result);
+        return $$createType13($result);
     });
 }
 
-export function ConfirmManualEnroll(exePath: string, customName: string, sourceEventID: string): $CancellablePromise<model$0.AppEntry | null> {
-    return $Call.ByID(2220275705, exePath, customName, sourceEventID).then(($result: any) => {
-        return $$createType12($result);
+/**
+ * The only path that may be enrolled is the one shown in a recent preview.
+ * No source is inferred from adjacent download events or the editable label.
+ */
+export function ConfirmManualEnroll(confirmationID: string, customName: string): $CancellablePromise<model$0.AppEntry | null> {
+    return $Call.ByID(2220275705, confirmationID, customName).then(($result: any) => {
+        return $$createType15($result);
+    });
+}
+
+/**
+ * ConnectByLANDevice binds a discovery selection to the advertised computer,
+ * even if its previous IP address has been reassigned since discovery.
+ */
+export function ConnectByLANDevice(ips: string[], port: number, pin: string, machineID: string): $CancellablePromise<$models.PeerConnectResult | null> {
+    return $Call.ByID(2959295201, ips, port, pin, machineID).then(($result: any) => {
+        return $$createType17($result);
     });
 }
 
 export function ConnectByLANPeer(ips: string[], port: number, pin: string): $CancellablePromise<$models.PeerConnectResult | null> {
     return $Call.ByID(2967396987, ips, port, pin).then(($result: any) => {
-        return $$createType14($result);
+        return $$createType17($result);
     });
 }
 
 export function ConnectByPairCode(code: string, customRelayURL: string): $CancellablePromise<$models.PeerConnectResult | null> {
     return $Call.ByID(4074661865, code, customRelayURL).then(($result: any) => {
-        return $$createType14($result);
+        return $$createType17($result);
     });
 }
 
@@ -112,25 +142,25 @@ export function ConsumePendingEnrollPath(): $CancellablePromise<string> {
 
 export function CreateDemoMachine(): $CancellablePromise<syncer$0.MachineSummary[]> {
     return $Call.ByID(2092206055).then(($result: any) => {
-        return $$createType16($result);
+        return $$createType19($result);
     });
 }
 
 export function CreatePublicPairCode(customRelayURL: string): $CancellablePromise<peer$0.ShareStatus> {
     return $Call.ByID(1738629145, customRelayURL).then(($result: any) => {
-        return $$createType17($result);
+        return $$createType20($result);
     });
 }
 
 export function DiscoverLANPeers(): $CancellablePromise<peer$0.DiscoveredPeer[]> {
     return $Call.ByID(491854402).then(($result: any) => {
-        return $$createType19($result);
+        return $$createType22($result);
     });
 }
 
 export function DismissWatcherEvent(id: string): $CancellablePromise<watcher$0.WatcherStatus> {
     return $Call.ByID(2702589871, id).then(($result: any) => {
-        return $$createType20($result);
+        return $$createType23($result);
     });
 }
 
@@ -139,7 +169,7 @@ export function DismissWatcherEvent(id: string): $CancellablePromise<watcher$0.W
  */
 export function GetAPIPresets(): $CancellablePromise<ai$0.APIPreset[]> {
     return $Call.ByID(2109420447).then(($result: any) => {
-        return $$createType22($result);
+        return $$createType25($result);
     });
 }
 
@@ -149,7 +179,7 @@ export function GetAPIPresets(): $CancellablePromise<ai$0.APIPreset[]> {
  */
 export function GetAppIcons(): $CancellablePromise<{ [_ in string]?: string }> {
     return $Call.ByID(2556838196).then(($result: any) => {
-        return $$createType23($result);
+        return $$createType26($result);
     });
 }
 
@@ -158,7 +188,7 @@ export function GetAppIcons(): $CancellablePromise<{ [_ in string]?: string }> {
  */
 export function GetAppSelfUpdateState(): $CancellablePromise<selfupdate$0.SelfUpdateState> {
     return $Call.ByID(2201786790).then(($result: any) => {
-        return $$createType24($result);
+        return $$createType4($result);
     });
 }
 
@@ -169,15 +199,18 @@ export function GetAppVersion(): $CancellablePromise<string> {
     return $Call.ByID(3810338574);
 }
 
+/**
+ * GetBackupScope freezes the list of shareable files without contacting GitHub.
+ */
 export function GetBackupScope(appID: string): $CancellablePromise<$models.BackupScope | null> {
     return $Call.ByID(3772735171, appID).then(($result: any) => {
-        return $$createType26($result);
+        return $$createType28($result);
     });
 }
 
 export function GetBatchIdentifyState(): $CancellablePromise<$models.BatchIdentifyState> {
     return $Call.ByID(1924979514).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType5($result);
     });
 }
 
@@ -186,13 +219,13 @@ export function GetBatchIdentifyState(): $CancellablePromise<$models.BatchIdenti
  */
 export function GetConfig(): $CancellablePromise<config$0.PublicConfig | null> {
     return $Call.ByID(3693496965).then(($result: any) => {
-        return $$createType28($result);
+        return $$createType1($result);
     });
 }
 
 export function GetInstallBatchState(): $CancellablePromise<installer$0.InstallBatchState> {
     return $Call.ByID(1090517919).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType6($result);
     });
 }
 
@@ -205,9 +238,15 @@ export function GetLastScan(): $CancellablePromise<model$0.ScanResult | null> {
     });
 }
 
+export function GetShareActivity(): $CancellablePromise<$models.ShareActivity> {
+    return $Call.ByID(635889507).then(($result: any) => {
+        return $$createType31($result);
+    });
+}
+
 export function GetShareStatus(): $CancellablePromise<peer$0.ShareStatus> {
     return $Call.ByID(2636046496).then(($result: any) => {
-        return $$createType17($result);
+        return $$createType20($result);
     });
 }
 
@@ -217,7 +256,7 @@ export function GetShareStatus(): $CancellablePromise<peer$0.ShareStatus> {
  */
 export function GetUninstallPlan(appID: string): $CancellablePromise<uninstaller$0.UninstallPlan | null> {
     return $Call.ByID(4264870996, appID).then(($result: any) => {
-        return $$createType32($result);
+        return $$createType33($result);
     });
 }
 
@@ -226,28 +265,28 @@ export function GetUninstallPlan(appID: string): $CancellablePromise<uninstaller
  */
 export function GetWatcherStatus(): $CancellablePromise<watcher$0.WatcherStatus> {
     return $Call.ByID(2756926635).then(($result: any) => {
-        return $$createType20($result);
+        return $$createType23($result);
     });
 }
 
 export function IdentifyAppWithAI(appID: string): $CancellablePromise<ai$0.IdentifyResult | null> {
     return $Call.ByID(822545546, appID).then(($result: any) => {
-        return $$createType34($result);
+        return $$createType35($result);
     });
 }
 
 export function InspectExePath(exePath: string): $CancellablePromise<watcher$0.InspectExeResult | null> {
     return $Call.ByID(362474926, exePath).then(($result: any) => {
-        return $$createType36($result);
+        return $$createType37($result);
     });
 }
 
 /**
- * InstallAgentCLI 一键在后台安装指定的官方本地 Agent CLI（自动复用 npm/国内镜像或官方原生安装器）
+ * InstallAgentCLI 使用 npm 安装明确选择的命令行工具
  */
 export function InstallAgentCLI(kind: ai$0.ProviderKind): $CancellablePromise<ai$0.CLIInstallResult> {
     return $Call.ByID(1719356709, kind).then(($result: any) => {
-        return $$createType37($result);
+        return $$createType38($result);
     });
 }
 
@@ -256,7 +295,7 @@ export function InstallAgentCLI(kind: ai$0.ProviderKind): $CancellablePromise<ai
  */
 export function InstallNodeJSLTS(): $CancellablePromise<ai$0.CLIInstallResult> {
     return $Call.ByID(3869296072).then(($result: any) => {
-        return $$createType37($result);
+        return $$createType38($result);
     });
 }
 
@@ -275,21 +314,27 @@ export function LaunchAgentCLILogin(kind: ai$0.ProviderKind): $CancellablePromis
     return $Call.ByID(1475601244, kind);
 }
 
+export function ListLANAuthorizations(): $CancellablePromise<$models.LANAuthorization[]> {
+    return $Call.ByID(4077205058).then(($result: any) => {
+        return $$createType40($result);
+    });
+}
+
 export function ListSyncedMachines(): $CancellablePromise<syncer$0.MachineSummary[]> {
     return $Call.ByID(2710119645).then(($result: any) => {
-        return $$createType16($result);
+        return $$createType19($result);
     });
 }
 
 export function PickExeForEnroll(): $CancellablePromise<watcher$0.InspectExeResult | null> {
     return $Call.ByID(3428496339).then(($result: any) => {
-        return $$createType36($result);
+        return $$createType37($result);
     });
 }
 
 export function PrepareInstall(machine: string, ids: string[], root: string): $CancellablePromise<$models.InstallReview | null> {
     return $Call.ByID(1516993751, machine, ids, root).then(($result: any) => {
-        return $$createType39($result);
+        return $$createType42($result);
     });
 }
 
@@ -298,14 +343,18 @@ export function PrepareInstall(machine: string, ids: string[], root: string): $C
  */
 export function ProbeAIProviders(): $CancellablePromise<ai$0.HealthStatus[]> {
     return $Call.ByID(554966955).then(($result: any) => {
-        return $$createType41($result);
+        return $$createType44($result);
     });
 }
 
 export function RefreshComparison(machineID: string): $CancellablePromise<model$0.DiffResult | null> {
     return $Call.ByID(2711461765, machineID).then(($result: any) => {
-        return $$createType10($result);
+        return $$createType13($result);
     });
+}
+
+export function ReportWindowReady(): $CancellablePromise<void> {
+    return $Call.ByID(3520113898);
 }
 
 /**
@@ -315,12 +364,18 @@ export function RevealInstalledApp(id: string): $CancellablePromise<void> {
     return $Call.ByID(3800220385, id);
 }
 
+export function RevokeLANPeer(machineID: string): $CancellablePromise<peer$0.ShareStatus> {
+    return $Call.ByID(781856574, machineID).then(($result: any) => {
+        return $$createType20($result);
+    });
+}
+
 /**
  * RunStandardUninstall 第一步：启动软件自带卸载程序或 MSIX 卸载并等待完成
  */
 export function RunStandardUninstall(appID: string, confirmationID: string): $CancellablePromise<uninstaller$0.StandardUninstallResult | null> {
     return $Call.ByID(2587500247, appID, confirmationID).then(($result: any) => {
-        return $$createType43($result);
+        return $$createType46($result);
     });
 }
 
@@ -329,7 +384,7 @@ export function RunStandardUninstall(appID: string, confirmationID: string): $Ca
  */
 export function SaveConfig(req: config$0.SaveConfigRequest): $CancellablePromise<config$0.PublicConfig | null> {
     return $Call.ByID(4183792406, req).then(($result: any) => {
-        return $$createType28($result);
+        return $$createType1($result);
     });
 }
 
@@ -338,7 +393,7 @@ export function SaveConfig(req: config$0.SaveConfigRequest): $CancellablePromise
  */
 export function ScanAppLeftovers(appID: string, confirmationID: string): $CancellablePromise<uninstaller$0.LeftoverScanResult | null> {
     return $Call.ByID(996200737, appID, confirmationID).then(($result: any) => {
-        return $$createType45($result);
+        return $$createType48($result);
     });
 }
 
@@ -359,45 +414,51 @@ export function ShouldMinimizeToTray(): $CancellablePromise<boolean> {
 /**
  * StartAppSelfUpdate 启动 AppSync 一键下载、校验、原子替换并自动重启
  */
-export function StartAppSelfUpdate(): $CancellablePromise<selfupdate$0.SelfUpdateState> {
-    return $Call.ByID(414195741).then(($result: any) => {
-        return $$createType24($result);
+export function StartAppSelfUpdate(version: string, asset: string, sha256: string): $CancellablePromise<selfupdate$0.SelfUpdateState> {
+    return $Call.ByID(414195741, version, asset, sha256).then(($result: any) => {
+        return $$createType4($result);
     });
 }
 
 export function StartBatchIdentify(maxCount: number): $CancellablePromise<$models.BatchIdentifyState> {
     return $Call.ByID(411907361, maxCount).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType5($result);
     });
 }
 
 export function StartBatchIdentifyForApps(appIDs: string[]): $CancellablePromise<$models.BatchIdentifyState> {
     return $Call.ByID(1524018604, appIDs).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType5($result);
     });
 }
 
 export function StartBatchInstall(id: string, ids: string[]): $CancellablePromise<installer$0.InstallBatchState> {
     return $Call.ByID(4005391252, id, ids).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType6($result);
     });
 }
 
 export function StartLANShare(): $CancellablePromise<peer$0.ShareStatus> {
     return $Call.ByID(2251495113).then(($result: any) => {
-        return $$createType17($result);
+        return $$createType20($result);
     });
 }
 
 export function StopLANShare(): $CancellablePromise<peer$0.ShareStatus> {
     return $Call.ByID(2701027659).then(($result: any) => {
-        return $$createType17($result);
+        return $$createType20($result);
+    });
+}
+
+export function StopPublicPairing(): $CancellablePromise<peer$0.ShareStatus> {
+    return $Call.ByID(2815175300).then(($result: any) => {
+        return $$createType20($result);
     });
 }
 
 export function SyncNow(confirmedRemoteURL: string): $CancellablePromise<syncer$0.GitSyncStatus | null> {
     return $Call.ByID(108539498, confirmedRemoteURL).then(($result: any) => {
-        return $$createType47($result);
+        return $$createType50($result);
     });
 }
 
@@ -406,7 +467,7 @@ export function SyncNow(confirmedRemoteURL: string): $CancellablePromise<syncer$
  */
 export function TestAIConnection(kind: ai$0.ProviderKind): $CancellablePromise<ai$0.ConnectionTestResult | null> {
     return $Call.ByID(2255571783, kind).then(($result: any) => {
-        return $$createType49($result);
+        return $$createType52($result);
     });
 }
 
@@ -426,7 +487,7 @@ export function ToggleCustomLock(appID: string, locked: boolean): $CancellablePr
 
 export function ToggleWatcher(enable: boolean): $CancellablePromise<watcher$0.WatcherStatus> {
     return $Call.ByID(1381606607, enable).then(($result: any) => {
-        return $$createType20($result);
+        return $$createType23($result);
     });
 }
 
@@ -437,53 +498,56 @@ export function UpdateAppSource(appID: string, githubRepo: string, wingetID: str
 }
 
 // Private type creation functions
-const $$createType0 = model$0.BackupAsset.createFrom;
+const $$createType0 = config$0.PublicConfig.createFrom;
 const $$createType1 = $Create.Nullable($$createType0);
-const $$createType2 = $models.BatchIdentifyState.createFrom;
-const $$createType3 = installer$0.InstallBatchState.createFrom;
-const $$createType4 = updater$0.CheckAllResult.createFrom;
-const $$createType5 = $Create.Nullable($$createType4);
-const $$createType6 = selfupdate$0.SelfUpdateInfo.createFrom;
-const $$createType7 = uninstaller$0.CleanResult.createFrom;
+const $$createType2 = model$0.BackupAsset.createFrom;
+const $$createType3 = $Create.Nullable($$createType2);
+const $$createType4 = selfupdate$0.SelfUpdateState.createFrom;
+const $$createType5 = $models.BatchIdentifyState.createFrom;
+const $$createType6 = installer$0.InstallBatchState.createFrom;
+const $$createType7 = updater$0.CheckAllResult.createFrom;
 const $$createType8 = $Create.Nullable($$createType7);
-const $$createType9 = model$0.DiffResult.createFrom;
-const $$createType10 = $Create.Nullable($$createType9);
-const $$createType11 = model$0.AppEntry.createFrom;
-const $$createType12 = $Create.Nullable($$createType11);
-const $$createType13 = $models.PeerConnectResult.createFrom;
-const $$createType14 = $Create.Nullable($$createType13);
-const $$createType15 = syncer$0.MachineSummary.createFrom;
-const $$createType16 = $Create.Array($$createType15);
-const $$createType17 = peer$0.ShareStatus.createFrom;
-const $$createType18 = peer$0.DiscoveredPeer.createFrom;
+const $$createType9 = selfupdate$0.SelfUpdateInfo.createFrom;
+const $$createType10 = uninstaller$0.CleanResult.createFrom;
+const $$createType11 = $Create.Nullable($$createType10);
+const $$createType12 = model$0.DiffResult.createFrom;
+const $$createType13 = $Create.Nullable($$createType12);
+const $$createType14 = model$0.AppEntry.createFrom;
+const $$createType15 = $Create.Nullable($$createType14);
+const $$createType16 = $models.PeerConnectResult.createFrom;
+const $$createType17 = $Create.Nullable($$createType16);
+const $$createType18 = syncer$0.MachineSummary.createFrom;
 const $$createType19 = $Create.Array($$createType18);
-const $$createType20 = watcher$0.WatcherStatus.createFrom;
-const $$createType21 = ai$0.APIPreset.createFrom;
+const $$createType20 = peer$0.ShareStatus.createFrom;
+const $$createType21 = peer$0.DiscoveredPeer.createFrom;
 const $$createType22 = $Create.Array($$createType21);
-const $$createType23 = $Create.Map($Create.Any, $Create.Any);
-const $$createType24 = selfupdate$0.SelfUpdateState.createFrom;
-const $$createType25 = $models.BackupScope.createFrom;
-const $$createType26 = $Create.Nullable($$createType25);
-const $$createType27 = config$0.PublicConfig.createFrom;
+const $$createType23 = watcher$0.WatcherStatus.createFrom;
+const $$createType24 = ai$0.APIPreset.createFrom;
+const $$createType25 = $Create.Array($$createType24);
+const $$createType26 = $Create.Map($Create.Any, $Create.Any);
+const $$createType27 = $models.BackupScope.createFrom;
 const $$createType28 = $Create.Nullable($$createType27);
 const $$createType29 = model$0.ScanResult.createFrom;
 const $$createType30 = $Create.Nullable($$createType29);
-const $$createType31 = uninstaller$0.UninstallPlan.createFrom;
-const $$createType32 = $Create.Nullable($$createType31);
-const $$createType33 = ai$0.IdentifyResult.createFrom;
-const $$createType34 = $Create.Nullable($$createType33);
-const $$createType35 = watcher$0.InspectExeResult.createFrom;
-const $$createType36 = $Create.Nullable($$createType35);
-const $$createType37 = ai$0.CLIInstallResult.createFrom;
-const $$createType38 = $models.InstallReview.createFrom;
-const $$createType39 = $Create.Nullable($$createType38);
-const $$createType40 = ai$0.HealthStatus.createFrom;
-const $$createType41 = $Create.Array($$createType40);
-const $$createType42 = uninstaller$0.StandardUninstallResult.createFrom;
-const $$createType43 = $Create.Nullable($$createType42);
-const $$createType44 = uninstaller$0.LeftoverScanResult.createFrom;
-const $$createType45 = $Create.Nullable($$createType44);
-const $$createType46 = syncer$0.GitSyncStatus.createFrom;
-const $$createType47 = $Create.Nullable($$createType46);
-const $$createType48 = ai$0.ConnectionTestResult.createFrom;
-const $$createType49 = $Create.Nullable($$createType48);
+const $$createType31 = $models.ShareActivity.createFrom;
+const $$createType32 = uninstaller$0.UninstallPlan.createFrom;
+const $$createType33 = $Create.Nullable($$createType32);
+const $$createType34 = ai$0.IdentifyResult.createFrom;
+const $$createType35 = $Create.Nullable($$createType34);
+const $$createType36 = watcher$0.InspectExeResult.createFrom;
+const $$createType37 = $Create.Nullable($$createType36);
+const $$createType38 = ai$0.CLIInstallResult.createFrom;
+const $$createType39 = $models.LANAuthorization.createFrom;
+const $$createType40 = $Create.Array($$createType39);
+const $$createType41 = $models.InstallReview.createFrom;
+const $$createType42 = $Create.Nullable($$createType41);
+const $$createType43 = ai$0.HealthStatus.createFrom;
+const $$createType44 = $Create.Array($$createType43);
+const $$createType45 = uninstaller$0.StandardUninstallResult.createFrom;
+const $$createType46 = $Create.Nullable($$createType45);
+const $$createType47 = uninstaller$0.LeftoverScanResult.createFrom;
+const $$createType48 = $Create.Nullable($$createType47);
+const $$createType49 = syncer$0.GitSyncStatus.createFrom;
+const $$createType50 = $Create.Nullable($$createType49);
+const $$createType51 = ai$0.ConnectionTestResult.createFrom;
+const $$createType52 = $Create.Nullable($$createType51);

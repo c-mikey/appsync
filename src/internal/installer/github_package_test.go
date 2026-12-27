@@ -127,6 +127,29 @@ func TestGitHubPackageRemainsPinnedAfterPreflight(t *testing.T) {
 	}
 }
 
+func TestOnlyAbsentStableTagsPermitASeparateVersionReview(t *testing.T) {
+	app := model.AppEntry{DisplayName: "Capwise", ExeName: "Capwise.exe", Version: "0.3.30", InstallKind: model.InstallKindInstaller, Source: model.SourceInfo{GitHubRepo: capwiseRepository}}
+	missing := func(context.Context, string, string, string) (*netutil.GitHubRelease, error) {
+		return nil, netutil.ErrGitHubReleaseNotFound
+	}
+	_, err := preflightGitHubPackage(t.Context(), app, app.Version, "", false, missing)
+	if !errors.Is(err, ErrGitHubVersionMissing) {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
+		return
+	}
+	_, err = preflightGitHubPackage(t.Context(), app, app.Version, "", false, func(_ context.Context, _, _, tag string) (*netutil.GitHubRelease, error) {
+		if tag == "v0.3.30" {
+			return &netutil.GitHubRelease{TagName: tag, Assets: []netutil.GitHubAsset{{Name: "Capwise.dmg"}}}, nil
+		}
+		return nil, netutil.ErrGitHubReleaseNotFound
+	})
+	if !errors.Is(err, netutil.ErrGitHubReleaseNotFound) || errors.Is(err, ErrGitHubVersionMissing) {
+		t.Fatal("a missing preview must not substitute another version", err)
+	}
+}
+
 func TestCapwiseWindowsUpdateRequiresCorrespondingPreview(t *testing.T) {
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		t.Skip("Windows x64 only")

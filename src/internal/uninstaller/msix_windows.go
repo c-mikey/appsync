@@ -15,26 +15,19 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/scanner"
 	"golang.org/x/sys/windows"
 )
 
 var msixFamilyPattern = regexp.MustCompile(`(?i)^[a-z0-9.-]{3,50}_[a-z0-9]{13}$`)
-var msixFullNamePattern = regexp.MustCompile(`(?i)^[a-z0-9.-]{3,50}_[0-9.]+_[a-z0-9]+_[a-z0-9.~\-]*_[a-z0-9]{13}$`)
+var msixFullNamePattern = regexp.MustCompile(`(?i)^[a-z0-9.-]{3,50}_\d+\.\d+\.\d+\.\d+_[a-z0-9]+_[a-z0-9.~\-]*_[a-z0-9]{13}$`)
 
 type msixRemovalTarget struct {
 	Main, Removal string
 }
 
 func isRemovableMSIXFamily(family string) bool {
-	if !msixFamilyPattern.MatchString(family) {
-		return false
-	}
-	switch strings.ToLower(family) {
-	case "microsoft.windowsstore_8wekyb3d8bbwe", "microsoft.storepurchaseapp_8wekyb3d8bbwe",
-		"microsoft.desktopappinstaller_8wekyb3d8bbwe", "microsoft.sechealthui_8wekyb3d8bbwe":
-		return false
-	}
-	return true
+	return msixFamilyPattern.MatchString(family) && !scanner.IsWindowsInboxFamily(family)
 }
 
 const loadSystemAppxModule = `
@@ -100,19 +93,29 @@ func captureMSIXTarget(ctx context.Context, family, version string) (msixRemoval
 	out, err := cmd.Output()
 	var target msixRemovalTarget
 	name, _, _ := strings.Cut(family, "_")
-	if err != nil || json.Unmarshal(out, &target) != nil || !target.valid() ||
+	if err != nil || json.Unmarshal(out, &target) != nil || !target.validForFamily(family) ||
 		!strings.HasPrefix(strings.ToLower(target.Main), strings.ToLower(name+"_"+version+"_")) {
 		return msixRemovalTarget{}, errChangedInstallation
 	}
 	return target, nil
 }
 
-func (target msixRemovalTarget) valid() bool {
-	return msixFullNamePattern.MatchString(target.Main) && msixFullNamePattern.MatchString(target.Removal)
+func (target msixRemovalTarget) validForFamily(family string) bool {
+	for _, fullName := range []string{target.Main, target.Removal} {
+		if !msixFullNamePattern.MatchString(fullName) {
+			return false
+		}
+		name, _, _ := strings.Cut(fullName, "_")
+		publisher := fullName[strings.LastIndexByte(fullName, '_')+1:]
+		if !strings.EqualFold(name+"_"+publisher, family) {
+			return false
+		}
+	}
+	return true
 }
 
 func runMSIXUninstall(ctx context.Context, family string, target msixRemovalTarget) StandardUninstallResult {
-	if !isRemovableMSIXFamily(family) || !target.valid() {
+	if !isRemovableMSIXFamily(family) || !target.validForFamily(family) {
 		return StandardUninstallResult{ExitCode: -1, Message: "未能确认可卸载的 Store 应用包"}
 	}
 	windowsDir, err := windows.GetSystemWindowsDirectory()

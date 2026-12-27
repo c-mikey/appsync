@@ -3,6 +3,7 @@ package scanner
 import (
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -135,10 +136,12 @@ func IsMachineUpdaterURL(raw string) bool {
 var (
 	crossPlatformUninstallerNameRe = regexp.MustCompile(`(?i)^(卸载|移除|删除|修复|uninstall\s+|remove\s+|repair\s+)|(卸载程序|仅用做移除|仅用于移除|driver\s*package\s*installer|\bdpinst\b)`)
 	printingDriverRE               = regexp.MustCompile(`(?i)\b(?:printer|printing|print|scanner)\s+drivers?\b|打印(?:机)?驱动|扫描仪驱动`)
+	nvidiaDriverRE                 = regexp.MustCompile(`(?i)^NVIDIA\s+(?:图形驱动程序|HD\s*音频驱动程序|Graphics Driver|HD Audio Driver)\s+\d+(?:\.\d+)+$`)
 	numericVersion                 = regexp.MustCompile(`(?i)^v?\d+(?:\.\d+)*$`)
 	versionedAppDir                = regexp.MustCompile(`(?i)^app-v?\d+(?:\.\d+)+[a-z0-9.+-]*$`)
 	wechatInstallerExe             = regexp.MustCompile(`(?i)^wechat(?:win[_-]\d+(?:\.\d+){2,3}|[_-]devtools[_-]\d+(?:\.\d+){2,4}[_-]win(?:32|64)[_-](?:x64|arm64|ia32))\.exe$`)
 	rhinoSafeModeName              = regexp.MustCompile(`^(?:rhino|rhinoceros)[0-9]*(?:safemode|安全模式)$`)
+	pythonIdleShortcutName         = regexp.MustCompile(`(?i)^idle \(python (\d+\.\d+) (?:32|64)-bit\)$`)
 )
 
 // IsFilteredNoiseEntry 跨平台判断某条目是否为卸载控件、驱动安装器或 AppSync 自身（用于在对比旧版远端快照时过滤脏条目）
@@ -255,9 +258,16 @@ func IsRegistrationOnly(app model.AppEntry) bool {
 }
 
 func isKnownSupportRegistration(app model.AppEntry) bool {
-	return IsRegistrationOnly(app) &&
-		normalizeKey(app.DisplayName) == "uxpwebviewsupport" &&
-		(normalizeKey(app.Publisher) == "adobeinc" || normalizeKey(app.Publisher) == "adobesystemsincorporated")
+	if !IsRegistrationOnly(app) {
+		return false
+	}
+	switch normalizeKey(app.Publisher) {
+	case "adobeinc", "adobesystemsincorporated":
+		return normalizeKey(app.DisplayName) == "uxpwebviewsupport"
+	case "nvidiacorporation":
+		return nvidiaDriverRE.MatchString(strings.TrimSpace(app.DisplayName))
+	}
+	return false
 }
 
 func sameIdentityValue(a, b string) bool {
@@ -266,6 +276,57 @@ func sameIdentityValue(a, b string) bool {
 
 func conflictingIdentityValues(a, b string) bool {
 	return a != "" && b != "" && !strings.EqualFold(a, b)
+}
+
+// SignerCommonName handles the quoted commas in Windows publisher names.
+// Preserve ambiguous or incomplete subjects instead of adopting a partial name.
+func SignerCommonName(subject string) string {
+	if !strings.Contains(strings.ToUpper(subject), "CN=") {
+		return subject
+	}
+	start, quoted := 0, false
+	common := ""
+	for i := 0; i <= len(subject); i++ {
+		if i < len(subject) {
+			switch subject[i] {
+			case '\\':
+				i++
+				if i == len(subject) {
+					return subject
+				}
+				continue
+			case '"':
+				quoted = !quoted
+				continue
+			case ',':
+				if quoted {
+					continue
+				}
+			default:
+				continue
+			}
+		}
+		key, value, found := strings.Cut(strings.TrimSpace(subject[start:i]), "=")
+		if !found || quoted {
+			return subject
+		}
+		start = i + 1
+		if !strings.EqualFold(strings.TrimSpace(key), "CN") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if common != "" || value == "" {
+			return subject
+		}
+		if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+			value = strings.ReplaceAll(value[1:len(value)-1], `""`, `"`)
+		}
+		common = strings.ReplaceAll(value, `\,`, ",")
+	}
+	if common == "" {
+		return subject
+	}
+	return common
 }
 
 // NormalizePublisherKey accounts for punctuation differences in publisher metadata.
@@ -310,6 +371,51 @@ func comparableVersion(version string) string {
 	return version
 }
 
+func snapshotInstallDir(installPath string) string {
+	return path.Clean(strings.ToLower(strings.ReplaceAll(installPath, `\`, `/`)))
+}
+
+func snapshotInstallRoot(dir string) string {
+	if versionedAppDir.MatchString(path.Base(dir)) {
+		return path.Dir(dir)
+	}
+	if parent := path.Dir(dir); path.Base(parent) == "versions" && numericVersion.MatchString(path.Base(dir)) {
+		return path.Dir(parent)
+	}
+	return dir
+}
+
+// SnapshotDuplicateKeys finds records that could share installation evidence.
+// Only IsDuplicateSnapshotEntry decides whether the records actually match.
+func SnapshotDuplicateKeys(app model.AppEntry) []string {
+	var keys []string
+	if family := strings.ToLower(app.Source.MSIXFamily); family != "" && family != "msix_alias" {
+		keys = append(keys, "package:"+family)
+	}
+	if app.InstallKind == model.InstallKindMSIX {
+		return keys
+	}
+	if app.InstallPath != "" {
+		dir := snapshotInstallDir(app.InstallPath)
+		keys = append(keys, "dir:"+dir)
+		if root := snapshotInstallRoot(dir); root != dir {
+			keys = append(keys, "dir:"+root)
+		}
+		if parent := "dir:" + path.Dir(dir); isApplicationBin(path.Base(dir)) && !slices.Contains(keys, parent) {
+			keys = append(keys, parent)
+		}
+	}
+	// The two evidenced legacy aliases can survive even when an old sender
+	// stripped the directory. Keep their candidate groups separate per product.
+	switch strings.ToLower(app.ExeName) {
+	case "acad.exe", "acqmod.exe", "aclauncher.exe":
+		keys = append(keys, "launcher:autocad")
+	case "d5_launcher.exe", "iau.exe":
+		keys = append(keys, "launcher:d5render")
+	}
+	return keys
+}
+
 // IsDuplicateSnapshotEntry recognizes aliases of an installation in a desensitized manifest.
 func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 	if a.InstallKind == model.InstallKindMSIX || b.InstallKind == model.InstallKindMSIX {
@@ -328,24 +434,14 @@ func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 	if a.InstallPath == "" || b.InstallPath == "" {
 		return false
 	}
+	if a.DiscoverySource == "registry" && b.DiscoverySource == "registry" && !strings.EqualFold(a.ExeName, b.ExeName) {
+		return false
+	}
 	if b.DiscoverySource == "registry" && a.DiscoverySource != "registry" {
 		a, b = b, a
 	}
-	nameA, nameB := CanonicalAppKey(a.DisplayName), CanonicalAppKey(b.DisplayName)
-	productA, productB := CanonicalAppKey(a.PEProductName), CanonicalAppKey(b.PEProductName)
-	sameProduct := productA != "" && productA == productB
-	dirA := path.Clean(strings.ToLower(strings.ReplaceAll(a.InstallPath, `\`, `/`)))
-	dirB := path.Clean(strings.ToLower(strings.ReplaceAll(b.InstallPath, `\`, `/`)))
-	root := func(dir string) string {
-		if versionedAppDir.MatchString(path.Base(dir)) {
-			return path.Dir(dir)
-		}
-		if parent := path.Dir(dir); path.Base(parent) == "versions" && numericVersion.MatchString(path.Base(dir)) {
-			return path.Dir(parent)
-		}
-		return dir
-	}
-	rootA, rootB := root(dirA), root(dirB)
+	dirA, dirB := snapshotInstallDir(a.InstallPath), snapshotInstallDir(b.InstallPath)
+	rootA, rootB := snapshotInstallRoot(dirA), snapshotInstallRoot(dirB)
 	linkedLocation := dirA == dirB || (rootA == rootB && (dirA == rootA || dirB == rootB))
 	if a.DiscoverySource == "registry" && b.DiscoverySource != "registry" && launcherPair(a, b) {
 		return linkedLocation || (path.Dir(dirB) == dirA && isApplicationBin(path.Base(dirB)))
@@ -353,6 +449,12 @@ func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 	if !sameIdentityValue(comparableVersion(a.Version), comparableVersion(b.Version)) {
 		return false
 	}
+	if dirA == dirB && (qqpcAccessoryPair(a, b) || pythonIdlePair(a, b)) {
+		return true
+	}
+	nameA, nameB := CanonicalAppKey(a.DisplayName), CanonicalAppKey(b.DisplayName)
+	productA, productB := CanonicalAppKey(a.PEProductName), CanonicalAppKey(b.PEProductName)
+	sameProduct := productA != "" && productA == productB
 	publisherA, publisherB := normalizeKey(a.Publisher), normalizeKey(b.Publisher)
 	if conflictingIdentityValues(publisherA, publisherB) {
 		// Legacy snapshots only recorded one publisher. WinRAR's registration
@@ -374,6 +476,35 @@ func IsDuplicateSnapshotEntry(a, b model.AppEntry) bool {
 	}
 	return (a.DiscoverySource == "registry" && background(b, nameB, productB)) ||
 		(b.DiscoverySource == "registry" && background(a, nameA, productA))
+}
+
+func pythonIdlePair(main, shortcut model.AppEntry) bool {
+	const psf = "pythonsoftwarefoundation"
+	if main.DiscoverySource != "registry" || shortcut.DiscoverySource != "shortcut" ||
+		!strings.EqualFold(main.ExeName, "python.exe") || !strings.EqualFold(shortcut.ExeName, "pythonw.exe") ||
+		CanonicalAppKey(main.DisplayName) != "python" || normalizeKey(main.PEProductName) != "python" || normalizeKey(shortcut.PEProductName) != "python" ||
+		normalizeKey(main.Publisher) != psf || normalizeKey(shortcut.Publisher) != psf ||
+		normalizeKey(main.SignerSubject) != psf || normalizeKey(shortcut.SignerSubject) != psf {
+		return false
+	}
+	parts := pythonIdleShortcutName.FindStringSubmatch(strings.TrimSpace(shortcut.DisplayName))
+	if parts == nil {
+		return false
+	}
+	version := strings.TrimPrefix(strings.ToLower(NormalizeVersion(main.Version)), "v")
+	return version == parts[1] || strings.HasPrefix(version, parts[1]+".")
+}
+
+// The QQ PC Manager bundle includes a separate Software Market launcher.
+// Callers must also confirm matching versions and physical install locations.
+func qqpcAccessoryPair(main, accessory model.AppEntry) bool {
+	const tencent = "tencenttechnologyshenzhencompanylimited"
+	return main.DiscoverySource == "registry" && accessory.DiscoverySource == "shortcut" &&
+		strings.EqualFold(main.ExeName, "QQPCTray.exe") && strings.EqualFold(accessory.ExeName, "QQPCSoftMgr.exe") &&
+		normalizeKey(main.DisplayName) == "腾讯电脑管家" && normalizeKey(accessory.DisplayName) == "软件市场" &&
+		normalizeKey(main.PEProductName) == "腾讯电脑管家" && normalizeKey(accessory.PEProductName) == "软件市场启动器" &&
+		normalizeKey(main.Publisher) == "腾讯科技深圳有限公司" && normalizeKey(accessory.Publisher) == "tencent" &&
+		normalizeKey(main.SignerSubject) == tencent && normalizeKey(accessory.SignerSubject) == tencent
 }
 
 // Old inventories could list the D5 background updater as a second

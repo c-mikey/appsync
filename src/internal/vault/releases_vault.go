@@ -57,6 +57,20 @@ func PackageDirToZip(sourceDir, destZipPath string) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
+	return archive.SaveZIP(destZipPath)
+}
+
+// Summary describes only the files that actually passed the archive filter.
+func (p *PortableArchive) Summary() (count int, bytes int64) {
+	for _, file := range p.files {
+		bytes += file.info.Size()
+	}
+	return len(p.files), bytes
+}
+
+// SaveZIP writes a previously reviewed file set. Newly added files must not
+// be incorporated after the user has approved the backup.
+func (archive *PortableArchive) SaveZIP(destZipPath string) (string, int64, error) {
 	if err := os.MkdirAll(filepath.Dir(destZipPath), 0o700); err != nil {
 		return "", 0, err
 	}

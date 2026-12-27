@@ -2,7 +2,55 @@
 
 package scanner
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestRemovableStoreSignedInboxToolsNeverBecomeCandidates(t *testing.T) {
+	inventory := msixInventory{}
+	var packages []msixPackage
+	add := func(family string) {
+		name, _, _ := strings.Cut(family, "_")
+		inventory.Packages = append(inventory.Packages, msixPackageRecord{
+			Name: name, Family: family, SignatureKind: "Store", Status: "Ok",
+			InstallLocation: `C:\Program Files\WindowsApps\` + name,
+		})
+		inventory.StartApps = append(inventory.StartApps, msixStartApp{Name: "计算器", AppID: family + "!App"})
+		packages = append(packages, msixPackage{Name: "计算器", Family: family})
+	}
+	for _, family := range strings.Fields(windowsInboxFamilies) {
+		if !msixFamilyPattern.MatchString(family) {
+			t.Fatalf("invalid Windows package family %q", family)
+		}
+		add(strings.ToUpper(family))
+	}
+	const thirdParty = "Microsoft.WindowsCalculator_abcdefghijklm"
+	add(thirdParty)
+	if got := inventory.launchablePackages(`C:\Windows`, nil); len(got) != 1 || got[0].Family != thirdParty {
+		t.Fatalf("wrong launchable packages: %+v", got)
+	}
+	got := appendWindowsPackages(nil, packages)
+	if len(got) != 1 || got[0].MSIXFamily != thirdParty {
+		t.Fatalf("wrong candidates: %+v", got)
+	}
+}
+
+func TestWindowsInboxPathDoesNotExcludeOtherPackages(t *testing.T) {
+	t.Setenv("SystemRoot", `D:\Windows`)
+	for path, want := range map[string]bool{
+		`d:\WINDOWS\System32\calc.exe`:    true,
+		`D:\Windows Tools\calc.exe`:       false,
+		`D:\Windows\..\Software\calc.exe`: false,
+		`D:\WindowsApps\Microsoft.WindowsCalculator_11.0.0.0_x64__8wekyb3d8bbwe\CalculatorApp.exe`: true,
+		`D:\WindowsApps\Microsoft.WindowsCalculator_11.0.0.0_x64__0123456789abc\CalculatorApp.exe`: false,
+		`D:\WindowsApps\Vendor.Product_1.2.3.4_x64__8wekyb3d8bbwe\app.exe`:                         false,
+	} {
+		if IsWindowsInboxPath(path) != want {
+			t.Errorf("unexpected Windows path classification for %q", path)
+		}
+	}
+}
 
 func TestMSIXInventoryUsesRegisteredFamilyAndStartApps(t *testing.T) {
 	const family = "Example.Editor_abcdefghijklm"

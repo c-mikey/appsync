@@ -1,9 +1,8 @@
 package config
 
 import (
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -99,11 +98,17 @@ func (s *Store) SyncRepoDir() string {
 }
 
 func (s *Store) Load() (*AppConfig, error) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	return s.loadLocked()
+}
+
+func (s *Store) loadLocked() (*AppConfig, error) {
 	raw, err := os.ReadFile(s.configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			cfg := defaultConfig()
-			if err := s.SaveRaw(cfg); err != nil {
+			if err := s.saveLocked(cfg); err != nil {
 				return nil, err
 			}
 			return cfg, nil
@@ -115,8 +120,18 @@ func (s *Store) Load() (*AppConfig, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("读取配置失败，原文件已保留: %w", err)
 	}
-	if cfg.MachineID == "" {
+	if strings.TrimSpace(cfg.MachineID) == "" {
+		// Retain unknown fields when repairing a legacy file. A new ID must
+		// survive a restart before it is advertised or paired with another PC.
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			return nil, fmt.Errorf("配置文件内容无效，已保留原文件")
+		}
 		cfg.MachineID = generateMachineID()
+		fields["machineId"], _ = json.Marshal(cfg.MachineID)
+		if err := s.saveLocked(fields); err != nil {
+			return nil, fmt.Errorf("无法保存本机标识: %w", err)
+		}
 	}
 	if cfg.MachineName == "" {
 		cfg.MachineName, _ = os.Hostname()
@@ -125,7 +140,13 @@ func (s *Store) Load() (*AppConfig, error) {
 }
 
 func (s *Store) SaveRaw(cfg *AppConfig) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	return s.saveLocked(cfg)
+}
+
+func (s *Store) saveLocked(value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -150,18 +171,54 @@ func (s *Store) SaveRaw(cfg *AppConfig) error {
 func (s *Store) SetWatcherPaused(paused bool) error {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
-	cfg, err := s.Load()
+	cfg, err := s.loadLocked()
 	if err != nil {
 		return err
 	}
 	cfg.WatcherPaused = paused
-	return s.SaveRaw(cfg)
+	return s.saveLocked(cfg)
+}
+
+// AppendPortableDirectory modifies only this collection. An installation
+// dialog must not overwrite changes made since it was opened, including keys.
+func (s *Store) AppendPortableDirectory(dir, previousDefault string) (*PublicConfig, error) {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	cfg, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	added, err := cleanDirs([]string{dir})
+	if err != nil {
+		return nil, err
+	}
+	if len(added) != 1 {
+		return nil, fmt.Errorf("请选择本地文件夹")
+	}
+	chosen := added[0]
+	if info, err := os.Stat(chosen); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("所选文件夹不存在或无法访问")
+	}
+	roots := cfg.PortableDirs
+	if len(roots) == 0 && previousDefault != "" {
+		roots = []string{previousDefault}
+	}
+	for _, root := range roots {
+		if filepath.Clean(root) == chosen || runtime.GOOS == "windows" && strings.EqualFold(filepath.Clean(root), chosen) {
+			return s.ToPublic(cfg), nil
+		}
+	}
+	cfg.PortableDirs = append(roots, chosen)
+	if err := s.saveLocked(cfg); err != nil {
+		return nil, err
+	}
+	return s.ToPublic(cfg), nil
 }
 
 func (s *Store) Update(req SaveConfigRequest) (*PublicConfig, error) {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
-	cfg, err := s.Load()
+	cfg, err := s.loadLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -169,15 +226,32 @@ func (s *Store) Update(req SaveConfigRequest) (*PublicConfig, error) {
 		cfg.MachineName = strings.TrimSpace(req.MachineName)
 	}
 	cfg.SyncRepoURL = strings.TrimSpace(req.SyncRepoURL)
-	cfg.PortableDirs = cleanDirs(req.PortableDirs)
-	cfg.ExtraDownloadDirs = cleanDirs(req.ExtraDownloadDirs)
+	if cfg.PortableDirs, err = cleanDirs(req.PortableDirs); err != nil {
+		return nil, fmt.Errorf("便携软件目录: %w", err)
+	}
+	if cfg.ExtraDownloadDirs, err = cleanDirs(req.ExtraDownloadDirs); err != nil {
+		return nil, fmt.Errorf("下载监听目录: %w", err)
+	}
 	cfg.EnableCloudLinkClip = req.EnableCloudLinkClip
 	cfg.MinimizeToTrayOnClose = req.MinimizeToTrayOnClose
 	if req.ActiveAIProvider != "" {
 		cfg.ActiveAIProvider = req.ActiveAIProvider
 	}
 	cfg.APIPresetID = strings.TrimSpace(req.APIPresetID)
-	cfg.OpenAIBaseURL = strings.TrimSpace(req.OpenAIBaseURL)
+	base := strings.TrimRight(strings.TrimSpace(req.OpenAIBaseURL), "/")
+	if base != "" {
+		if err := ai.ValidateAPIEndpoint(base); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.EncryptedAPIKey != "" && strings.TrimSpace(req.APIKey) == "" &&
+		base != strings.TrimRight(strings.TrimSpace(cfg.OpenAIBaseURL), "/") {
+		return nil, fmt.Errorf("更换服务地址后，请重新填写 API 密钥或清除原密钥")
+	}
+	if base == "" && (cfg.EncryptedAPIKey != "" || strings.TrimSpace(req.APIKey) != "") && req.APIKey != "__CLEAR__" {
+		return nil, fmt.Errorf("保存 API 密钥前，请先填写服务地址")
+	}
+	cfg.OpenAIBaseURL = base
 	cfg.OpenAIModel = strings.TrimSpace(req.OpenAIModel)
 	cfg.CustomCLICmd = strings.TrimSpace(req.CustomCLICmd)
 	cfg.CustomCLIArgs = strings.TrimSpace(req.CustomCLIArgs)
@@ -202,7 +276,7 @@ func (s *Store) Update(req SaveConfigRequest) (*PublicConfig, error) {
 		cfg.EncryptedGitHubToken = base64.StdEncoding.EncodeToString(enc)
 	}
 
-	if err := s.SaveRaw(cfg); err != nil {
+	if err := s.saveLocked(cfg); err != nil {
 		return nil, err
 	}
 	return s.ToPublic(cfg), nil
@@ -287,9 +361,10 @@ func defaultConfig() *AppConfig {
 		MachineName:           host,
 		PortableDirs:          dirs,
 		ExtraDownloadDirs:     []string{},
+		WatcherPaused:         true,
 		EnableCloudLinkClip:   false,
 		MinimizeToTrayOnClose: true,
-		ActiveAIProvider:      ai.DetectBestLocalProvider(),
+		ActiveAIProvider:      ai.ProviderDisabled,
 		APIPresetID:           "deepseek",
 		OpenAIBaseURL:         "https://api.deepseek.com/v1",
 		OpenAIModel:           "deepseek-chat",
@@ -297,25 +372,12 @@ func defaultConfig() *AppConfig {
 }
 
 func generateMachineID() string {
-	host, _ := os.Hostname()
-	slug := strings.ToLower(strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			return r
-		}
-		if r >= 'A' && r <= 'Z' {
-			return r + 32
-		}
-		return '-'
-	}, host))
-	slug = strings.Trim(slug, "-")
-	if slug == "" {
-		slug = "win-pc"
-	}
-	sum := sha256.Sum256([]byte(host + "|" + os.Getenv("PROCESSOR_IDENTIFIER")))
-	return slug + "-" + hex.EncodeToString(sum[:2])
+	// Names and processor models commonly repeat on office PCs. Identity
+	// belongs to this installation and survives renames and upgrades.
+	return "pc-" + strings.ToLower(rand.Text())
 }
 
-func cleanDirs(dirs []string) []string {
+func cleanDirs(dirs []string) ([]string, error) {
 	seen := make(map[string]bool)
 	out := make([]string, 0, len(dirs))
 	for _, d := range dirs {
@@ -323,11 +385,26 @@ func cleanDirs(dirs []string) []string {
 		if d == "" {
 			continue
 		}
-		low := strings.ToLower(d)
+		if !filepath.IsAbs(d) || strings.ContainsRune(d, '\x00') {
+			return nil, fmt.Errorf("请选择完整路径，不能用相对路径")
+		}
+		d = filepath.Clean(d)
+		if d == filepath.Dir(d) || (runtime.GOOS == "windows" && strings.HasPrefix(d, `\\`)) {
+			return nil, fmt.Errorf("请选择本地磁盘中的具体文件夹")
+		}
+		if st, err := os.Stat(d); err == nil && !st.IsDir() {
+			return nil, fmt.Errorf("请选择文件夹，不能选择文件")
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("无法访问所选文件夹: %w", err)
+		}
+		low := d
+		if runtime.GOOS == "windows" {
+			low = strings.ToLower(d)
+		}
 		if !seen[low] {
 			seen[low] = true
 			out = append(out, d)
 		}
 	}
-	return out
+	return out, nil
 }

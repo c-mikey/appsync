@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"os/exec"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -16,6 +16,7 @@ type shortcutItem struct {
 	ShortcutName string `json:"ShortcutName"`
 	TargetPath   string `json:"TargetPath"`
 	IconLocation string `json:"IconLocation"`
+	PythonIdle   bool   `json:"PythonIdle"`
 }
 
 type peMeta struct {
@@ -35,76 +36,94 @@ func hiddenPSCmd(ctx context.Context, script string) *exec.Cmd {
 }
 
 func scanShortcuts(ctx context.Context) []shortcutItem {
+	volumes := make(shortcutVolumes)
+	defer volumes.close()
+	return scanShortcutFallback(ctx, volumes, volumes.files(ctx, desktopShortcutDirectories()))
+}
+
+func scanShortcutFallback(ctx context.Context, volumes shortcutVolumes, paths []string) []shortcutItem {
+	if len(paths) == 0 {
+		return nil
+	}
 	const ps = `
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$dirs = @(
-  "$env:APPDATA\Microsoft\Windows\Start Menu\Programs",
-  "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
-  "$env:USERPROFILE\Desktop",
-  "$env:PUBLIC\Desktop",
-  "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
-)
+$paths = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $ws = New-Object -ComObject WScript.Shell
 $out = @()
-foreach ($d in $dirs) {
-  if (Test-Path $d) {
-    Get-ChildItem -Path $d -Filter *.lnk -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-      try {
-        $sc = $ws.CreateShortcut($_.FullName)
-        if ($sc.TargetPath -and $sc.TargetPath.ToLowerInvariant().EndsWith('.exe') -and (Test-Path -LiteralPath $sc.TargetPath -PathType Leaf)) {
-          $icon = ""
-          if (-not $sc.Arguments) { $icon = $sc.IconLocation }
-          $out += [PSCustomObject]@{ ShortcutName = $_.BaseName; TargetPath = $sc.TargetPath; IconLocation = $icon }
-        }
-      } catch {}
-    }
-  }
+foreach ($path in $paths) {
+  try {
+    $sc = $ws.CreateShortcut($path)
+    $out += [PSCustomObject]@{ Path = $path; TargetPath = $sc.TargetPath; Arguments = $sc.Arguments; IconLocation = $sc.IconLocation }
+  } catch {}
 }
-$out | ConvertTo-Json -Compress
+ConvertTo-Json -InputObject $out -Compress
 `
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	out, err := hiddenPSCmd(cctx, ps).Output()
+	input, err := json.Marshal(paths)
 	if err != nil {
 		return nil
 	}
-	raw := strings.TrimSpace(string(out))
-	if raw == "" {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := hiddenPSCmd(cctx, ps)
+	cmd.Stdin = bytes.NewReader(input)
+	out, err := cmd.Output()
+	if err != nil {
 		return nil
 	}
-	var list []shortcutItem
-	if strings.HasPrefix(raw, "{") {
-		var single shortcutItem
-		if json.Unmarshal([]byte(raw), &single) == nil {
-			return []shortcutItem{single}
+	var results []struct {
+		Path string
+		shortcutProperties
+	}
+	if json.Unmarshal(out, &results) != nil {
+		return nil
+	}
+	items := make([]shortcutItem, 0, len(results))
+	for _, result := range results {
+		if item, ok := volumes.item(result.Path, result.shortcutProperties); ok {
+			items = append(items, item)
 		}
-		return nil
 	}
-	_ = json.Unmarshal([]byte(raw), &list)
-	return list
+	return items
 }
 
-// batchOfflinePEAndCertInfo 离线批量提取 PE VersionInfo 与 X.509 签名主体（无 CRL 在线阻塞，<1s 完成）
+// batchOfflinePEAndCertInfo reads version resources and embedded signer names
+// offline. Authenticode trust is verified independently by the caller.
 func batchOfflinePEAndCertInfo(ctx context.Context, exePaths []string) map[string]peMeta {
-	if len(exePaths) == 0 {
-		return map[string]peMeta{}
-	}
+	result, fallback := nativePEBatch(ctx, exePaths)
+	maps.Copy(result, readPowerShellPEMetadata(ctx, fallback))
+	return result
+}
+
+func nativePEBatch(ctx context.Context, exePaths []string) (map[string]peMeta, []string) {
 	seen := make(map[string]bool, len(exePaths))
-	uniq := make([]string, 0, len(exePaths))
+	result := make(map[string]peMeta, len(exePaths))
+	var fallback []string
 	for _, p := range exePaths {
+		if ctx.Err() != nil {
+			break
+		}
 		if p == "" {
 			continue
 		}
-		low := windowsPathKey(p)
-		if !seen[low] {
-			seen[low] = true
-			uniq = append(uniq, p)
+		key := windowsPathKey(p)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if meta, ok := readNativePEMetadata(p); ok {
+			result[key] = meta
+		} else {
+			fallback = append(fallback, p)
 		}
 	}
-	if len(uniq) == 0 {
-		return map[string]peMeta{}
-	}
+	return result, fallback
+}
 
+func readPowerShellPEMetadata(ctx context.Context, paths []string) map[string]peMeta {
+	if len(paths) == 0 || ctx.Err() != nil {
+		return nil
+	}
 	const ps = `
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -139,7 +158,7 @@ foreach ($p in $paths) {
 }
 $res | ConvertTo-Json -Depth 3 -Compress
 `
-	inBytes, _ := json.Marshal(uniq)
+	inBytes, _ := json.Marshal(paths)
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := hiddenPSCmd(cctx, ps)

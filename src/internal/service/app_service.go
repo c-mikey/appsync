@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -21,13 +20,14 @@ import (
 	"github.com/appsync-project/appsync/internal/peer"
 	"github.com/appsync-project/appsync/internal/scanner"
 	"github.com/appsync-project/appsync/internal/selfupdate"
+	"github.com/appsync-project/appsync/internal/syncer"
 	"github.com/appsync-project/appsync/internal/uninstaller"
-	"github.com/appsync-project/appsync/internal/vault"
 	"github.com/appsync-project/appsync/internal/watcher"
 )
 
 // AppOverride 保存在本地 data/app-overrides.json 的个性化标记（AI/手动修正来源、自定义锁定、私有兜底包）
 type AppOverride struct {
+	Identity     *overrideIdentity  `json:"identity,omitempty"`
 	CustomLocked bool               `json:"customLocked,omitempty"`
 	BackupAsset  *model.BackupAsset `json:"backupAsset,omitempty"`
 	Source       *model.SourceInfo  `json:"source,omitempty"`
@@ -76,16 +76,23 @@ type AppService struct {
 	mu                      sync.RWMutex
 	uninstallReviewRevision uint64
 	pendingUninstall        uninstallConfirmation
-	scanMu                  sync.Mutex
+	scanMu                  scanGate
 	updateMu                sync.Mutex
+	updateGeneration        uint64
+	updateCancel            context.CancelFunc
+	clientUpdateMu          sync.Mutex
 	sourceRevision          map[string]uint64
 	pendingInstall          *installPlan
+	pendingBackup           *backupReview
+	pendingEnrollment       *enrollmentReview
 	confirmedDiffs          map[string]model.DiffResult
 	pairedStoreMu           sync.Mutex
 	peerCacheMu             sync.Mutex
+	localIconMu             sync.Mutex
 	checkedUpdates          map[string]checkedUpdate
 	store                   *config.Store
 	lastScan                *model.ScanResult
+	peerScanRevision        uint64
 	localMeta               map[string]scanner.LocalAppMeta // 仅存内存，绝不同步至 GitHub
 	peerIcons               map[string]map[string]string    // machineId -> appId -> data:image/png;base64,...
 	peerMgr                 *peer.Manager
@@ -93,6 +100,7 @@ type AppService struct {
 	watchEng                *watcher.Engine
 	selfUpdMgr              *selfupdate.Manager
 	quitFn                  func()
+	readyFn                 func()
 	batchAIState            BatchIdentifyState
 	batchAICancel           context.CancelFunc
 	pendingEnroll           string
@@ -108,15 +116,17 @@ func NewAppService(store *config.Store) *AppService {
 		selfUpdMgr: selfupdate.NewManager(),
 	}
 	svc.loadAllPeerIconsFromDisk()
-	// 默认启动低功耗后台事件监听（多下载目录 ADS + 浏览器历史 + 网盘链接记忆 + 新解压绿色目录 + 新装软件）
+	// 保留用户的本机记录选项。下载记录不会用来推断软件来源。
 	if cfg, err := store.Load(); err == nil && !cfg.WatcherPaused {
 		svc.watchEng.Start(svc.portableRoots(cfg.PortableDirs), cfg.ExtraDownloadDirs, cfg.EnableCloudLinkClip)
 	}
 	svc.peerMgr = peer.NewManager(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
 		return svc.sharedScan(false)
 	})
-	svc.peerMgr.SetFreshManifestProvider(func() (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
-		return svc.sharedScan(true)
+	svc.peerMgr.SetSummaryProvider(svc.shareSummary)
+	svc.peerMgr.SetOnLANRouteChanged(svc.saveLANAuthorizationState)
+	svc.peerMgr.SetFreshManifestProviderWithContext(func(ctx context.Context) (model.MachineManifest, map[string]scanner.LocalAppMeta, error) {
+		return svc.sharedScanWithContext(ctx, true)
 	})
 	svc.peerMgr.SetPortableRootsProvider(func() []string {
 		cfg, err := svc.store.Load()
@@ -129,12 +139,13 @@ func NewAppService(store *config.Store) *AppService {
 		return scanner.CompactIconsForTransfer(svc.extractLocalAppIcons(true), 48, 0)
 	})
 	svc.peerMgr.SetOnIncomingPeer(func(bundle peer.PeerBundle, _ peer.PairedPeerInfo) error {
-		if err := svc.savePeerBundle(bundle); err != nil {
+		if err := svc.savePairedBundle(bundle); err != nil {
 			return err
 		}
 		return svc.savePairedPeersToDisk()
 	})
 	svc.loadPairedPeersFromDisk()
+	svc.restoreLANRevocations()
 	return svc
 }
 
@@ -228,12 +239,16 @@ func (s *AppService) loadAllPeerIconsFromDisk() {
 		}
 		var m map[string]string
 		if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+			machineID := strings.TrimSuffix(e.Name(), ".json")
+			// Older caches can keep icons for entries filtered out on read.
+			if manifest, err := syncer.LoadMachineByID(s.peerCacheDir(), machineID); err == nil {
+				m = peer.ManifestIcons(*manifest, m)
+			}
 			for id, data := range m {
 				if !scanner.IsUsableAppIcon(data) {
 					delete(m, id)
 				}
 			}
-			machineID := strings.TrimSuffix(e.Name(), ".json")
 			loaded[machineID] = m
 		}
 	}
@@ -246,8 +261,19 @@ func (s *AppService) loadAllPeerIconsFromDisk() {
 	}
 }
 
+// PrepareInitialInventory overlaps the same fresh scan requested by the UI
+// with WebView startup. Never restore a stale inventory from a previous run.
+func PrepareInitialInventory(s *AppService) {
+	s.extractLocalAppIcons(false)
+}
+
 func (s *AppService) extractLocalAppIcons(sharedOnly bool) map[string]string {
-	_, _ = s.GetLastScan()
+	if _, err := s.GetLastScan(); err != nil {
+		return map[string]string{}
+	}
+	// Serialize cold extraction into the same cache, independent of s.mu.
+	s.localIconMu.Lock()
+	defer s.localIconMu.Unlock()
 	s.mu.RLock()
 	metaCopy := make(map[string]scanner.LocalAppMeta, len(s.localMeta))
 	if sharedOnly {
@@ -294,7 +320,17 @@ func (s *AppService) GetLastScan() (*model.ScanResult, error) {
 	if cached != nil {
 		return cached, nil
 	}
-	return s.ScanLocalApps()
+	// Another reader or an explicit refresh may have filled the cache while
+	// this first read waited. Installation and removal still force fresh scans.
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	s.mu.RLock()
+	cached = s.lastScan
+	s.mu.RUnlock()
+	if cached != nil {
+		return cached, nil
+	}
+	return s.scanLocalAppsLocked(context.Background())
 }
 
 // GetAPIPresets 返回国内外主流大模型一键预设（DeepSeek / Kimi / 阿里百炼 / 腾讯混元 / 智谱 / 豆包 / OpenAI / Ollama 等）
@@ -328,7 +364,7 @@ func (s *AppService) buildProvider(cfg *config.AppConfig, kind ai.ProviderKind) 
 			Model:    cfg.OpenAIModel,
 		}), nil
 	default:
-		return nil, errors.New("当前 AI 引擎已禁用，请在「AI 引擎设置」中选择本地 Agent 或填入 API Key")
+		return nil, errors.New("请先在「设置 → AI 查源」中选择查源方式")
 	}
 }
 
@@ -365,7 +401,7 @@ func (s *AppService) ProbeAIProviders() []ai.HealthStatus {
 	return out
 }
 
-// InstallAgentCLI 一键在后台安装指定的官方本地 Agent CLI（自动复用 npm/国内镜像或官方原生安装器）
+// InstallAgentCLI 使用 npm 安装明确选择的命令行工具
 func (s *AppService) InstallAgentCLI(kind ai.ProviderKind) ai.CLIInstallResult {
 	return ai.InstallCLI(context.Background(), kind)
 }
@@ -429,11 +465,18 @@ func (s *AppService) cleanupRoots() (string, []string, error) {
 
 func (s *AppService) lockCleanup() error {
 	if !s.cleanupMu.TryLock() {
-		return errors.New("正在执行卸载或清理，请等待当前操作完成")
+		return errors.New("正在执行备份、卸载或清理，请等待当前操作完成")
 	}
 	if s.installMgr != nil && s.installMgr.GetState().Running {
 		s.cleanupMu.Unlock()
 		return errors.New("正在安装软件，请在安装完成后重新核对")
+	}
+	if s.selfUpdMgr != nil {
+		switch s.selfUpdMgr.GetState().Stage {
+		case "downloading", "verifying", "applying", "restarting":
+			s.cleanupMu.Unlock()
+			return errors.New("AppSync 正在更新，请等待更新结束")
+		}
 	}
 	return nil
 }
@@ -455,9 +498,7 @@ func (s *AppService) RunStandardUninstall(appID, confirmationID string) (*uninst
 	s.cleanup = cleanupSession{}
 	meta := confirmation.meta
 	res := confirmation.target.RunStandardUninstall(context.Background(), meta, append([]string{root}, dirs...)...)
-	if res.Success && !res.Skipped && uninstaller.VerifyRemoved(meta) == nil {
-		s.cleanup = cleanupSession{id: appID, meta: meta, expires: time.Now().Add(15 * time.Minute)}
-	}
+	s.startCleanupReview(meta, &res)
 	return &res, nil
 }
 
@@ -512,6 +553,9 @@ func (s *AppService) ScanAppLeftovers(appID, confirmationID string) (*uninstalle
 		return nil, errUninstallTargetChanged
 	}
 	res := s.scanCleanupTargets(meta, root, dirs)
+	if _, err := s.cleanupMeta(appID); err != nil {
+		return nil, err
+	}
 	previewID := rand.Text()
 	for i := range res.Items {
 		res.Items[i].ID = fmt.Sprintf("%s-%d", previewID, i)
@@ -522,6 +566,12 @@ func (s *AppService) ScanAppLeftovers(appID, confirmationID string) (*uninstalle
 
 // CleanAppLeftovers 第三步：安全清理选中残留（文件移入 Windows 回收站，注册表先导出 .reg 备份）
 func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.LeftoverItem) (*uninstaller.CleanResult, error) {
+	return s.cleanAppLeftovers(appID, items, s.ScanLocalApps, uninstaller.CleanLeftovers)
+}
+
+func (s *AppService) cleanAppLeftovers(appID string, items []uninstaller.LeftoverItem,
+	refreshInventory func() (*model.ScanResult, error), execute cleanupExecutor,
+) (*uninstaller.CleanResult, error) {
 	if err := s.lockCleanup(); err != nil {
 		return nil, err
 	}
@@ -530,14 +580,15 @@ func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.Leftove
 	if err != nil {
 		return nil, err
 	}
-	if err := uninstaller.ValidatePreview(items, s.cleanup.preview); err != nil {
+	preview, err := s.takeCleanupPreview(items)
+	if err != nil {
 		return nil, err
 	}
 	root, dirs, err := s.cleanupRoots()
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.ScanLocalApps(); err != nil {
+	if _, err := refreshInventory(); err != nil {
 		return nil, err
 	}
 	if _, err := s.cleanupMeta(appID); err != nil {
@@ -545,12 +596,12 @@ func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.Leftove
 		return nil, err
 	}
 	current := s.scanCleanupTargets(meta, root, dirs)
-	selected, err := uninstaller.ResolvePreview(items, s.cleanup.preview, current.Items)
+	selected, err := uninstaller.ResolvePreview(items, preview, current.Items)
 	if err != nil {
 		return nil, err
 	}
 	backupRoot := filepath.Join(s.store.DataDir(), "uninstall-backups")
-	res := uninstaller.CleanLeftovers(context.Background(), backupRoot, meta.DisplayName, selected, dirs, func(item uninstaller.LeftoverItem) error {
+	res := execute(context.Background(), backupRoot, meta.DisplayName, selected, dirs, func(item uninstaller.LeftoverItem) error {
 		if _, err := s.cleanupMeta(appID); err != nil {
 			return err
 		}
@@ -571,7 +622,9 @@ func (s *AppService) CleanAppLeftovers(appID string, items []uninstaller.Leftove
 		}
 		return nil
 	})
-	s.cleanup = cleanupSession{}
+	if res.FailedCount == 0 {
+		s.cleanup = cleanupSession{}
+	}
 	return &res, nil
 }
 
@@ -593,7 +646,21 @@ func (s *AppService) GetShareStatus() peer.ShareStatus {
 }
 
 func (s *AppService) StartLANShare() (peer.ShareStatus, error) {
-	return s.peerMgr.StartLANShare()
+	if _, err := s.GetLastScan(); err != nil {
+		return s.peerMgr.GetStatus(), err
+	}
+	// Paired devices may still have our previous OS-assigned port. The
+	// preference is local and optional, never part of the shared manifest.
+	path := filepath.Join(s.store.DataDir(), "lan-port.json")
+	var previous int
+	if raw, err := os.ReadFile(path); err == nil && json.Unmarshal(raw, &previous) == nil {
+		s.peerMgr.RestoreLANPort(previous)
+	}
+	status, err := s.peerMgr.StartLANShare()
+	if err == nil && status.Hosting && status.Port != previous {
+		_ = writePrivateJSON(path, status.Port)
+	}
+	return status, err
 }
 
 func (s *AppService) StopLANShare() peer.ShareStatus {
@@ -614,11 +681,20 @@ func (s *AppService) CreatePublicPairCode(customRelayURL string) (peer.ShareStat
 }
 
 func (s *AppService) ConnectByLANPeer(ips []string, port int, pin string) (*PeerConnectResult, error) {
-	bundle, info, err := s.peerMgr.ConnectByLANTarget(context.Background(), ips, port, pin)
+	return s.finishLANPairing(s.peerMgr.ConnectByLANTarget(context.Background(), ips, port, pin))
+}
+
+// ConnectByLANDevice binds a discovery selection to the advertised computer,
+// even if its previous IP address has been reassigned since discovery.
+func (s *AppService) ConnectByLANDevice(ips []string, port int, pin, machineID string) (*PeerConnectResult, error) {
+	return s.finishLANPairing(s.peerMgr.ConnectByLANDevice(context.Background(), ips, port, pin, machineID))
+}
+
+func (s *AppService) finishLANPairing(bundle *peer.PeerBundle, info *peer.PairedPeerInfo, err error) (*PeerConnectResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.savePeerBundle(*bundle); err != nil {
+	if err := s.savePairedBundle(*bundle); err != nil {
 		return nil, err
 	}
 	if err := s.savePairedPeersToDisk(); err != nil {
@@ -640,7 +716,7 @@ func (s *AppService) ConnectByPairCode(code string, customRelayURL string) (*Pee
 	if err != nil {
 		return nil, err
 	}
-	if err := s.savePeerBundle(*bundle); err != nil {
+	if err := s.savePairedBundle(*bundle); err != nil {
 		return nil, err
 	}
 	if err := s.savePairedPeersToDisk(); err != nil {
@@ -684,21 +760,56 @@ func RegisterQuitHandler(s *AppService, fn func()) {
 	s.mu.Unlock()
 }
 
+func RegisterWindowReadyHandler(s *AppService, fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readyFn = fn
+}
+
+func (s *AppService) ReportWindowReady() {
+	s.mu.Lock()
+	fn := s.readyFn
+	s.readyFn = nil
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // GetAppVersion 返回当前 AppSync 客户端版本号
 func (s *AppService) GetAppVersion() string {
 	return s.selfUpdMgr.GetCurrentVersion()
 }
 
 // CheckAppSelfUpdate 检查 GitHub Releases 是否有新版 AppSync 可更新
-func (s *AppService) CheckAppSelfUpdate() (selfupdate.SelfUpdateInfo, error) {
-	cfg, _ := s.store.Load()
+func (s *AppService) CheckAppSelfUpdate(ctx context.Context) (selfupdate.SelfUpdateInfo, error) {
+	if !s.clientUpdateMu.TryLock() {
+		return selfupdate.SelfUpdateInfo{}, errors.New("正在检查 AppSync 更新")
+	}
+	defer s.clientUpdateMu.Unlock()
+	cfg, err := s.store.Load()
+	if err != nil {
+		return selfupdate.SelfUpdateInfo{}, err
+	}
 	ghToken := s.store.DecryptGitHubToken(cfg)
-	return s.selfUpdMgr.Check(context.Background(), ghToken)
+	return s.selfUpdMgr.Check(ctx, ghToken)
 }
 
 // StartAppSelfUpdate 启动 AppSync 一键下载、校验、原子替换并自动重启
-func (s *AppService) StartAppSelfUpdate() (selfupdate.SelfUpdateState, error) {
-	if s.installMgr.GetState().Running || s.GetBatchIdentifyState().Running {
+func (s *AppService) StartAppSelfUpdate(version, asset, sha256 string) (selfupdate.SelfUpdateState, error) {
+	if err := s.lockCleanup(); err != nil {
+		return selfupdate.SelfUpdateState{}, err
+	}
+	defer s.cleanupMu.Unlock()
+	if !s.clientUpdateMu.TryLock() {
+		return selfupdate.SelfUpdateState{}, errors.New("正在检查更新，请等待检查完成")
+	}
+	defer s.clientUpdateMu.Unlock()
+	st := s.selfUpdMgr.GetState()
+	if st.Stage != "idle" || st.Info == nil || !st.Info.HasUpdate || st.Info.LatestVersion != version || asset == "" || st.Info.AssetName != asset || st.Info.ExpectedSHA256 != sha256 {
+		return st, errors.New("待更新的版本或文件已经变化，请重新检查并确认")
+	}
+	if s.GetBatchIdentifyState().Running {
 		return selfupdate.SelfUpdateState{}, errors.New("请等待安装或批量查源结束后再更新 AppSync")
 	}
 	cfg, err := s.store.Load()
@@ -710,6 +821,10 @@ func (s *AppService) StartAppSelfUpdate() (selfupdate.SelfUpdateState, error) {
 	qfn := s.quitFn
 	s.mu.RUnlock()
 	return s.selfUpdMgr.StartUpdate(ghToken, qfn)
+}
+
+func (s *AppService) CancelAppSelfUpdate() (selfupdate.SelfUpdateState, error) {
+	return s.selfUpdMgr.CancelUpdate()
 }
 
 // GetAppSelfUpdateState 获取当前 AppSync 自更新实时状态与下载进度
@@ -736,86 +851,8 @@ func (s *AppService) ToggleWatcher(enable bool) (watcher.WatcherStatus, error) {
 	return s.watchEng.Start(s.portableRoots(cfg.PortableDirs), cfg.ExtraDownloadDirs, cfg.EnableCloudLinkClip), nil
 }
 
-func (s *AppService) DismissWatcherEvent(id string) watcher.WatcherStatus {
+func (s *AppService) DismissWatcherEvent(id string) (watcher.WatcherStatus, error) {
 	return s.watchEng.DismissEvent(id)
-}
-
-func (s *AppService) PickExeForEnroll() (*watcher.InspectExeResult, error) {
-	path, err := watcher.PickExeDialog(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	if path == "" {
-		return nil, nil
-	}
-	return watcher.InspectExeForEnroll(context.Background(), path)
-}
-
-func (s *AppService) InspectExePath(exePath string) (*watcher.InspectExeResult, error) {
-	return watcher.InspectExeForEnroll(context.Background(), exePath)
-}
-
-func (s *AppService) ConfirmManualEnroll(exePath string, customName string, sourceEventID string) (*model.AppEntry, error) {
-	insp, err := watcher.InspectExeForEnroll(context.Background(), exePath)
-	if err != nil {
-		return nil, err
-	}
-	if insp.Source.DownloadPageURL == "" && sourceEventID != "" {
-		if event, ok := s.watchEng.GetCapturedEvent(sourceEventID); ok && sourceURL(event.SourceURL) {
-			insp.Source.DownloadPageURL = event.SourceURL
-			insp.Source.ShareCode = event.ShareCode
-			if insp.Source.Kind == "unknown" {
-				insp.Source.Kind = "official_web"
-				if event.ShareCode != "" {
-					insp.Source.Kind = "cloud_share"
-				}
-				insp.Source.Confidence = 0.88
-				insp.Source.ResolvedBy = "watcher_event"
-			}
-			insp.ExactSignals = append(insp.ExactSignals, "watcher_event")
-		}
-	}
-
-	rec := watcher.BuildManualRecord(insp, customName)
-	rec.Meta.Manual = true
-	if runtime.GOOS == "windows" {
-		rec.Entry.InstallKind, rec.Meta.InstallKind = model.InstallKindUnknown, model.InstallKindUnknown
-	}
-	if scanner.LooksLikeInstalledApp(rec.Meta.RawExePath) {
-		rec.Entry.InstallKind, rec.Meta.InstallKind = model.InstallKindInstaller, model.InstallKindInstaller
-	}
-	s.scanMu.Lock()
-	if err := watcher.SaveManualRecord(s.store.DataDir(), rec); err != nil {
-		s.scanMu.Unlock()
-		return nil, err
-	}
-	s.scanMu.Unlock()
-	if sourceEventID != "" {
-		s.watchEng.MarkEventEnrolled(sourceEventID)
-	} else {
-		s.watchEng.RecordEvent(watcher.CapturedEvent{
-			Kind:        watcher.EventManualEnrolled,
-			AppName:     rec.Entry.DisplayName,
-			FileName:    rec.Entry.ExeName,
-			DisplayPath: rec.Entry.InstallPath,
-			RawPath:     rec.Meta.RawInstallDir,
-			SourceURL:   rec.Entry.Source.DownloadPageURL,
-			Status:      "enrolled",
-		})
-	}
-	if _, err := s.ScanLocalApps(); err != nil {
-		return nil, fmt.Errorf("已保存手动收录，刷新清单失败: %w", err)
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	path := localPathKey(rec.Meta.RawExePath)
-	for _, app := range s.lastScan.Manifest.Apps {
-		meta := s.localMeta[app.AppID]
-		if localPathKey(meta.RawExePath) == path || (filepath.Ext(path) == ".app" && localPathKey(meta.RawInstallDir) == path) {
-			return &app, nil
-		}
-	}
-	return &rec.Entry, nil
 }
 
 func (s *AppService) IsContextMenuInstalled() bool {
@@ -833,101 +870,6 @@ func (s *AppService) ToggleContextMenu(enable bool) (bool, error) {
 		return watcher.IsContextMenuInstalled(), err
 	}
 	return false, nil
-}
-
-// --- Phase 2B：软件新版本检测、自定义来源防覆盖锁定、GitHub Releases Assets 私有兜底包 ---
-
-type BackupScope struct {
-	Folder     string `json:"folder"`
-	Repository string `json:"repository"`
-	Version    string `json:"version"`
-}
-
-func (s *AppService) GetBackupScope(appID string) (*BackupScope, error) {
-	cfg, err := s.store.Load()
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(cfg.SyncRepoURL) == "" {
-		return nil, errors.New("请先配置用于软件备份的 GitHub 私有仓库")
-	}
-	if _, err := s.GetLastScan(); err != nil {
-		return nil, err
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	idx := s.appIndexLocked(appID)
-	if idx < 0 {
-		return nil, errors.New("找不到要备份的软件")
-	}
-	app := s.lastScan.Manifest.Apps[idx]
-	if !versionMatches(app.Version, app.Version) {
-		return nil, errors.New("无法确认当前软件的版本")
-	}
-	dir, err := peer.PortableShareDir(s.localMeta[appID], s.portableRoots(cfg.PortableDirs))
-	if err != nil {
-		return nil, err
-	}
-	return &BackupScope{Folder: dir, Repository: cfg.SyncRepoURL, Version: app.Version}, nil
-}
-
-func (s *AppService) BackupAppToPrivateVault(appID, confirmedFolder, confirmedRepo, confirmedVersion string) (*model.BackupAsset, error) {
-	if _, err := s.ScanLocalApps(); err != nil {
-		return nil, err
-	}
-	scope, err := s.GetBackupScope(appID)
-	if err != nil {
-		return nil, err
-	}
-	if scope.Folder != confirmedFolder || scope.Repository != confirmedRepo || scope.Version != confirmedVersion {
-		return nil, errors.New("备份范围或版本已变更，请重新确认")
-	}
-	cfg, err := s.store.Load()
-	if err != nil {
-		return nil, err
-	}
-	if cfg.SyncRepoURL != confirmedRepo {
-		return nil, errors.New("备份仓库已变更，请重新确认")
-	}
-	token := s.store.DecryptGitHubToken(cfg)
-	if token == "" {
-		return nil, errors.New("请先设置有权访问该私有仓库的 GitHub Token")
-	}
-	ctx := context.Background()
-	if err := vault.VerifyPrivateGitHubRepository(ctx, scope.Repository, token); err != nil {
-		return nil, err
-	}
-	staging, err := os.MkdirTemp(s.store.DataDir(), ".vault-staging-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(staging)
-	assetName := fmt.Sprintf("pkg-%s.zip", strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(appID))
-	archive := filepath.Join(staging, assetName)
-	defer os.Remove(archive)
-	if _, _, err := vault.PackageDirToZip(scope.Folder, archive); err != nil {
-		return nil, fmt.Errorf("打包软件目录失败: %w", err)
-	}
-	asset, err := vault.UploadAssetToGitHubVault(ctx, scope.Repository, token, archive, assetName)
-	if err != nil {
-		return nil, err
-	}
-	asset.Version = scope.Version
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := s.appIndexLocked(appID)
-	if idx < 0 || !versionMatches(s.lastScan.Manifest.Apps[idx].Version, scope.Version) ||
-		localPathKey(s.localMeta[appID].RawInstallDir) != localPathKey(scope.Folder) {
-		return nil, errors.New("备份已上传，本机软件已变更，请在仓库核对备份附件")
-	}
-	app := s.lastScan.Manifest.Apps[idx]
-	app.BackupAsset = asset
-	if err := s.persistAppOverrideLocked(app, false); err != nil {
-		return nil, fmt.Errorf("备份已上传，保存本机备份记录失败: %w", err)
-	}
-	s.replaceAppLocked(idx, app)
-	return asset, nil
 }
 
 // --- Phase 3：Windows 开机静默托盘自启与托盘关闭策略 ---

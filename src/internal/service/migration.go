@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/appsync-project/appsync/internal/installer"
@@ -13,10 +15,66 @@ import (
 	"github.com/appsync-project/appsync/internal/scanner"
 	"github.com/appsync-project/appsync/internal/syncer"
 	"github.com/appsync-project/appsync/internal/updater"
+	"github.com/appsync-project/appsync/internal/vault"
 )
 
 func (s *AppService) GetInstallBatchState() installer.InstallBatchState {
-	return s.installMgr.GetState()
+	state, requests := s.installMgr.SnapshotForReview()
+	if len(requests) == 0 || len(state.Tasks) != len(requests) {
+		return state
+	}
+	s.mu.RLock()
+	scan, metadata := s.lastScan, s.localMeta
+	s.mu.RUnlock()
+	if scan != nil {
+		for i := range state.Tasks {
+			observeInstallResult(&state.Tasks[i], requests[i], scan, metadata)
+		}
+	}
+	return state
+}
+
+// A manual installation may have a different version than the paired
+// computer. Require a unique product and a usable local entry. Never change
+// a terminal outcome, award a receipt, or use disappearance from a diff.
+func observeInstallResult(task *installer.InstallTask, want model.AppEntry, scan *model.ScanResult, metadata map[string]scanner.LocalAppMeta) {
+	if task.AppID != want.AppID || (task.Status != installer.StatusOpenedBrowser &&
+		task.Status != installer.StatusOpenedStore && task.Status != installer.StatusUnverified) {
+		return
+	}
+	var match *model.AppEntry
+	for i := range scan.Manifest.Apps {
+		app := &scan.Manifest.Apps[i]
+		if !syncer.SameStrongIdentity(want, *app) {
+			continue
+		}
+		meta, ok := metadata[app.AppID]
+		if !ok || meta.Manual || app.AppID == "" {
+			continue
+		}
+		if task.Status == installer.StatusOpenedStore {
+			family := scanner.WindowsPackageFamily(want)
+			if scan.Summary.StoreScanError != "" || family == "" || scanner.WindowsPackageFamily(*app) != family ||
+				app.InstallKind != model.InstallKindMSIX || !strings.EqualFold(meta.MSIXFamily, family) ||
+				!slices.Contains(app.ExactSignals, "package_signature:store") {
+				continue
+			}
+		} else if !entryAvailable(meta.RawExePath) {
+			continue
+		}
+		if task.Status == installer.StatusUnverified && (!versionMatches(app.Version, task.ExpectedVersion) ||
+			(task.TargetPath != "" && localPathKey(task.TargetPath) != localPathKey(meta.RawExePath) &&
+				(runtime.GOOS != "darwin" || localPathKey(task.TargetPath) != localPathKey(meta.RawInstallDir)))) {
+			continue
+		}
+		if match != nil {
+			return
+		}
+		match = app
+	}
+	if match != nil {
+		task.DetectedAppID, task.DetectedVersion = match.AppID, match.Version
+	}
 }
 
 func (s *AppService) CancelInstallBatch() installer.InstallBatchState {
@@ -74,12 +132,65 @@ func versionMatches(a, b string) bool {
 }
 
 func backupMatchesVersion(app model.AppEntry) bool {
-	return app.BackupAsset != nil && app.BackupAsset.APIURL != "" && versionMatches(app.BackupAsset.Version, app.Version)
+	return vault.SharedReference(app.BackupAsset) != nil && versionMatches(app.BackupAsset.Version, app.Version)
 }
 
 func (s *AppService) refreshBeforeApply(ctx context.Context) error {
 	_, err := s.scanLocalApps(ctx)
 	return err
+}
+
+func (s *AppService) finishInstallBatch() error {
+	if s.reuseVerifiedPortableScan(s.installMgr.GetState()) {
+		return nil
+	}
+	_, err := s.ScanLocalApps()
+	return err
+}
+
+// Each successful deployment has already completed a full post-install scan.
+// For managed portable installs the only new information is the receipt written
+// after verification. Recheck those files and publish the receipts together.
+func (s *AppService) reuseVerifiedPortableScan(state installer.InstallBatchState) bool {
+	if state.Total == 0 || state.Succeeded != state.Total || len(state.Tasks) != state.Total {
+		return false
+	}
+	s.mu.RLock()
+	current, metadata := s.lastScan, s.localMeta
+	s.mu.RUnlock()
+	if current == nil {
+		return false
+	}
+	rows, err := s.readDeployments()
+	if err != nil || len(rows) == 0 {
+		return false
+	}
+	next := *current
+	next.Manifest.Apps = slices.Clone(current.Manifest.Apps)
+	for _, task := range state.Tasks {
+		id := task.VerifiedAppID
+		meta := metadata[id]
+		if task.Status != installer.StatusDone || id == "" || meta.InstallKind != model.InstallKindPortable ||
+			task.TargetPath == "" || task.TargetPath != meta.RawExePath {
+			return false
+		}
+		idx := slices.IndexFunc(next.Manifest.Apps, func(app model.AppEntry) bool { return app.AppID == id })
+		if idx < 0 || !versionMatches(next.Manifest.Apps[idx].Version, task.ExpectedVersion) {
+			return false
+		}
+		app := &next.Manifest.Apps[idx]
+		if task.Channel == "" || verifiedDeploymentChannel(rows, *app, task.TargetPath) != task.Channel {
+			return false
+		}
+		setDeploymentSignal(app, task.Channel)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastScan != current {
+		return false
+	}
+	s.lastScan = &next
+	return true
 }
 
 func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (installer.InstallBatchState, error) {
@@ -98,9 +209,8 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 	if err != nil {
 		return installer.InstallBatchState{}, err
 	}
-	if _, err := s.ScanLocalApps(); err != nil {
-		return installer.InstallBatchState{}, err
-	}
+	// Use the reviewed snapshot to reject stale requests immediately. The
+	// worker performs a fresh cancellable scan before even the first download.
 	selection := make(map[string]model.DiffItem)
 	versions := make(map[string]string)
 	channels := make(map[string]string)
@@ -108,6 +218,10 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 	var planErr error
 
 	s.mu.Lock()
+	if s.lastScan == nil {
+		s.mu.Unlock()
+		return installer.InstallBatchState{}, errors.New("请先扫描本机")
+	}
 	latestDiff := s.planComparisonLocked(*remote)
 	current := actionableItems(latestDiff)
 	previous := p.items
@@ -117,6 +231,8 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		}
 		item := current[id]
 		switch {
+		case item.InstallChannel == "private_vault" && p.vaultRepo != cfg.SyncRepoURL:
+			planErr = errors.New("私有备份仓库已更改，请重新核对安装")
 		case item.InstallBlockedReason != "":
 			planErr = fmt.Errorf("%s · %s", item.DisplayName, item.InstallBlockedReason)
 		case !eligibleItem(item) || !samePlan(previous[id], item):
@@ -129,7 +245,13 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		entry.PortableShareAvailable = item.InstallChannel == "lan_peer"
 		versions[id] = p.versions[id]
 		channels[id] = p.channels[id]
-		if !backupMatchesVersion(entry) || item.InstallChannel != "private_vault" {
+		if item.InstallChannel == "private_vault" {
+			entry.BackupAsset = vault.ResolveReference(entry.BackupAsset, cfg.SyncRepoURL)
+			if entry.BackupAsset == nil || !versionMatches(entry.BackupAsset.Version, entry.Version) {
+				planErr = errors.New("私有备份已变更，请重新核对")
+				break
+			}
+		} else {
 			entry.BackupAsset = nil
 		}
 		if item.InstallChannel == "website" || item.InstallChannel == "private_vault" || item.InstallChannel == "lan_peer" {
@@ -150,7 +272,20 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		return installer.InstallBatchState{}, planErr
 	}
 
-	authorize := func(_ context.Context, app model.AppEntry) error {
+	authorize := func(ctx context.Context, app model.AppEntry) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := s.store.Load()
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(s.portableRoots(current.PortableDirs), p.root) {
+			return errors.New("安装目录已变更")
+		}
+		if selection[app.AppID].InstallChannel == "private_vault" && (p.vaultRepo != current.SyncRepoURL || current.EncryptedGitHubToken != cfg.EncryptedGitHubToken) {
+			return errors.New("私有备份仓库或授权已变更")
+		}
 		latest, err := s.readRemoteManifest(machineID)
 		if err != nil {
 			return err
@@ -177,9 +312,10 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 	}
 	defer s.cleanupMu.Unlock()
 	return s.installMgr.StartBatchWithOptions(apps, p.root, pairedPeer, s.store.DecryptGitHubToken(cfg), installer.BatchOptions{
-		GitHubPackages: p.packages, CatalogPackages: p.catalog, ExpectedVersions: versions, Channels: channels, Authorize: authorize, Verify: verify,
-		RefreshBeforeApply: s.refreshBeforeApply,
-		OnFinished:         func() { _, _ = s.ScanLocalApps() },
+		GitHubPackages: p.packages, CatalogPackages: p.catalog, PeerEntryDigests: p.peerDigests,
+		ExpectedVersions: versions, Channels: channels, Authorize: authorize, Verify: verify,
+		BeforeBatch: s.refreshBeforeApply, RefreshBeforeApply: s.refreshBeforeApply,
+		Reconcile: s.finishInstallBatch,
 	})
 }
 
@@ -189,9 +325,27 @@ type checkedUpdate struct {
 	channel string
 }
 
-func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
+func (s *AppService) CheckAllUpdates(request context.Context) (*updater.CheckAllResult, error) {
+	if err := request.Err(); err != nil {
+		return nil, err
+	}
 	s.updateMu.Lock()
-	defer s.updateMu.Unlock()
+	if s.updateCancel != nil {
+		s.updateCancel()
+	}
+	ctx, cancel := context.WithCancel(request)
+	s.updateCancel = cancel
+	s.updateGeneration++
+	generation := s.updateGeneration
+	s.updateMu.Unlock()
+	defer func() {
+		cancel()
+		s.updateMu.Lock()
+		if s.updateGeneration == generation {
+			s.updateCancel = nil
+		}
+		s.updateMu.Unlock()
+	}()
 	if _, err := s.GetLastScan(); err != nil {
 		return nil, err
 	}
@@ -209,7 +363,10 @@ func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
 		}
 	}
 	s.mu.RUnlock()
-	result := updater.CheckUpdates(context.Background(), candidates, s.store.DecryptGitHubToken(cfg), metadata)
+	result := updater.CheckUpdates(ctx, candidates, s.store.DecryptGitHubToken(cfg), metadata)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	plans := make(map[string]checkedUpdate)
 	for _, app := range candidates {
 		update := result.Results[app.AppID]
@@ -223,9 +380,32 @@ func (s *AppService) CheckAllUpdates() (*updater.CheckAllResult, error) {
 			result.UpdatesFound--
 		}
 	}
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	if generation != s.updateGeneration || ctx.Err() != nil {
+		return nil, context.Canceled
+	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, app := range candidates {
+		idx := s.appIndexLocked(app.AppID)
+		if idx >= 0 && appIdentity(&app) == appIdentity(&s.lastScan.Manifest.Apps[idx]) {
+			continue
+		}
+		if item, ok := result.Results[app.AppID]; ok {
+			if item.HasUpdate {
+				result.UpdatesFound--
+			}
+			if item.SkippedLocked {
+				result.SkippedLocked--
+			} else {
+				result.CheckedCount--
+			}
+			delete(result.Results, app.AppID)
+		}
+		delete(plans, app.AppID)
+	}
 	s.checkedUpdates = plans
-	s.mu.Unlock()
 	return &result, nil
 }
 
@@ -237,9 +417,8 @@ func (s *AppService) upgradeLocalApp(appID string, p *installPlan) (installer.In
 	if err != nil {
 		return installer.InstallBatchState{}, err
 	}
-	if _, err := s.ScanLocalApps(); err != nil {
-		return installer.InstallBatchState{}, err
-	}
+	// Use the reviewed snapshot to reject stale requests immediately. The
+	// worker performs a fresh cancellable scan before even the first download.
 	var targetDir string
 	s.mu.RLock()
 	idx := s.appIndexLocked(appID)
@@ -275,11 +454,23 @@ func (s *AppService) upgradeLocalApp(appID string, p *installPlan) (installer.In
 			return installer.InstallBatchState{}, err
 		}
 	}
-	authorize := func(_ context.Context, _ model.AppEntry) error {
+	authorize := func(ctx context.Context, _ model.AppEntry) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := s.store.Load()
+		if err != nil {
+			return err
+		}
+		if targetDir != "" {
+			if target, err := peer.PortableShareDir(local, s.portableRoots(current.PortableDirs)); err != nil || target != targetDir {
+				return errors.New("便携软件的目标位置已变更")
+			}
+		}
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		idx := s.appIndexLocked(appID)
-		if idx < 0 || update.before != appIdentity(&s.lastScan.Manifest.Apps[idx]) ||
+		if idx < 0 || s.checkedUpdates[appID] != update || update.before != appIdentity(&s.lastScan.Manifest.Apps[idx]) ||
 			s.lastScan.Manifest.Apps[idx].UserState == model.StateIgnored || s.lastScan.Manifest.Apps[idx].LocationUnavailable ||
 			!sameCleanupContext(local, s.localMeta[appID]) {
 			return errors.New("软件或来源已变更，请重新检查更新")
@@ -296,23 +487,38 @@ func (s *AppService) upgradeLocalApp(appID string, p *installPlan) (installer.In
 	defer s.cleanupMu.Unlock()
 	return s.installMgr.StartBatchWithOptions([]model.AppEntry{app}, s.installRoot(cfg), nil, s.store.DecryptGitHubToken(cfg), installer.BatchOptions{
 		GitHubPackages: p.packages, CatalogPackages: p.catalog, TargetDirs: map[string]string{appID: targetDir}, ExpectedVersions: p.versions,
-		WingetUpgrades:     map[string]bool{appID: p.channels[appID] == "winget"},
-		Channels:           map[string]string{appID: p.channels[appID]},
-		RefreshBeforeApply: s.refreshBeforeApply,
-		Authorize:          authorize, Verify: verify, OnFinished: func() { _, _ = s.ScanLocalApps() },
+		WingetUpgrades: map[string]bool{appID: p.channels[appID] == "winget"},
+		Channels:       map[string]string{appID: p.channels[appID]},
+		BeforeBatch:    s.refreshBeforeApply, RefreshBeforeApply: s.refreshBeforeApply,
+		Authorize: authorize, Verify: verify, Reconcile: s.finishInstallBatch,
 	})
 }
 
-func verifiedCatalogDeployment(pkg installer.CatalogPackage, meta scanner.LocalAppMeta, app model.AppEntry, wantVersion string) bool {
-	if pkg.ID == "" || pkg.ID != app.Source.WingetID || !versionMatches(meta.ExeVersion, wantVersion) ||
+var tailscaleBuildVersion = regexp.MustCompile(`^([0-9]+\.[0-9]+\.[0-9]+)-t[0-9a-f]{9}-g[0-9a-f]{9}$`)
+
+func verifiedCatalogDeployment(ctx context.Context, pkg installer.CatalogPackage, meta scanner.LocalAppMeta, app model.AppEntry, wantVersion string) bool {
+	if pkg.ID == "" || pkg.ID != app.Source.WingetID ||
 		!versionMatches(app.Version, wantVersion) || !versionMatches(pkg.Version, wantVersion) {
 		return false
 	}
 	target, err := installer.InstalledCatalogTarget(meta)
-	if err != nil || (pkg.Target.Entry != "" && target != pkg.Target) || (pkg.Scope != "" && target.Scope != pkg.Scope) {
+	if err != nil || !pkg.MatchesInstallation(target) {
 		return false
 	}
-	return map[string]string{"amd64": "x64", "386": "x86", "arm64": "arm64"}[target.Architecture] == pkg.Architecture
+	binary := meta.ExeVersion
+	switch pkg.ID {
+	case "Tailscale.Tailscale", "Google.Antigravity", "Python.Python.3.15", "Tencent.WorkBuddy", "Tencent.ima-copilot", "ByteDance.JianyingPro":
+		if product, ok := scanner.WindowsCatalogProduct(app); !ok || product.ID != pkg.ID {
+			return false
+		}
+		if pkg.ID == "Tencent.ima-copilot" || pkg.ID == "ByteDance.JianyingPro" {
+			return pkg.VerifyLauncherVersion(ctx, target, binary)
+		}
+		if m := tailscaleBuildVersion.FindStringSubmatch(binary); pkg.ID == "Tailscale.Tailscale" && m != nil {
+			binary = m[1]
+		}
+	}
+	return versionMatches(binary, wantVersion)
 }
 
 func verifiedWindowsVersion(app model.AppEntry, meta scanner.LocalAppMeta, expected string) bool {
@@ -331,54 +537,97 @@ func verifiedWindowsVersion(app model.AppEntry, meta scanner.LocalAppMeta, expec
 	return versionMatches(binary, expected)
 }
 
-func (s *AppService) verifyDeployment(ctx context.Context, want model.AppEntry, task *installer.InstallTask, originalEntry string, pkg installer.CatalogPackage) error {
-	if task.ExpectedVersion == "" {
-		return errors.New("没有可核对的目标版本")
+// Installing to an expected path is not proof of product identity. A portable
+// deployment can legitimately receive a new ID when its directory changes.
+func matchesDeployedProduct(want, got model.AppEntry, portableEntry bool) bool {
+	if !portableEntry {
+		return syncer.SameStrongIdentity(got, want)
 	}
-	if _, err := s.scanLocalApps(ctx); err != nil {
-		return err
+	expected, current := savedIdentity(want), savedIdentity(got)
+	if expected.Entry == "" || expected.Entry != current.Entry ||
+		expected.Product != "" && current.Product != expected.Product ||
+		expected.Publisher != "" && current.Publisher != expected.Publisher ||
+		expected.Signer != "" && current.Signer != expected.Signer ||
+		expected.Family != current.Family {
+		return false
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	if syncer.SameStrongIdentity(got, want) {
+		return true
+	}
+	// A product without an assigned package ID must still have independent
+	// evidence. Matching only on a filename and version is insufficient.
+	return expected.matches(got) && (expected.Product != "" || expected.Publisher != "" || expected.Signer != "")
+}
+
+func findDeployedEntry(ctx context.Context, apps []model.AppEntry, metadata map[string]scanner.LocalAppMeta, want model.AppEntry,
+	task *installer.InstallTask, originalEntry string, pkg installer.CatalogPackage) (model.AppEntry, string, error) {
 	entry, original := localPathKey(task.TargetPath), localPathKey(originalEntry)
 	confirmed := 0
 	var verified model.AppEntry
-	for _, app := range s.lastScan.Manifest.Apps {
-		meta := s.localMeta[app.AppID]
+	var verifiedPath string
+	for _, app := range apps {
+		if err := ctx.Err(); err != nil {
+			return model.AppEntry{}, "", err
+		}
+		meta := metadata[app.AppID]
+		if app.LocationUnavailable || meta.Manual || !matchesDeployedProduct(want, app, runtime.GOOS == "windows" && entry != "") {
+			continue
+		}
 		path := localPathKey(meta.RawExePath)
-		if app.LocationUnavailable || !entryAvailable(meta.RawExePath) {
+		if entry != "" && path != entry && (runtime.GOOS != "darwin" || localPathKey(meta.RawInstallDir) != entry) {
 			continue
 		}
-		if entry != "" {
-			if path != entry && localPathKey(meta.RawInstallDir) != entry {
-				continue
-			}
-		} else if !syncer.SameStrongIdentity(app, want) {
+		if original != "" && original != path || !entryAvailable(meta.RawExePath) {
 			continue
 		}
-		if original != "" && original != path {
-			continue
-		}
-		if task.Channel == "winget_manifest" && !verifiedCatalogDeployment(pkg, meta, app, task.ExpectedVersion) {
+		if task.Channel == "winget_manifest" && !verifiedCatalogDeployment(ctx, pkg, meta, app, task.ExpectedVersion) {
 			continue
 		}
 		if runtime.GOOS == "windows" && entry == "" && (task.Channel == "winget" || task.Channel == "github_release") &&
 			!verifiedWindowsVersion(app, meta, task.ExpectedVersion) {
 			continue
 		}
-		version := app.Version
-		if entry != "" && meta.ExeVersion != "" {
-			version = meta.ExeVersion
+		if !versionMatches(app.Version, task.ExpectedVersion) || entry != "" && meta.ExeVersion != "" && !versionMatches(meta.ExeVersion, task.ExpectedVersion) {
+			continue
 		}
-		if versionMatches(version, task.ExpectedVersion) {
-			confirmed++
-			verified = app
-		}
+		confirmed++
+		verified, verifiedPath = app, meta.RawExePath
 	}
 	if confirmed != 1 {
-		return fmt.Errorf("复扫未能唯一确认版本 %s 和可用程序入口", task.ExpectedVersion)
+		return model.AppEntry{}, "", fmt.Errorf("复扫未能唯一确认软件身份、版本 %s 和可用程序入口", task.ExpectedVersion)
 	}
-	task.VerifiedAppID, task.TargetPath = verified.AppID, s.localMeta[verified.AppID].RawExePath
-	s.recordDeployment(verified, task.TargetPath, task.Channel)
+	return verified, verifiedPath, nil
+}
+
+func (s *AppService) verifyDeployment(ctx context.Context, want model.AppEntry, task *installer.InstallTask, originalEntry string, pkg installer.CatalogPackage) error {
+	if task.ExpectedVersion == "" {
+		return errors.New("没有可核对的目标版本")
+	}
+	if runtime.GOOS == "windows" && task.TargetPath != "" && task.EntrySHA256 == "" {
+		return errors.New("缺少暂存程序的校验信息，请重新核对安装包")
+	}
+	if err := s.scanMu.lockContext(ctx); err != nil {
+		return err
+	}
+	defer s.scanMu.Unlock()
+	if _, err := s.scanLocalAppsLocked(ctx); err != nil {
+		return err
+	}
+	// Snapshots are immutable after publication. No disk access while holding
+	// the UI/peer lock, including path resolution, hashing and receipt writes.
+	s.mu.RLock()
+	current, metadata := s.lastScan, s.localMeta
+	s.mu.RUnlock()
+	verified, path, err := findDeployedEntry(ctx, current.Manifest.Apps, metadata, want, task, originalEntry, pkg)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.recordDeployment(verified, path, task.Channel, task.EntrySHA256); err != nil {
+		return err
+	}
+	task.VerifiedAppID, task.TargetPath = verified.AppID, path
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -29,8 +30,8 @@ func VerifyRemoved(meta scanner.LocalAppMeta) error {
 	return nil
 }
 
-// ManagedPortableDir accepts only independent portable folders found directly
-// inside an AppSync root, with a current entry declaration for custom roots.
+// ManagedPortableDir accepts declared app folders and legacy folders with one
+// program directly inside the AppSync-managed root.
 func ManagedPortableDir(meta scanner.LocalAppMeta, managedRoot string, roots []string) string {
 	if meta.InstallKind != model.InstallKindPortable || meta.Manual || meta.RegKeyPath != "" ||
 		meta.UninstallString != "" || meta.QuietUninstallString != "" || !strings.EqualFold(filepath.Ext(meta.RawExePath), ".exe") {
@@ -40,7 +41,7 @@ func ManagedPortableDir(meta scanner.LocalAppMeta, managedRoot string, roots []s
 	if !pathUnderWindowsDir(meta.RawExePath, dir) || scanner.LooksLikeInstalledApp(meta.RawExePath) {
 		return ""
 	}
-	protected := buildProtectedRoots(roots)
+	protected := cleanupPathPolicy(roots)
 	if _, ok := safeExistingItem(dir, LeftoverDir, protected); !ok {
 		return ""
 	}
@@ -48,26 +49,40 @@ func ManagedPortableDir(meta scanner.LocalAppMeta, managedRoot string, roots []s
 		return ""
 	}
 	parent := filepath.Dir(dir)
-	if sameWindowsPath(parent, managedRoot) {
-		return dir
-	}
+	managed := sameWindowsPath(parent, managedRoot)
+	configured := managed
 	for _, root := range roots {
-		if !sameWindowsPath(parent, root) {
-			continue
+		if sameWindowsPath(parent, root) {
+			configured = true
+			break
 		}
-		marker := filepath.Join(dir, ".appsync-portable.json")
-		info, ok := safeExistingItem(marker, LeftoverFile, protected)
-		if !ok || info.Size() > 4096 {
-			return ""
-		}
-		data, err := os.ReadFile(marker)
-		var record struct {
-			Entry string `json:"entry"`
-		}
-		if err == nil && json.Unmarshal(data, &record) == nil && filepath.IsLocal(record.Entry) &&
-			filepath.Base(record.Entry) == record.Entry && sameWindowsPath(filepath.Join(dir, record.Entry), meta.RawExePath) {
+	}
+	if !configured {
+		return ""
+	}
+	marker := filepath.Join(dir, ".appsync-portable.json")
+	if _, err := os.Lstat(marker); os.IsNotExist(err) {
+		if managed && !hasOtherWindowsProgram(dir, meta.RawExePath) {
 			return dir
 		}
+		return ""
+	}
+	info, ok := safeExistingItem(marker, LeftoverFile, protected)
+	if !ok || info.Size() > 4096 {
+		return ""
+	}
+	file, err := os.Open(marker)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 4097))
+	var record struct {
+		Entry string `json:"entry"`
+	}
+	if err == nil && len(data) <= 4096 && json.Unmarshal(data, &record) == nil && filepath.IsLocal(record.Entry) &&
+		filepath.Base(record.Entry) == record.Entry && sameWindowsPath(filepath.Join(dir, record.Entry), meta.RawExePath) {
+		return dir
 	}
 	return ""
 }
@@ -79,12 +94,12 @@ func ScanManagedPortable(meta scanner.LocalAppMeta, managedRoot string, roots []
 		return res
 	}
 	item := LeftoverItem{Kind: LeftoverDir, Path: dir, Confidence: "high", Reason: "受管便携软件目录，可能包含程序设置与个人文件"}
-	snapshot, ok := captureCleanupTarget(item, buildProtectedRoots(roots))
+	snapshot, ok := captureCleanupTarget(item, cleanupPathPolicy(roots))
 	if !ok {
 		return res
 	}
 	item.snapshot = snapshot
-	item.SizeBytes = calcDirSizeSafe(dir, 2500)
+	item.SizeBytes = snapshot.size
 	res.Items = append(res.Items, item)
 	res.TotalItems, res.TotalSizeBytes = 1, item.SizeBytes
 	return res
@@ -95,10 +110,17 @@ func VerifyPortableReady(meta scanner.LocalAppMeta, managedRoot string, roots []
 	if dir == "" {
 		return errors.New("无法确认便携软件仍在原受管目录中")
 	}
+	canonicalDir := finalCleanupPath(dir)
+	if canonicalDir == "" {
+		return errors.New("无法复核便携软件目录的本机位置")
+	}
 	executables := make(map[string]bool)
-	err := filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err == nil && !entry.IsDir() && strings.EqualFold(filepath.Ext(entry.Name()), ".exe") {
 			executables[strings.ToLower(entry.Name())] = true
+			if shortPath := windowsPathSpelling(path, windows.GetShortPathName); shortPath != "" {
+				executables[strings.ToLower(filepath.Base(shortPath))] = true
+			}
 		}
 		return err
 	})
@@ -126,7 +148,11 @@ func VerifyPortableReady(meta scanner.LocalAppMeta, managedRoot string, roots []
 		size := uint32(len(image))
 		err = windows.QueryFullProcessImageName(process, 0, &image[0], &size)
 		windows.CloseHandle(process)
-		if err != nil || pathUnderWindowsDir(windows.UTF16ToString(image[:size]), dir) {
+		if err != nil {
+			return errors.New("无法复核同名程序是否已退出")
+		}
+		processPath := finalCleanupPath(windows.UTF16ToString(image[:size]))
+		if processPath == "" || pathUnderWindowsDir(processPath, canonicalDir) {
 			return errors.New("请退出便携软件及其辅助程序后重试")
 		}
 	}
@@ -137,18 +163,25 @@ func VerifyPortableReady(meta scanner.LocalAppMeta, managedRoot string, roots []
 }
 
 func hasWindowsExecutable(path string) bool {
+	return hasOtherWindowsProgram(path, "")
+}
+
+func hasOtherWindowsProgram(path, knownProgram string) bool {
 	found := false
-	err := filepath.WalkDir(path, func(_ string, entry fs.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() && strings.EqualFold(filepath.Ext(entry.Name()), ".exe") {
-			found = true
-			return fs.SkipAll
+	err := filepath.WalkDir(path, func(candidate string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && !sameWindowsPath(candidate, knownProgram) {
+			switch strings.ToLower(filepath.Ext(entry.Name())) {
+			case ".exe", ".com", ".bat", ".cmd", ".scr", ".msi", ".ps1", ".vbs":
+				found = true
+				return fs.SkipAll
+			}
 		}
 		return err
 	})
 	return found || err != nil
 }
 
-func captureCleanupTarget(item LeftoverItem, protected []string) (targetSnapshot, bool) {
+func captureCleanupTarget(item LeftoverItem, protected windowsCleanupPaths) (targetSnapshot, bool) {
 	if item.Kind != LeftoverRegKey && item.Kind != LeftoverRegValue {
 		if _, ok := safeExistingItem(item.Path, item.Kind, protected); !ok {
 			return targetSnapshot{}, false
@@ -172,19 +205,18 @@ func captureCleanupTarget(item LeftoverItem, protected []string) (targetSnapshot
 	if _, _, uninstallKey := uninstallRegistrationParts(item.Path); uninstallKey {
 		return targetSnapshot{}, false
 	}
-	hive, subkey, _ := strings.Cut(item.Path, `\`)
-	root := registry.CURRENT_USER
-	if strings.EqualFold(hive, "HKLM") {
-		root = registry.LOCAL_MACHINE
+	access := uint32(registry.QUERY_VALUE)
+	if item.Kind == LeftoverRegKey {
+		access |= registry.ENUMERATE_SUB_KEYS
 	}
-	key, err := registry.OpenKey(root, subkey, registry.QUERY_VALUE|registry.ENUMERATE_SUB_KEYS)
+	key, err := openCleanupRegistryKey(item.Path, access)
 	if err != nil {
 		return targetSnapshot{}, false
 	}
 	defer key.Close()
 	if item.Kind == LeftoverRegValue {
-		value, typ, err := key.GetStringValue(item.ValueName)
-		return targetSnapshot{metadata: fmt.Sprintf("%d:%s", typ, value)}, err == nil
+		value, err := captureRunValue(key, item.ValueName)
+		return value, err == nil
 	}
 	var snapshot strings.Builder
 	if err := registryTargetSnapshot(key, &snapshot, 0); err != nil {
@@ -217,16 +249,6 @@ func registryTargetSnapshot(key registry.Key, snapshot *strings.Builder, depth i
 		if err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func verifyCleanupTarget(item LeftoverItem, protected []string, verify func(LeftoverItem) error) error {
-	if err := verify(item); err != nil {
-		return err
-	}
-	if snapshot, ok := captureCleanupTarget(item, protected); !ok || !item.snapshot.matches(snapshot) {
-		return errChangedTarget
 	}
 	return nil
 }

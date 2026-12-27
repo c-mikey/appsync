@@ -11,5 +11,7 @@ export {
     BatchIdentifyState,
     InstallReview,
     InstallReviewItem,
-    PeerConnectResult
+    LANAuthorization,
+    PeerConnectResult,
+    ShareActivity
 } from "./models.js";

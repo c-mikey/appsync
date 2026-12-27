@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/appsync-project/appsync/internal/config"
 	"github.com/appsync-project/appsync/internal/model"
@@ -37,13 +38,43 @@ func (s *AppService) installRoot(cfg *config.AppConfig) string {
 	return s.defaultPortableRoot()
 }
 
+// Calls that require fresh data must serialize scans. A cancelled installation
+// must also be able to leave the queue while an unrelated scan is still active.
+type scanGate struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (g *scanGate) lockContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.once.Do(func() { g.held = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case g.held <- struct{}{}:
+		return nil
+	}
+}
+
+func (g *scanGate) Lock()   { _ = g.lockContext(context.Background()) }
+func (g *scanGate) Unlock() { <-g.held }
+
 func (s *AppService) ScanLocalApps() (*model.ScanResult, error) {
 	return s.scanLocalApps(context.Background())
 }
 
 func (s *AppService) scanLocalApps(ctx context.Context) (*model.ScanResult, error) {
-	s.scanMu.Lock()
+	if err := s.scanMu.lockContext(ctx); err != nil {
+		return nil, err
+	}
 	defer s.scanMu.Unlock()
+	return s.scanLocalAppsLocked(ctx)
+}
+
+// Called with scanMu held. Do not reuse a cached scan for a change of state.
+func (s *AppService) scanLocalAppsLocked(ctx context.Context) (*model.ScanResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -55,18 +86,27 @@ func (s *AppService) scanLocalApps(ctx context.Context) (*model.ScanResult, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	overrides, err := s.loadOverrides()
-	if err != nil {
+	// Only scanner-confirmed entries receive deployment receipts. Hash the
+	// executable before taking the lock used by UI reads and the LAN listener.
+	s.applyDeployments(res.Manifest.Apps, meta)
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	manual, err := watcher.ReadManualRecords(s.store.DataDir())
 	if err != nil {
 		return nil, err
 	}
+	manual = refreshManualEntries(ctx, manual, meta)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	overrides, err := s.loadOverrides()
+	if err != nil {
+		return nil, err
+	}
 	mergeManualRecords(&res, meta, manual, overrides)
-	s.applyDeployments(res.Manifest.Apps, meta)
 	s.lastScan, s.localMeta = &res, meta
 	return &res, nil
 }
@@ -97,13 +137,16 @@ func entryAvailable(path string) bool {
 }
 
 func applyOverride(app *model.AppEntry, ov AppOverride) {
+	if ov.Identity != nil && !ov.Identity.matches(*app) {
+		return
+	}
 	app.CustomLocked = ov.CustomLocked
 	if ov.BackupAsset != nil {
 		app.BackupAsset = ov.BackupAsset
 	}
 	// Refresh catalog suggestions from the current scan. Persisted guesses
 	// from older releases must never replace better evidence or a manual edit.
-	if ov.Source == nil || ov.Source.ResolvedBy == "builtin_catalog" {
+	if ov.Source == nil || !sourceIsManual(*ov.Source) || app.Source.MSIXFamily != "" {
 		return
 	}
 	app.Source = *ov.Source
@@ -113,6 +156,7 @@ func applyOverride(app *model.AppEntry, ov AppOverride) {
 	if ov.PedigreeTier != "" {
 		app.PedigreeTier = ov.PedigreeTier
 	}
+	scanner.NormalizeLegacyWebsiteSource(app)
 }
 
 // Older inventories guessed WinGet IDs from product names. Retain explicit
@@ -157,30 +201,34 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 	}
 	for _, record := range manual {
 		app, local := record.Entry, record.Meta
-		discardStaleCatalogSource(&app)
 		path := localPathKey(local.RawExePath)
+		if runtime.GOOS == "windows" && (scanner.IsWindowsInboxApp(app) || scanner.IsWindowsInboxPath(path)) {
+			continue
+		}
+		discardStaleCatalogSource(&app)
+		scanner.NormalizeLegacyWebsiteSource(&app)
 		if existing, ok := byPath[path]; ok {
 			auto := &apps[existing]
+			if !savedIdentity(app).matches(*auto) {
+				continue
+			}
 			auto.ActuallyUsed = true
-			if !hasSource(auto.Source) && hasSource(app.Source) {
+			if !hasSource(auto.Source) && sourceIsManual(app.Source) && hasSource(app.Source) {
 				auto.Source, auto.SourceStatus, auto.PedigreeTier = app.Source, app.SourceStatus, app.PedigreeTier
 			}
-			if ov, hasOverride := overrides[app.AppID]; hasOverride && app.AppID != auto.AppID {
+			if ov, hasOverride := overrides[app.AppID]; hasOverride && app.AppID != auto.AppID && ov.Identity != nil {
 				applyOverride(auto, ov)
 			}
 			continue
 		}
-		app.LocationUnavailable = !entryAvailable(local.RawExePath)
+		app.LocationUnavailable = app.LocationUnavailable || !entryAvailable(local.RawExePath)
 		app.ActuallyUsed = !app.LocationUnavailable
 		local.Manual = true
 		if runtime.GOOS == "windows" {
 			app.InstallKind, local.InstallKind = model.InstallKindUnknown, model.InstallKindUnknown
 		}
-		if !app.LocationUnavailable && scanner.LooksLikeInstalledApp(local.RawExePath) {
+		if runtime.GOOS == "windows" && !app.LocationUnavailable && scanner.LooksLikeInstalledApp(local.RawExePath) {
 			app.InstallKind, local.InstallKind = model.InstallKindInstaller, model.InstallKindInstaller
-		}
-		if ov, ok := overrides[app.AppID]; ok {
-			applyOverride(&app, ov)
 		}
 		base := app.AppID
 		for n := 1; byID[app.AppID]; n++ {
@@ -198,9 +246,7 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 		app := &apps[i]
 		applyVerifiedSource(app)
 		path := localPathKey(meta[app.AppID].RawExePath)
-		if ov, ok := overrides[app.AppID]; ok {
-			applyOverride(app, ov)
-		} else if ov, ok := overrides["exe:"+path]; path != "" && ok {
+		if ov, ok := overrideFor(*app, path, overrides); ok {
 			applyOverride(app, ov)
 		}
 		if runtime.GOOS == "windows" {

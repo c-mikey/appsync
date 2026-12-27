@@ -61,7 +61,7 @@ func awaitSignal(t *testing.T, signal <-chan struct{}) {
 }
 
 func TestIdentifyBindsTheResultToTheOriginalApp(t *testing.T) {
-	sip := model.AppEntry{AppID: "app.sip", DisplayName: "Sip", Source: model.SourceInfo{GitHubRepo: "joeseesun/sip"}}
+	sip := model.AppEntry{AppID: "app.sip", DisplayName: "Sip", Source: model.SourceInfo{GitHubRepo: "joeseesun/sip", Kind: "github_release", ResolvedBy: "app_updater_meta"}}
 	other := model.AppEntry{AppID: "app.other", DisplayName: "Other"}
 	s := testService(t, sip, other)
 	provider := identifyStub{started: make(chan struct{}), release: make(chan struct{}), result: ai.IdentifyResult{GitHubRepo: "joeseesun/sip", Confidence: .9}}

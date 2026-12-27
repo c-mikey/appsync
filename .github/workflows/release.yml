@@ -46,10 +46,10 @@ jobs:
       - name: Compile Windows release executable
         shell: pwsh
         run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          if ($LASTEXITCODE) { throw 'Failed to install Wails CLI' }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Push-Location src
-          go build -ldflags "-s -w -H windowsgui -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=${{ github.ref_name }}" -o "../dist/AppSync-${{ github.ref_name }}-windows-amd64.exe" .
-          Pop-Location
+          ./scripts/compile-windows.ps1 -Version $env:GITHUB_REF_NAME -OutputPath "./dist/AppSync-$env:GITHUB_REF_NAME-windows-amd64.exe"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

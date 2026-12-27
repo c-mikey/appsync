@@ -21,6 +21,8 @@ type uninstallConfirmation struct {
 	expires  time.Time
 }
 
+type cleanupExecutor func(context.Context, string, string, []uninstaller.LeftoverItem, []string, func(uninstaller.LeftoverItem) error) uninstaller.CleanResult
+
 // GetUninstallPlan issues a confirmation only for an actionable preview. The
 // desktop has a single uninstall dialog, so only the latest preview is stored.
 func (s *AppService) GetUninstallPlan(appID string) (*uninstaller.UninstallPlan, error) {
@@ -44,6 +46,13 @@ func (s *AppService) GetUninstallPlan(appID string) (*uninstaller.UninstallPlan,
 		return &plan, nil
 	}
 	target, err := uninstaller.CaptureUninstallTarget(context.Background(), meta, &plan, roots...)
+	if errors.Is(err, uninstaller.ErrMissingUninstaller) {
+		plan.RecommendedFlow = "unavailable"
+		plan.HasUninstaller, plan.QuietUninstaller, plan.UninstallCmd = false, false, ""
+		plan.UnavailableReason = "原卸载程序已缺失或无法访问。请在 Windows 设置中尝试修复，或用同版本的官方安装包修复后再核对。"
+		plan.CanOpenInstalledApps = true
+		return &plan, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -103,4 +112,30 @@ func (s *AppService) recheckUninstallConfirmation(appID, id string, portable boo
 		return uninstallConfirmation{}, errUninstallTargetChanged
 	}
 	return confirmation, nil
+}
+
+// Called with cleanupMu held after the confirmed uninstaller exits.
+func (s *AppService) startCleanupReview(meta scanner.LocalAppMeta, result *uninstaller.StandardUninstallResult) {
+	if result.Skipped || (!result.Success && !result.ReviewPending) || !uninstaller.CanScanLeftovers(meta) {
+		return
+	}
+	if result.Success {
+		if err := uninstaller.VerifyRemoved(meta); err != nil {
+			result.Success = false
+			result.ReviewPending = true
+			result.Message = err.Error()
+		}
+	}
+	s.cleanup = cleanupSession{id: meta.AppID, meta: meta, expires: time.Now().Add(15 * time.Minute)}
+}
+
+// A submitted preview cannot be replayed, including after partial failure.
+// The cleanup session remains available for a freshly reviewed selection.
+func (s *AppService) takeCleanupPreview(items []uninstaller.LeftoverItem) ([]uninstaller.LeftoverItem, error) {
+	preview := s.cleanup.preview
+	if err := uninstaller.ValidatePreview(items, preview); err != nil {
+		return nil, err
+	}
+	s.cleanup.preview = nil
+	return preview, nil
 }

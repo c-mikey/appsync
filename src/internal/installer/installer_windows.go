@@ -17,6 +17,7 @@ import (
 
 	"github.com/appsync-project/appsync/internal/netutil"
 	"github.com/appsync-project/appsync/internal/peer"
+	"github.com/appsync-project/appsync/internal/scanner"
 	"golang.org/x/sys/windows"
 )
 
@@ -44,7 +45,7 @@ func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 		defer cleanup()
 		// Keep the verified file read-only while rescanning the machine and
 		// running the installer or extracting the portable archive.
-		locked, err := lockVerifiedPackage(file, j.githubPackage.Digest)
+		locked, err := lockVerifiedPackage(j.ctx, file, j.githubPackage.Digest)
 		if err != nil {
 			return installationIssue(err)
 		}
@@ -53,6 +54,14 @@ func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 		case GitHubPackagePortable:
 			return j.installArchive("github_release", file)
 		case GitHubPackageInstaller:
+			if strings.EqualFold(j.githubPackage.Repository, "pingdotgg/t3code") {
+				j.progress(j.channel, StatusVerifying, 84, "文件摘要已核对，正在验证 T3 Code 的版本和数字签名")
+				signer, err := verifyT3DesktopInstaller(j.ctx, file, j.githubPackage.Version)
+				if err != nil {
+					return installationIssue(err)
+				}
+				j.change(func(t *InstallTask) { t.Signer = signer })
+			}
 			return j.runInstaller("github_release", file)
 		}
 		return failedInstallation(errors.New("所选附件类型不适用于 Windows"))
@@ -61,6 +70,8 @@ func (j installJob) execute(p *peer.PairedPeerInfo) installResult {
 			return installResult{status: StatusUnverified, message: "无法按当前方案通过 Winget 覆盖原入口"}
 		}
 		return j.installWinget()
+	case "microsoft_store":
+		return j.openStoreListing(launchStoreListing)
 	case "website":
 		return j.openWebsite()
 	default:
@@ -95,6 +106,9 @@ func (j installJob) installWinget() installResult {
 	j.progress("winget", StatusInstalling, 45, "请在 WinGet 窗口中查看许可并完成安装")
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
+	}
+	if err := j.beginApply(); err != nil {
+		return failedInstallation(err)
 	}
 	if err := runWinGetConsole(j.ctx, args); err != nil {
 		return setupIssue(fmt.Errorf("WinGet 未完成安装：%w", err))
@@ -164,10 +178,18 @@ func (j installJob) installArchive(channel, file string) installResult {
 			return failedInstallation(fmt.Errorf("原安装目录已变更，请重扫后重试：%s", dest))
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	parent := filepath.Dir(dest)
+	if err := ValidatePortableRoot(parent); err != nil {
 		return failedInstallation(err)
 	}
-	stage, err := os.MkdirTemp(filepath.Dir(dest), ".appsync-stage-")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return failedInstallation(err)
+	}
+	parentInfo, err := os.Lstat(parent)
+	if err != nil || !parentInfo.IsDir() || ValidatePortableRoot(parent) != nil {
+		return failedInstallation(errors.New("创建安装目录后路径已变更，请重新核对"))
+	}
+	stage, err := os.MkdirTemp(parent, ".appsync-stage-")
 	if err != nil {
 		return failedInstallation(err)
 	}
@@ -180,9 +202,16 @@ func (j installJob) installArchive(channel, file string) installResult {
 	if err := unpackArchive(j.ctx, file, unpacked); err != nil {
 		return failedInstallation(err)
 	}
-	payload, entry, err := locatePortablePayload(unpacked, j.app.ExeName, j.app.DisplayName, channel == "github_release")
+	payload, entry, err := locatePortablePayload(unpacked, j.app.ExeName)
 	if err != nil {
 		return failedInstallation(err)
+	}
+	entryDigest, err := portableDigest(j.ctx, filepath.Join(payload, entry))
+	if err != nil {
+		return failedInstallation(fmt.Errorf("无法核对便携程序入口：%w", err))
+	}
+	if channel == "lan_peer" && j.peerEntryDigest != "" && entryDigest != j.peerEntryDigest {
+		return installResult{status: StatusUnverified, message: "配对电脑上的主程序已改变，即使版本相同也需重新核对。未写入安装目录"}
 	}
 	if err := writePortableMarker(payload, entry); err != nil {
 		return failedInstallation(fmt.Errorf("无法记录便携软件的程序入口：%w", err))
@@ -211,6 +240,12 @@ func (j installJob) installArchive(channel, file string) installResult {
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
+	if current, err := os.Lstat(parent); err != nil || !os.SameFile(current, parentInfo) || ValidatePortableRoot(parent) != nil {
+		return installResult{status: StatusUnverified, message: "安装目录已改变，请重新选择目标文件夹"}
+	}
+	if err := j.beginApply(); err != nil {
+		return failedInstallation(err)
+	}
 	backup, err := deployInstallDirectory(j.ctx, payload, dest, j.targetDir != "")
 	if err != nil {
 		var recovery *installRecoveryError
@@ -219,7 +254,9 @@ func (j installJob) installArchive(channel, file string) installResult {
 		}
 		return failedInstallation(err)
 	}
-	j.change(func(task *InstallTask) { task.TargetPath = filepath.Join(dest, entry) })
+	j.change(func(task *InstallTask) {
+		task.TargetPath, task.EntrySHA256, task.Unpacked = filepath.Join(dest, entry), entryDigest, true
+	})
 	result := completedInstallation("便携软件文件已部署")
 	result.finishVerification = func(verified bool) string {
 		return finishPortableDeployment(j.ctx, verified, backup, dest, entry, receiptPath, previousReceipt, nextReceipt)
@@ -251,6 +288,9 @@ func (j installJob) runInstaller(channel, setup string) installResult {
 	}
 	j.progress(channel, StatusInstalling, 90, "附件 SHA-256 已核验，正在运行安装程序")
 	currentUser := channel == "winget_manifest" && j.catalogPackage.ID == "Alibaba.Quark" && j.catalogPackage.Scope == "user"
+	if err := j.beginApply(); err != nil {
+		return failedInstallation(err)
+	}
 	if err := launchInstallerAndWait(j.ctx, setup, currentUser); err != nil {
 		return setupIssue(err)
 	}
@@ -259,32 +299,46 @@ func (j installJob) runInstaller(channel, setup string) installResult {
 
 var installerName = regexp.MustCompile(`(^|[._ -])(?i:setup|installer|install)([._ -]|$)|[a-z0-9](Setup|Installer)([._ -]|$)`)
 
-func locatePortablePayload(unpacked, exeName, displayName string, requireKnownEntry bool) (string, string, error) {
+// A display name can also be the name of a helper in the same archive.
+// Only the exact confirmed entry is eligible, even for a one-file ZIP.
+func locatePortablePayload(unpacked, exeName string) (string, string, error) {
+	if !validPackageName(exeName) || !strings.EqualFold(filepath.Ext(exeName), ".exe") ||
+		installerName.MatchString(strings.TrimSuffix(exeName, filepath.Ext(exeName))) {
+		return "", "", errors.New("清单未提供可核实的便携程序入口，请在来源电脑刷新列表")
+	}
 	dir := unpacked
 	for {
 		items, err := os.ReadDir(dir)
 		if err != nil {
 			return "", "", err
 		}
-		var folders, exes []string
+		var folders []string
+		var entry string
+		hasEXE := false
 		for _, item := range items {
 			name := item.Name()
-			if item.IsDir() && name != "__MACOSX" {
-				folders = append(folders, name)
-			} else if strings.EqualFold(filepath.Ext(name), ".exe") && !installerName.MatchString(strings.TrimSuffix(name, filepath.Ext(name))) {
-				exes = append(exes, name)
+			if item.IsDir() {
+				if name != "__MACOSX" {
+					folders = append(folders, name)
+				}
+				continue
+			}
+			if !strings.EqualFold(filepath.Ext(name), ".exe") {
+				continue
+			}
+			hasEXE = true
+			if strings.EqualFold(name, exeName) && item.Type().IsRegular() {
+				if entry != "" {
+					return "", "", errors.New("ZIP 中存在多个同名程序入口")
+				}
+				entry = name
 			}
 		}
-		for _, name := range exes {
-			if strings.EqualFold(name, exeName) || strings.EqualFold(name, safeFileName(displayName)+".exe") {
-				return dir, name, verifyWindowsExecutable(filepath.Join(dir, name))
-			}
+		if entry != "" {
+			return dir, entry, verifyWindowsExecutable(filepath.Join(dir, entry))
 		}
-		if len(exes) == 1 && !requireKnownEntry {
-			return dir, exes[0], verifyWindowsExecutable(filepath.Join(dir, exes[0]))
-		}
-		if len(exes) != 0 || len(folders) != 1 {
-			return "", "", errors.New("ZIP 内未找到唯一可用的 Windows 程序入口")
+		if hasEXE || len(folders) != 1 {
+			return "", "", fmt.Errorf("ZIP 中找不到清单指定的程序 %s，已停止部署", exeName)
 		}
 		dir = filepath.Join(dir, folders[0])
 	}
@@ -304,10 +358,38 @@ func verifyWindowsExecutable(file string) error {
 	if runtime.GOARCH == "arm64" {
 		supported = supported || machine == pe.IMAGE_FILE_MACHINE_ARM64
 	}
-	if !supported || executable.FileHeader.Characteristics&pe.IMAGE_FILE_DLL != 0 {
+	if !supported {
 		return errors.New("可执行文件与当前 Windows 架构不兼容")
 	}
-	return nil
+	flags := executable.Characteristics
+	if flags&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 || flags&pe.IMAGE_FILE_DLL != 0 {
+		return errors.New("该文件不是可独立运行的 Windows 应用")
+	}
+	var entry uint32
+	var subsystem uint16
+	switch header := executable.OptionalHeader.(type) {
+	case *pe.OptionalHeader32:
+		if machine == pe.IMAGE_FILE_MACHINE_I386 {
+			entry, subsystem = header.AddressOfEntryPoint, header.Subsystem
+		}
+	case *pe.OptionalHeader64:
+		if machine != pe.IMAGE_FILE_MACHINE_I386 {
+			entry, subsystem = header.AddressOfEntryPoint, header.Subsystem
+		}
+	}
+	if entry == 0 || (subsystem != pe.IMAGE_SUBSYSTEM_WINDOWS_GUI && subsystem != pe.IMAGE_SUBSYSTEM_WINDOWS_CUI) {
+		return errors.New("文件缺少有效的 Windows 应用入口")
+	}
+	for _, section := range executable.Sections {
+		if section.Characteristics&pe.IMAGE_SCN_MEM_EXECUTE != 0 && entry >= section.VirtualAddress &&
+			entry-section.VirtualAddress < section.Size {
+			var b [1]byte
+			if _, err := section.ReadAt(b[:], int64(entry-section.VirtualAddress)); err == nil {
+				return nil
+			}
+		}
+	}
+	return errors.New("Windows 应用的程序入口不可用")
 }
 
 var errRestartRequired = errors.New("安装程序要求重启 Windows，重启后请刷新本机软件核对版本")
@@ -404,6 +486,30 @@ exit $p.ExitCode
 	return nil
 }
 
+// The calling service and the final hand-off each derive the link from
+// the package identity. Do not accept an external URI from the webview.
+func (j installJob) openStoreListing(launch func(string) error) installResult {
+	uri := scanner.StoreListingURI(j.app)
+	if uri == "" || j.targetDir != "" {
+		return failedInstallation(errors.New("无法核对商店应用标识，请刷新对方清单"))
+	}
+	if result := j.checkAuthorization(); result.status != "" {
+		return result
+	}
+	if err := launch(uri); err != nil {
+		return failedInstallation(errors.New("无法打开 Microsoft Store。请检查商店是否可用，或向发布者获取安装包"))
+	}
+	return installResult{status: StatusOpenedStore, message: "已请求打开 Microsoft Store。请核对发布者、价格和版本，获取后刷新本机清单。"}
+}
+
+func launchStoreListing(uri string) error {
+	path, err := windows.UTF16PtrFromString(uri)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, nil, path, nil, nil, windows.SW_SHOWNORMAL)
+}
+
 func openURLInBrowser(ctx context.Context, url string) error {
 	cmd := exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", url)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -469,7 +575,7 @@ var (
 	windowsX64Name        = regexp.MustCompile(`(^|[._ -])(x64|amd64|x86_64|win64|64bit)([._ -]|$)`)
 	windowsX86Name        = regexp.MustCompile(`(^|[._ -])(x86|i[3-6]86|ia32|win32|32bit)([._ -]|$)`)
 	windowsArm32Name      = regexp.MustCompile(`(^|[._ -])(arm|arm32|armhf|armv7l?)([._ -]|$)`)
-	obsidianReleaseTag    = regexp.MustCompile(`^v?([0-9]+\.[0-9]+\.[0-9]+)$`)
+	desktopReleaseTag     = regexp.MustCompile(`^v?([0-9]+\.[0-9]+\.[0-9]+)$`)
 )
 
 func windowsArchitectureScore(name, arch string) int {
@@ -499,6 +605,24 @@ func windowsArchitectureScore(name, arch string) int {
 }
 
 func platformReleaseAsset(repo, tag string, assets []netutil.GitHubAsset, arch string, portableOnly bool) netutil.GitHubAsset {
+	if strings.EqualFold(repo, "pingdotgg/t3code") {
+		// Never substitute a portable zip or the t3 command-line tools.
+		suffix := map[string]string{"amd64": "x64", "arm64": "arm64"}[arch]
+		if !portableOnly && suffix != "" && strings.HasPrefix(tag, "v") && desktopReleaseTag.MatchString(tag) {
+			want := "T3-Code-" + tag[1:] + "-" + suffix + ".exe"
+			var match netutil.GitHubAsset
+			for _, asset := range assets {
+				if asset.Name == want {
+					if match.Name != "" {
+						return netutil.GitHubAsset{}
+					}
+					match = asset
+				}
+			}
+			return match
+		}
+		return netutil.GitHubAsset{}
+	}
 	if strings.EqualFold(repo, "git-for-windows/git") {
 		version := GitWindowsVersion(tag)
 		suffix := map[string]string{"amd64": "64-bit", "arm64": "arm64", "386": "32-bit"}[arch]
@@ -514,7 +638,7 @@ func platformReleaseAsset(repo, tag string, assets []netutil.GitHubAsset, arch s
 	// Obsidian's Windows download page labels this asset Universal. WinGet's
 	// Obsidian.Obsidian manifests list this same NSIS package for x86, x64 and ARM64.
 	if !portableOnly && strings.EqualFold(repo, "obsidianmd/obsidian-releases") && (arch == "386" || arch == "amd64" || arch == "arm64") {
-		if version := obsidianReleaseTag.FindStringSubmatch(tag); len(version) == 2 {
+		if version := desktopReleaseTag.FindStringSubmatch(tag); len(version) == 2 {
 			want := "Obsidian-" + version[1] + ".exe"
 			for _, asset := range assets {
 				if asset.Name == want {

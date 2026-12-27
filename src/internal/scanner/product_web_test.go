@@ -21,6 +21,11 @@ func TestVerifiedProductPageMatchesIndependentEvidence(t *testing.T) {
 		{name: "D5 Launcher", exe: "D5Launcher.exe", product: "D5Launcher", publisher: "D5 Inc.", signer: "DIMENSION 5 PTE. LTD.", page: "https://www.d5render.cn/download/"},
 		{name: "D5 Lite for SketchUp", exe: "D5Lite.exe", publisher: "D5 Inc.", signer: "DIMENSION 5 PTE. LTD.", signed: true, page: "https://www.d5render.com/d5-lite"},
 		{name: "PureRef", exe: "PureRef.exe", product: "PureRef", publisher: "Idyllic Pixel", page: "https://www.pureref.com/download.php"},
+		{name: "Python 3.15.1 (64-bit)", exe: "python.exe", product: "Python", publisher: "Python Software Foundation", signer: "Python Software Foundation", page: "https://www.python.org/downloads/windows/"},
+		{name: "CAD快速看图v6.5.3.105", exe: "CADReader.exe", product: "CAD快速看图", publisher: "北京鸿鹄云图科技股份有限公司", signer: "北京鸿鹄云图科技股份有限公司", page: "https://cad.everdrawing.com/"},
+		{name: "剪映专业版", exe: "JianyingPro.exe", product: "剪映专业版", publisher: "Shenzhen Lianmeng Technology", signer: "深圳市脸萌科技有限公司", page: "https://www.capcut.cn/"},
+		{name: "看图王 - 2345", exe: "2345PicViewer.exe", product: "2345看图王", publisher: "2345移动科技", signer: "Shanghai 2345 Mobile Technology Co., Ltd.", page: "https://pic.2345.cc/"},
+		{name: "腾讯电脑管家", exe: "QQPCTray.exe", product: "腾讯电脑管家", publisher: "腾讯科技(深圳)有限公司", signer: "Tencent Technology (Shenzhen) Company Limited", page: "https://guanjia.qq.com/"},
 		{name: "Snipaste", exe: "Snipaste.exe", product: "Snipaste", publisher: "Le Liu", page: "https://www.snipaste.com/"},
 		{name: "Rhino 6 安全模式", exe: "Rhino.exe", product: "Rhinoceros", publisher: "Robert McNeel & Associates", signer: "Robert McNeel & Associates (TLM", page: "https://www.rhino3d.com/download/"},
 		{name: "微信开发者工具", exe: "微信开发者工具.exe", product: "微信开发者工具", publisher: "腾讯科技(广州)有限公司", page: "https://developers.weixin.qq.com/miniprogram/dev/devtools/download.html"},
@@ -82,6 +87,9 @@ func TestVerifiedProductPageProtectsExistingEvidence(t *testing.T) {
 		{"missing entry", func(a *model.AppEntry) { a.LocationUnavailable = true }},
 		{"ignored entry", func(a *model.AppEntry) { a.UserState = model.StateIgnored }},
 		{"existing homepage", func(a *model.AppEntry) { a.Source.HomepageURL = "https://example.com/" }},
+		{"manual website record", func(a *model.AppEntry) {
+			a.Source = model.SourceInfo{Kind: MetadataWebsiteKind, ResolvedBy: "manual_user", HomepageURL: "https://example.com/"}
+		}},
 		{"existing download page", func(a *model.AppEntry) { a.Source.DownloadPageURL = "https://example.com/download" }},
 		{"existing package", func(a *model.AppEntry) { a.Source.WingetID = "Vendor.Product" }},
 		{"existing repo", func(a *model.AppEntry) { a.Source.GitHubRepo = "vendor/product" }},
@@ -109,6 +117,85 @@ func TestVerifiedProductPageProtectsExistingEvidence(t *testing.T) {
 	}
 }
 
+func TestVerifiedProductPagePrefersCorroborationOverRawRegistration(t *testing.T) {
+	app := model.AppEntry{
+		DisplayName: "Adobe Photoshop 2025", Publisher: "Adobe Inc.", ExeName: "Photoshop.exe",
+		PEProductName: "Adobe Photoshop 2025", SignerSubject: "Adobe Inc.",
+		DiscoverySource: "registry", InstallKind: model.InstallKindInstaller,
+		Source:       model.SourceInfo{Kind: MetadataWebsiteKind, ResolvedBy: "registry_url", HomepageURL: "https://www.adobe.com/go/ps_support"},
+		SourceStatus: model.SourceNeedsAI, PedigreeTier: model.Tier2Clues, ClueSignals: []string{"registry_url"},
+	}
+	unrelated := app
+	unrelated.ExeName = "Impostor.exe"
+	if ApplyVerifiedProductPage(&unrelated) || unrelated.Source != app.Source {
+		t.Fatalf("existing website was changed using incomplete product evidence: %+v", unrelated)
+	}
+	if !ApplyVerifiedProductPage(&app) || app.Source.HomepageURL != "https://www.adobe.com/products/photoshop.html" ||
+		app.Source.ResolvedBy != "builtin_catalog" || app.SourceStatus != model.SourceIdentified || len(app.ExactSignals) != 0 {
+		t.Fatalf("the known product page was missed or misreported: %+v", app)
+	}
+}
+
+func TestVerifiedPortableProductSitesUseFileEvidenceWithoutInferringInstallation(t *testing.T) {
+	for _, fixture := range []struct {
+		name, exe, publisher, signer, page string
+	}{
+		{"Rufus", "rufus-4.6p.exe", "Akeo Consulting", "Akeo Consulting", "https://rufus.ie/en/"},
+		{"SumatraPDF", "SumatraPDF-3.5.2-64.exe", "Krzysztof Kowalczyk", "Krzysztof Kowalczyk", "https://www.sumatrapdfreader.org/download-free-pdf-viewer"},
+		{"Everything", "everything.exe", "voidtools", "voidtools", "https://www.voidtools.com/downloads/"},
+		{"Notepad++", "notepad++.exe", "Don HO don.h@free.fr", "Notepad++", "https://github.com/notepad-plus-plus/notepad-plus-plus/releases"},
+		{"TcpView", "tcpview64.exe", "Sysinternals - www.sysinternals.com", "Microsoft Corporation", "https://learn.microsoft.com/en-us/sysinternals/downloads/tcpview"},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			base := model.AppEntry{
+				AppID: "existing.example", DisplayName: fixture.name, PEProductName: fixture.name, Version: "1.0",
+				ExeName: fixture.exe, Publisher: fixture.publisher, SignerSubject: fixture.signer,
+				Source: model.SourceInfo{Kind: "unknown"}, PedigreeTier: model.Tier2Clues,
+			}
+			for _, kind := range []model.InstallKind{model.InstallKindUnknown, model.InstallKindPortable, model.InstallKindInstaller, ""} {
+				a := base
+				a.InstallKind = kind
+				if !ApplyVerifiedProductPage(&a) || a.Source != (model.SourceInfo{Kind: "official_web", ResolvedBy: "builtin_catalog", HomepageURL: fixture.page}) ||
+					a.SourceStatus != model.SourceIdentified || a.AppID != base.AppID || a.InstallKind != kind || a.Version != base.Version || len(a.ExactSignals) != 0 {
+					t.Fatalf("product page changed installation identity or asserted a binary source: %+v", a)
+				}
+			}
+			for _, edit := range []func(*model.AppEntry){
+				func(a *model.AppEntry) { a.ExeName = "" },
+				func(a *model.AppEntry) { a.ExeName = "OtherApp.exe" },
+				func(a *model.AppEntry) { a.PEProductName = "Other Application" },
+				func(a *model.AppEntry) { a.Publisher = "Other Publisher" },
+				func(a *model.AppEntry) { a.SignerSubject = "" },
+				func(a *model.AppEntry) { a.SignerSubject = "Other Signer" },
+				func(a *model.AppEntry) { a.InstallKind = model.InstallKindMSIX },
+			} {
+				a := base
+				edit(&a)
+				if ApplyVerifiedProductPage(&a) || a.Source != base.Source {
+					t.Fatalf("incomplete evidence acquired a product site: %+v", a)
+				}
+			}
+		})
+	}
+}
+
+func TestDeepSeekHarnessPageRequiresTheDesktopProduct(t *testing.T) {
+	const publisher = "Hangzhou DeepSeek Artificial Intelligence Co., Ltd."
+	a := model.AppEntry{
+		DisplayName: "DeepSeek Harness", PEProductName: "DeepSeek Harness", ExeName: "DeepSeek Harness.exe",
+		Publisher: publisher, SignerSubject: publisher, Version: "0.3.0-rc.2", InstallKind: model.InstallKindInstaller,
+	}
+	other := a
+	other.PEProductName = "DeepSeek"
+	if ApplyVerifiedProductPage(&other) {
+		t.Fatal("a different DeepSeek product received the desktop Harness page")
+	}
+	if !ApplyVerifiedProductPage(&a) || a.Source.HomepageURL != "https://www.deepseek.com/harness/" ||
+		a.Source.Kind != "official_web" || a.Source.GitHubRepo != "" || a.Source.WingetID != "" || len(a.ExactSignals) != 0 {
+		t.Fatalf("expected the official desktop webpage as a manual source: %+v", a.Source)
+	}
+}
+
 func TestVerifiedProductPageRejectsComponentAndUncorroboratedIdentity(t *testing.T) {
 	for _, tt := range []model.AppEntry{
 		{DisplayName: "Adobe UXP WebView Support", ExeName: "Photoshop.exe", PEProductName: "Adobe Photoshop", Publisher: "Adobe Inc."},
@@ -127,6 +214,9 @@ func TestVerifiedProductPageRejectsComponentAndUncorroboratedIdentity(t *testing
 		{DisplayName: "小黄条", ExeName: "YYNote.exe", PEProductName: "YYNote", Publisher: "东莞凯鸿网络科技有限公司副本"},
 		{DisplayName: "桌面日历", ExeName: "desktopcal.exe", PEProductName: "desktopcalx Module", Publisher: "Xiaowei Cloud, Inc.", SignerSubject: "Beijing Xiaowei Cloud Inc."},
 		{DisplayName: "腾讯电脑管家", ExeName: "DesktopMgr.exe", PEProductName: "桌面整理", Publisher: "Tencent", SignerSubject: "Tencent Technology (Shenzhen) Company Limited"},
+		{DisplayName: "腾讯电脑管家", ExeName: "QQPCSoftMgr.exe", PEProductName: "软件市场-启动器", Publisher: "Tencent", SignerSubject: "Tencent Technology (Shenzhen) Company Limited"},
+		{DisplayName: "剪映专业版", ExeName: "JianyingPro.exe", PEProductName: "剪映专业版", Publisher: "Shenzhen Lianmeng Technology"},
+		{DisplayName: "CAD快速看图", ExeName: "CADReader.exe", PEProductName: "CAD快速看图", Publisher: "北京鸿鹄云图科技股份有限公司", SignerSubject: "Other Company"},
 		{DisplayName: "Windows Performance Toolkit", ExeName: "wpa.exe", PEProductName: "Microsoft® Windows® Performance Analyzer", Publisher: "Microsoft Corporation", SignerSubject: "Microsoft Corporation"},
 		{DisplayName: "Microsoft Edge WebView2 Runtime", ExeName: "msedgewebview2.exe", PEProductName: "Microsoft Edge", Publisher: "Microsoft Corporation", SignerSubject: "Microsoft Corporation"},
 		{DisplayName: "Microsoft Edge Dev", ExeName: "msedge.exe", PEProductName: "Microsoft Edge", Publisher: "Microsoft Corporation", SignerSubject: "Microsoft Corporation"},

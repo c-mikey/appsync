@@ -1,11 +1,33 @@
-import type { InstallReviewItem, DiffItem, AppEntry, InstallBatchState, InstallTask } from "./types";
+import type { MachineSummary, PeerConnectResult, InstallReviewItem, DiffItem, DiffResult, AppEntry, CheckAllUpdatesResult, InstallBatchState, InstallTask, ShareStatus, StandardUninstallResult } from "./types";
+
+// WebView storage can be unavailable or full. These preferences are optional.
+type Preference = "appsync_theme" | "appsync_remote" | "appsync_guide_seen";
+
+export function readPreference(key: Preference) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+export function savePreference(key: Preference, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* Keep the current session usable. */ }
+}
+
+function matchesSoftware(app: AppEntry, q: string) {
+  const src = app.source;
+  return [app.displayName, app.version, app.publisher, app.exeName, app.peProductName, app.signerSubject,
+    src?.githubRepo, src?.wingetId, src?.msixFamily, src?.shareCode ? "" : src?.homepageUrl,
+    src?.shareCode ? "" : src?.downloadPageUrl].some(s => s?.toLowerCase().includes(q));
+}
+
+export function matchesLocal(app: AppEntry, search: string) {
+  const q = search.trim().toLowerCase();
+  return !q || matchesSoftware(app, q);
+}
 
 export function matchesMissing(item: DiffItem, search: string) {
   const app = item.remoteApp;
   if (!app || item.localApp || item.status !== "missing_on_local") return false;
   const q = search.trim().toLowerCase();
-  return !q || [item.displayName, app.displayName, app.publisher, app.exeName,
-    app.source?.githubRepo, app.source?.wingetId].some(s => s?.toLowerCase().includes(q));
+  return !q || item.displayName.toLowerCase().includes(q) || matchesSoftware(app, q);
 }
 
 export function canInstall(item: DiffItem) {
@@ -13,11 +35,101 @@ export function canInstall(item: DiffItem) {
     !item.remoteApp?.customLocked && !item.remoteApp?.locationUnavailable;
 }
 
+export function canBatchInstall(item: DiffItem) {
+  return canInstall(item) && item.installChannel !== "website" && item.installChannel !== "microsoft_store";
+}
+
+// Keep selections through searches and refreshes, never across a change in
+// product, source, version, installation method or target. The service still
+// revalidates every row before writing anything.
+function selectionIdentity(item: DiffItem) {
+  const a = item.remoteApp;
+  return JSON.stringify([
+    item.appId, item.displayName, item.remoteVersion, item.installChannel, item.installTargetPath,
+    a?.appId, a?.displayName, a?.version, a?.exeName, a?.publisher, a?.peProductName, a?.signerSubject,
+    a?.installKind, a?.installPath, a?.source, a?.backupAsset,
+  ]);
+}
+
+export function retainSelections(previous: DiffItem[], refreshed: DiffItem[]) {
+  if (!previous.length) return previous;
+  const previouslyChosen = new Set(previous.filter(canBatchInstall).map(selectionIdentity));
+  return refreshed.filter(row => canBatchInstall(row) && previouslyChosen.has(selectionIdentity(row)));
+}
+
+// Offer a new review, never resubmit a consumed confirmation. Do not let
+// changed or ambiguous rows silently shrink or expand a retry selection.
+export function retrySelection(batch: InstallBatchState | null, original: { machine: string; items?: DiffItem[] } | null,
+  current: DiffResult | null) {
+  if (!batch || batch.running || batch.refreshError || !original?.machine || !original.items ||
+      original.machine !== current?.remoteMachineId || batch.tasks.some(t => t.status === "unverified")) return [];
+  const retry = batch.tasks.filter(t => t.status === "failed" || t.status === "cancelled");
+  if (!retry.length) return [];
+  const ids = new Set(retry.map(t => t.appId));
+  const before = original.items.filter(i => ids.has(i.appId));
+  const rows = retainSelections(before, current.items);
+  return rows.length === retry.length && new Set(rows.map(row => row.appId)).size === retry.length ? rows : [];
+}
+
+export function pairingCode(value: string) {
+  const code = value.trim();
+  if (/^APPSYNC-LAN:[\w-]+$/.test(code)) return code;
+  return /^\d{4}-[a-z]+-[a-z]+$/i.test(code) ? code.toLowerCase() : "";
+}
+
+export function pairingPIN(value: string) {
+  const digits = value.normalize("NFKC").replace(/[\s-]/g, "");
+  return /^\d{6}$/.test(digits) ? digits : "";
+}
+
+export function readableVersion(version?: string) {
+  const text = version?.trim();
+  return text && !/^v?0(?:\.0){1,3}$/i.test(text) ? text : "版本未知";
+}
+
+// Only for labels with a separate version. Keep full names for search,
+// identity checks and saved records. Never remove a year or an edition.
+export function productTitle(name: string, version?: string) {
+  const recorded = version?.trim().replace(/^v/i, "");
+  if (!recorded || !/^\d+(?:\.\d+){1,4}$/.test(recorded) || /^0(?:\.0)+$/.test(recorded)) return name;
+  const match = /^(.+?)(\s+v?|v)(\d+(?:\.\d+){1,4})(\s*[(（](?:x64|x86|arm64|(?:32|64)[ -]?(?:bit|位))[)）])?$/i.exec(name.trim());
+  if (!match || (match[2].trim() === match[2] && /[a-z0-9]$/i.test(match[1]))) return name;
+  if (match[3].replace(/(?:\.0)+$/, "") !== recorded.replace(/(?:\.0)+$/, "")) return name;
+  return match[1] + (match[4] ? " " + match[4].trim() : "");
+}
+
+// Ignore scanner timestamps, usage counters and sort order. A change of
+// package identity, locally confirmed source, or lock invalidates update plans.
+export function updateInventoryKey(apps: AppEntry[]) {
+  return JSON.stringify(apps.map(a => JSON.stringify([
+    a.appId, a.displayName, a.version, a.publisher, a.peProductName, a.signerSubject,
+    a.installKind, a.discoverySource, a.installPath, a.exeName, !!a.locationUnavailable,
+    a.userState, !!a.customLocked, a.sourceStatus, a.source, a.backupAsset,
+    [...(a.exactSignals || [])].sort(),
+  ])).sort());
+}
+
+export function softwareUpdateSummary(result: CheckAllUpdatesResult) {
+  const failures = Object.values(result.results || {}).filter(entry => entry.failed).length;
+  const completed = Math.max(0, result.checkedCount - failures);
+  const parts = [
+    completed ? "已检查 " + completed + " 款" : "",
+    result.updatesFound ? "有新版 " + result.updatesFound + " 款" : "",
+    failures ? failures + " 款检查失败" : "",
+    result.skippedLocked ? "跳过 " + result.skippedLocked + " 款已锁定软件" : "",
+  ].filter(Boolean);
+  if (result.checkedCount === 0) parts.unshift("没有可自动检查的软件");
+  else if (!failures && !result.updatesFound) parts.splice(1, 0, "未发现新版");
+  return {failures, completed, message: parts.join("，")};
+}
+
 export function installationOrigin(app: AppEntry) {
   const signals = app.exactSignals || [];
   if (signals.includes("install_channel:winget")) return "WinGet";
-  if (signals.includes("install_channel:homebrew")) return "Homebrew";
-  if (signals.includes("install_channel:app_store")) return "Mac App Store";
+  if (signals.includes("manager_registration:homebrew_cask") || signals.includes("install_channel:homebrew"))
+    return "由 Homebrew 管理，安装渠道未记录";
+  if (signals.includes("package_receipt:app_store") || signals.includes("install_channel:app_store"))
+    return "发现 App Store 收据，安装渠道未记录";
   if (signals.includes("package_signature:store")) return "商店签名，安装渠道未记录";
   return "未记录";
 }
@@ -35,10 +147,12 @@ export function downloadSource(app: AppEntry) {
   if (s.resolvedBy === "product_catalog" && s.wingetId === "Tencent.TIM") {
     return { prefix: "厂商安装包候选", address: "https://tim.qq.com/download.html", label: "腾讯 TIM 官方下载页" };
   }
-  const candidate = /^ai[:_]/.test(s.resolvedBy || "");
-  const prefix = candidate ? "AI 建议，待确认" : s.resolvedBy?.startsWith("manual") ? "手动指定"
+  const candidate = /^ai/i.test(s.resolvedBy?.trim() || "");
+  const prefix = s.kind === "metadata_web" ? "登记网站，待核验"
+    : candidate ? "AI 建议，待确认" : s.resolvedBy?.startsWith("manual") ? "手动指定"
     : s.resolvedBy === "product_catalog" ? "厂商安装包候选"
     : s.githubRepo || s.wingetId ? "可核对的来源"
+    : s.kind === "app_store" || s.resolvedBy === "mas_receipt" ? "Mac App Store 应用"
     : s.msixFamily ? "Windows 应用包"
     : s.downloadPageUrl ? "下载页"
     : s.resolvedBy === "registry_url" ? "登记网站"
@@ -46,11 +160,40 @@ export function downloadSource(app: AppEntry) {
   const address = s.githubRepo ? "https://github.com/" + s.githubRepo :
     s.wingetId || s.downloadPageUrl || s.homepageUrl || "";
   const label = s.githubRepo ? "GitHub · " + s.githubRepo :
+    s.wingetId?.startsWith("brew:") ? "Homebrew · " + s.wingetId.slice(5) :
     s.wingetId && !s.wingetId.startsWith("brew:") ? "WinGet · " + s.wingetId : address || s.msixFamily || "";
   return { prefix, address, label };
 }
 
+// A list only needs enough context to recognize the product. Keep full
+// links and installation evidence in the detail view.
+export function inventoryCaption(app: AppEntry) {
+  if (app.locationUnavailable) return "原位置失效 · 请核对程序路径";
+  const s = app.source;
+  const kind = app.installKind === "portable" ? "便携版" : app.installKind === "installer" ? "安装版"
+    : app.installKind === "pkg_manager" ? "包管理器" : "安装方式待确认";
+  const deployment = verifiedDeployment(app);
+  if (deployment) return kind + " · 由 AppSync 安装 · " + deployment;
+  if (s.msixFamily) return [s.kind === "app_store" ? "Mac App Store 应用" : "Windows 应用包", app.publisher].filter(Boolean).join(" · ");
+  if (s.shareCode || s.kind === "cloud_share") return kind + " · 网盘来源，详见软件详情";
+  const download = downloadSource(app);
+  if (s.kind === "metadata_web" || s.resolvedBy === "review_required" || /^ai/i.test(s.resolvedBy?.trim() || "")) {
+    return [download.prefix === "获取方式" || s.resolvedBy === "review_required" ? "下载来源待确认" : download.prefix, app.publisher].filter(Boolean).join(" · ");
+  }
+  if (s.githubRepo || s.wingetId) return kind + " · " + download.label;
+  const address = s.downloadPageUrl || s.homepageUrl;
+  if (address) {
+    try {
+      const url = new URL(address);
+      if (url.protocol === "https:" && !url.username && !url.password)
+        return [kind, download.prefix, url.hostname.replace(/^www\./i, "")].join(" · ");
+    } catch { /* Keep unverified text out of the list. */ }
+  }
+  return ["下载来源待确认", app.publisher || app.signerSubject].filter(Boolean).join(" · ");
+}
+
 export function sourceHint(app: AppEntry) {
+  if (app.source?.kind === "metadata_web") return "登记网站待核验";
   if (app.sourceStatus !== "identified") return "下载来源待确认";
   const s = app.source;
   if (s.msixFamily) return "已识别应用包，原安装渠道见详情";
@@ -63,7 +206,8 @@ export function channelLabel(item: DiffItem, isMac: boolean) {
   if (item.installBlockedReason) return item.installBlockedReason;
   if (!canInstall(item) || !app) return "请核对来源";
   const s = app.source;
-  if (item.installChannel === "lan_peer") return "局域网直传 · 对方电脑";
+  if (item.installChannel === "lan_peer") return "便携版 · 局域网直传";
+  if (item.installChannel === "microsoft_store") return "Microsoft Store · 在商店中获取";
   if (item.installChannel === "private_vault") return "私有备份 · " + (isMac ? "macOS" : "Windows");
   if (item.installChannel === "github_release") return "GitHub · " + s.githubRepo;
   if (item.installChannel === "github_latest") return "GitHub · 对方版本未知，可核对最新正式版";
@@ -82,6 +226,7 @@ export function previewRelease(row: InstallReviewItem) {
 
 export function installAction(row: InstallReviewItem, isMac: boolean) {
   if (row.reason) return "暂时无法继续";
+  if (row.kind === "microsoft_store") return "只打开商店产品页。请在 Microsoft Store 核对发布者、价格和可用版本，再决定是否获取";
   if (row.kind === "website") return "打开来源网站，需自行查找和安装";
   if (row.channel === "winget_manifest") return "从厂商下载，核对文件摘要和 Windows 签名主体后运行安装程序。安装位置由向导决定";
   if (row.kind === "winget") return row.localVersion ? "通过 WinGet 更新，请按系统提示操作" : "通过 WinGet 安装，请按系统提示操作";
@@ -93,7 +238,7 @@ export function installAction(row: InstallReviewItem, isMac: boolean) {
 }
 
 export function missingPriority(item: DiffItem) {
-  return !canInstall(item) ? 2 : item.installChannel === "website" ? 1 : 0;
+  return !canInstall(item) ? 2 : canBatchInstall(item) ? 0 : 1;
 }
 
 export function needsConsent(row: InstallReviewItem) {
@@ -128,17 +273,126 @@ export function verifiedInstalledApp(task: InstallTask, apps: AppEntry[]) {
   return apps.find(app => app.appId === task.verifiedAppId && !app.locationUnavailable);
 }
 
+export function afterUninstaller(result: StandardUninstallResult, storeOnly: boolean) {
+  if (result.exitCode === 3010 || result.exitCode === 1641) return "restart";
+  if (result.skipped) return "plan";
+  if (!storeOnly && result.reviewPending) return "review_error";
+  if (!result.success) return "plan";
+  return storeOnly ? "finished" : "scan";
+}
+
 export function peerIconKey(machine: string, appId: string) {
   return "peer:" + machine + ":" + appId;
 }
 
+export type ComparisonMode = "select" | "live" | "inventory";
+
+export function comparisonRequestAction(pending: { machineId: string; mode: ComparisonMode } | null,
+  machineId: string, mode: ComparisonMode) {
+  if (pending?.machineId !== machineId) return "start";
+  if (mode === "inventory") return "queue";
+  return mode === "live" && pending.mode !== "live" ? "start" : "keep";
+}
+
+// The pairing response is available before a disk read of every saved
+// device. Keep the selector mounted as soon as the comparison can appear.
+export function includePairedDevice(devices: MachineSummary[], peer: PeerConnectResult): MachineSummary[] {
+  if (!peer.success || !peer.machineId || devices.some(d => d.machineId === peer.machineId)) return devices;
+  return [...devices, {
+    machineId: peer.machineId, machineName: peer.machineName, appCount: peer.appCount,
+    isCurrent: false, updatedAt: "", refreshMode: peer.mode === "public_relay" ? "relay" : undefined,
+  }];
+}
+
+export function comparisonRefresh(mode: MachineSummary["refreshMode"]) {
+  if (mode === "direct") return {
+    live: true, label: "刷新清单", title: "重新扫描本机，并向对方电脑获取最新清单", hint: "",
+  };
+  const hint = mode === "relay" ? "跨网络只交换一次清单。要获取新清单，请在「配对与共享」使用新的公网配对码。"
+    : mode === "cloud" ? "对方清单来自云仓。请对方先同步，再点击「同步云仓」。"
+    : mode === "incoming" ? "暂时只能接收对方的清单。请对方开启共享并刷新清单，即可双向刷新。"
+    : "这是已保存的清单。要获取对方的新清单，请重新配对。";
+  return { live: false, label: "刷新本机", title: "重新扫描本机，与已保存的对方清单比较", hint };
+}
+
+export function packageScanNotice(local: boolean, remote: boolean) {
+  if (!local && !remote) return "";
+  const who = local && remote ? "两台电脑均" : local ? "本机" : "对方电脑";
+  return who + "未能读取 Windows 打包应用，差异清单可能不完整。请在对应电脑重新扫描。";
+}
+
+export function preserveComparisonFreshness(next: DiffResult, previous: DiffResult | null): DiffResult {
+  if (!previous || previous.remoteMachineId !== next.remoteMachineId || previous.remoteUpdatedAt !== next.remoteUpdatedAt) {
+    return next;
+  }
+  return { ...next, freshness: previous.freshness, refreshError: previous.refreshError };
+}
+
+export function createShareStatusLoader(read: () => Promise<ShareStatus>, publish: (status: ShareStatus) => void) {
+  let version = 0;
+  let writing = false;
+  return {
+    async poll(isActive: () => boolean) {
+      if (writing) return;
+      const request = version;
+      const status = await read();
+      if (request === version && isActive()) publish(status);
+    },
+    async update(write: () => Promise<ShareStatus>) {
+      if (writing) return;
+      writing = true;
+      ++version;
+      try {
+        const status = await write();
+        publish(status);
+        return status;
+      } finally {
+        writing = false;
+      }
+    },
+  };
+}
+
+export function settlingInstallBatch(batch: InstallBatchState) {
+  return batch.running && batch.completed === batch.total;
+}
+
+export function sameInstallBatch(previous: InstallBatchState | null, next: InstallBatchState) {
+  return !!previous && previous.startedAt === next.startedAt && previous.finishedAt === next.finishedAt &&
+    previous.running === next.running && previous.total === next.total && previous.completed === next.completed &&
+    previous.refreshError === next.refreshError && previous.succeeded === next.succeeded && previous.failed === next.failed && previous.tasks.length === next.tasks.length &&
+    previous.tasks.every((task, index) => {
+      const updated = next.tasks[index];
+      return task.appId === updated.appId && task.displayName === updated.displayName && task.status === updated.status &&
+        task.progress === updated.progress && task.message === updated.message && task.channel === updated.channel &&
+        task.verifiedAppId === updated.verifiedAppId && task.unpacked === updated.unpacked && task.targetPath === updated.targetPath &&
+        task.detectedAppId === updated.detectedAppId && task.detectedVersion === updated.detectedVersion &&
+        task.expectedVersion === updated.expectedVersion && task.sha256 === updated.sha256 && task.signer === updated.signer;
+    });
+}
+
 export function working(task?: InstallTask) {
-  return !!task && !["done", "failed", "cancelled", "unverified", "opened_browser"].includes(task.status);
+  return !!task && !["done", "failed", "cancelled", "unverified", "opened_browser", "opened_store"].includes(task.status);
+}
+
+export function taskOutcome(batch: InstallBatchState) {
+  if (batch.running) return "running";
+  if (batch.refreshError || batch.tasks.some(t => t.status === "unverified")) return "review";
+  if (batch.failed || batch.tasks.some(t => t.status === "failed")) return "failed";
+  if (batch.tasks.some(t => t.status === "opened_browser" || t.status === "opened_store")) {
+    return batch.tasks.every(t => !!t.detectedAppId) ? "detected" : "manual";
+  }
+  if (batch.tasks.some(t => t.status === "cancelled")) return "cancelled";
+  return batch.total > 0 && batch.succeeded === batch.total ? "verified" : "review";
 }
 
 export function batchSummary(batch: InstallBatchState) {
   const counts = new Map<string, number>();
-  for (const t of batch.tasks) counts.set(t.status, (counts.get(t.status) || 0) + 1);
-  const results = [["done","已验证"],["opened_browser","需手动安装"],["unverified","待复核"],["failed","失败"],["cancelled","已取消"]];
+  for (const t of batch.tasks) {
+    const external = t.status === "opened_store" || t.status === "opened_browser";
+    const key = external ? t.detectedAppId ? "detected" : "opened_browser" : t.status;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const results = [["done","已验证"],["detected","本机已识别"],["opened_browser","需手动安装"],["unverified","待复核"],["failed","失败"],["cancelled","已取消"]];
   return results.filter(([key]) => counts.has(key)).map(([key,label]) => label + " " + counts.get(key)).join(" · ") || "等待处理";
 }

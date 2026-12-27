@@ -1,257 +1,88 @@
-import React from "react";
+import { useState } from "react";
 import { Browser } from "@wailsio/runtime";
-import {
-  CheckCircle2,
-  Download,
-  ExternalLink,
-  Loader2,
-  RefreshCw,
-  ShieldAlert,
-  ShieldCheck,
-  X,
-} from "lucide-react";
+import { ExternalLink, Loader2, X } from "lucide-react";
 import appIconImg from "../assets/appicon.png";
 import type { SelfUpdateInfo, SelfUpdateState } from "../types";
+import { Sheet } from "./Sheet";
 
 interface Props {
   appVersion: string;
   info: SelfUpdateInfo | null;
   state: SelfUpdateState | null;
   checking: boolean;
+  action: "starting" | "cancelling" | null;
   onCheckAgain: () => void;
   onStartUpdate: () => void;
+  onCancelUpdate: () => void;
   onClose: () => void;
 }
 
-export function SelfUpdateModal({
-  appVersion,
-  info,
-  state,
-  checking,
-  onCheckAgain,
-  onStartUpdate,
-  onClose,
-}: Props) {
-  const stage = state?.stage || "idle";
-  const busy =
-    stage === "downloading" ||
-    stage === "verifying" ||
-    stage === "applying" ||
-    stage === "restarting";
-  const allowClose = stage !== "downloading" && stage !== "verifying" && stage !== "applying";
-  const hasUpdate = stage !== "error" && Boolean(info?.hasUpdate);
-  const sizeMB =
-    info?.assetSize && info.assetSize > 0
-      ? `${(info.assetSize / (1024 * 1024)).toFixed(1)} MB`
-      : "";
+const secondary = "apple-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-[var(--bg-surface-alt)] px-3.5 py-1.5 text-xs font-medium disabled:opacity-50";
+const releases = "https://github.com/c-mikey/appsync/releases";
+const size = (bytes: number) => (bytes / 1048576).toFixed(1) + " MB";
 
-  return (
-    <div
-      onClick={() => {
-        if (!busy) onClose();
-      }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-5 backdrop-blur-[4px]"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="apple-glass animate-quicklook flex max-h-[82vh] w-full max-w-[460px] flex-col overflow-hidden rounded-[22px]"
-      >
-        {/* Header */}
-        <div
-          className="flex items-center justify-between border-b px-5 py-4"
-          style={{ borderColor: "var(--border-hairline)" }}
-        >
-          <div className="flex items-center gap-3">
-            <img
-              src={appIconImg}
-              alt="AppSync"
-              className="h-10 w-10 rounded-[10px] shadow-sm"
-            />
-            <div>
-              <h2
-                className="text-[15px] font-semibold tracking-tight"
-                style={{ color: "var(--ink-primary)" }}
-              >
-                AppSync 客户端更新
-              </h2>
-              <p className="text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                {hasUpdate && info
-                  ? `v${info.currentVersion} → v${info.latestVersion}${sizeMB ? ` · ${sizeMB}` : ""}`
-                  : `当前版本 v${info?.currentVersion || appVersion}`}
-              </p>
-            </div>
-          </div>
-          {allowClose && (
-            <button
-              onClick={onClose}
-              className="apple-press rounded-full p-1.5"
-              style={{ background: "var(--bg-surface-alt)", color: "var(--ink-secondary)" }}
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
+export function SelfUpdateModal({appVersion, info, state, checking, action, onCheckAgain, onStartUpdate, onCancelUpdate, onClose}: Props) {
+  const [linkError, setLinkError] = useState(false);
+  const stage = state?.stage ?? "idle";
+  const cancellable = stage === "downloading" || stage === "verifying";
+  const busy = !!action || cancellable || stage === "applying" || stage === "restarting";
+  const progress = Math.min(100, Math.max(0, Math.floor(state?.progress ?? 0)));
+  const failed = stage === "error" && !checking;
+  const offer = info?.hasUpdate && !failed && !checking;
+  const ready = offer && !!info?.assetName && !!info?.downloadUrl && /^[\da-f]{64}$/i.test(info?.expectedSha256 || "");
+  const link = info?.releaseUrl?.startsWith(releases + "/") ? info.releaseUrl : releases;
+  const current = info?.currentVersion || appVersion;
+  return <Sheet label="AppSync 更新" width={510} onClose={onClose} busy={busy}>
+    <section className="apple-glass animate-quicklook flex max-h-[86vh] flex-col overflow-hidden rounded-[20px] text-[13px]">
+      <header className="flex shrink-0 items-center gap-3 px-5 pt-5 pb-4">
+        <img src={appIconImg} alt="" width="44" height="44" draggable={false}/>
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-semibold">AppSync 更新</h2>
+          {current && <p className="text-xs text-[var(--ink-secondary)]">{offer ? "v" + current + " → v" + info.latestVersion :
+            "当前版本 v" + current}{offer && !!info.assetSize && " · " + size(info.assetSize)}</p>}
         </div>
-
-        {/* Body */}
-        <div className="space-y-4 overflow-auto p-5 text-xs">
-          {stage === "error" && state?.error && (
-            <div
-              className="flex items-start gap-2 rounded-[13px] p-3"
-              style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
-            >
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <div className="min-w-0 flex-1 leading-relaxed">{state.error}</div>
-            </div>
-          )}
-
-          {busy ? (
-            <div
-              className="space-y-2.5 rounded-[14px] p-4"
-              style={{ background: "var(--bg-surface-alt)" }}
-            >
-              <div className="flex items-center justify-between font-semibold">
-                <span className="inline-flex items-center gap-2" style={{ color: "var(--ink-primary)" }}>
-                  <Loader2 className="h-4 w-4 animate-spin" style={{ color: "var(--accent)" }} />
-                  {state?.message || "正在准备更新..."}
-                </span>
-                <span className="font-mono text-[11px]" style={{ color: "var(--accent)" }}>
-                  {state?.progress ?? 0}%
-                </span>
-              </div>
-              <div
-                className="h-2 w-full overflow-hidden rounded-full"
-                style={{ background: "var(--bg-surface)" }}
-              >
-                <div
-                  className="h-full rounded-full transition-all duration-200"
-                  style={{
-                    background: "var(--accent)",
-                    width: `${Math.max(4, state?.progress ?? 0)}%`,
-                  }}
-                />
-              </div>
-              <p className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                校验通过后将尝试原地替换并重新打开 AppSync。
-              </p>
-            </div>
-          ) : hasUpdate && info ? (
-            <>
-              <div
-                className="flex items-center gap-2 rounded-[12px] px-3.5 py-2.5 text-[11.5px] font-medium"
-                style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
-              >
-                <ShieldCheck className="h-4 w-4 shrink-0" />
-                <span>
-                  从 GitHub 发布页下载，核对本平台安装包的 SHA-256
-                </span>
-              </div>
-
-              {info.releaseNotes && (
-                <div>
-                  <div
-                    className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide"
-                    style={{ color: "var(--ink-muted)" }}
-                  >
-                    更新内容 · {info.releaseTitle || `v${info.latestVersion}`}
-                  </div>
-                  <div
-                    className="max-h-48 overflow-auto whitespace-pre-wrap rounded-[13px] border p-3.5 text-[11.5px] leading-relaxed"
-                    style={{
-                      background: "var(--bg-surface)",
-                      borderColor: "var(--border-hairline)",
-                      color: "var(--ink-secondary)",
-                    }}
-                  >
-                    {info.releaseNotes}
-                  </div>
-                </div>
-              )}
-            </>
-          ) : stage === "error" ? (
-            <div
-              className="rounded-[13px] border p-3.5 text-[11.5px] leading-relaxed"
-              style={{
-                background: "var(--bg-surface)",
-                borderColor: "var(--border-hairline)",
-                color: "var(--ink-secondary)",
-              }}
-            >
-              请根据上方原因重试。若本平台安装包或摘要尚未发布，请稍后检查或查看 GitHub 发布页。
-            </div>
-          ) : (
-            <div
-              className="flex items-center gap-3 rounded-[14px] p-4"
-              style={{ background: "var(--bg-surface-alt)" }}
-            >
-              <CheckCircle2 className="h-5 w-5 shrink-0" style={{ color: "var(--ok)" }} />
-              <div>
-                <div className="font-semibold" style={{ color: "var(--ink-primary)" }}>
-                  当前已是最新版（v{info?.currentVersion || appVersion}）
-                </div>
-                <p className="mt-0.5 text-[11px]" style={{ color: "var(--ink-secondary)" }}>
-                  {info?.note || "仅在启动时静默检查一次（后台每 24 小时复查一次），绝不打扰日常使用。"}
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Footer */}
-        <div
-          className="flex items-center justify-between border-t px-5 py-3.5"
-          style={{ borderColor: "var(--border-hairline)" }}
-        >
-          <button
-            type="button"
-            onClick={() =>
-              void Browser.OpenURL(info?.releaseUrl || "https://github.com/c-mikey/appsync/releases").catch(() => {})
-            }
-            className="apple-press inline-flex items-center gap-1 text-[11.5px] font-medium"
-            style={{ color: "var(--ink-secondary)" }}
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            GitHub 发布页
-          </button>
-
-          <div className="flex items-center gap-2">
-            {!busy && (
-              <button
-                type="button"
-                onClick={onCheckAgain}
-                disabled={checking}
-                className="apple-press inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
-                style={{ background: "var(--bg-surface-alt)", color: "var(--ink-primary)" }}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${checking ? "animate-spin" : ""}`} />
-                {checking ? "检查中..." : "重新检查"}
-              </button>
-            )}
-
-            {hasUpdate && !busy && (
-              <button
-                type="button"
-                onClick={onStartUpdate}
-                className="apple-press inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold text-white"
-                style={{ background: "var(--accent)" }}
-              >
-                <Download className="h-3.5 w-3.5" />
-                立即更新并重启
-              </button>
-            )}
-
-            {!hasUpdate && !busy && (
-              <button
-                type="button"
-                onClick={onClose}
-                className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold text-white"
-                style={{ background: "var(--ink-primary)", color: "var(--bg-surface)" }}
-              >
-                完成
-              </button>
-            )}
-          </div>
-        </div>
+        {!busy && <button type="button" aria-label="关闭 AppSync 更新" onClick={onClose} className="apple-press grid place-items-center rounded-full bg-[var(--bg-surface-alt)]"><X size={15}/></button>}
+      </header>
+      <div className="min-h-0 space-y-3 overflow-y-auto px-5 pb-5 leading-relaxed">
+        {busy ? <>
+          <p role="status" className="flex items-center gap-2"><Loader2 size={15} className="shrink-0 animate-spin"/>
+            {action === "starting" ? "准备下载…" : action === "cancelling" ? "正在取消并清理临时文件…" : state?.message || "正在更新…"}
+          </p>
+          <progress aria-label="更新进度" className="block h-2 w-full accent-[var(--accent-fill)]" value={progress} max={100}/>
+          <p className="text-xs text-[var(--ink-secondary)]">
+            {stage === "downloading" && !!state?.totalBytes ? "已下载 " + size(state.downloaded) + "，共 " + size(state.totalBytes) :
+              stage === "applying" || stage === "restarting" ? "正在替换客户端，请等候 AppSync 重新打开。" : "校验通过后会自动替换客户端并重新启动。"}
+          </p>
+        </> : checking ? <p className="flex items-center gap-2" role="status"><Loader2 size={15} className="animate-spin"/>正在检查 AppSync 更新…</p> :
+          failed ? <>
+            <p role="alert" className="select-text break-words text-[var(--danger)]">{state?.error || state?.message || "检查未完成"}</p>
+            <p className="text-xs text-[var(--ink-secondary)]">可以重新检查，或在 GitHub 发布页查看版本和下载文件。</p>
+          </> : offer ? <>
+            {state?.stage === "idle" && state.message.includes("取消") && <p role="status">已取消更新，当前版本未变。</p>}
+            <p className={ready ? "text-[var(--ink-secondary)]" : "text-[var(--warn)]"}>{ready ?
+              "从 GitHub 下载并核对 SHA-256。校验通过后将退出 AppSync，原地更新并重新打开。" :
+              "暂未取得本平台安装包或完整校验信息，请稍后重新检查。"}</p>
+            {info.releaseNotes && <section className="space-y-1.5 border-t border-[var(--border-hairline)] pt-3">
+              <h3 className="font-semibold">{info.releaseTitle || "版本说明"}</h3>
+              <p className="select-text whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--ink-secondary)]">{info.releaseNotes}</p>
+            </section>}
+            {ready && <details className="text-xs text-[var(--ink-secondary)]">
+              <summary className="w-fit py-1">下载文件与校验值</summary>
+              <p className="mt-1 select-text break-all">{info.assetName}</p>
+              <p className="mt-1 select-text break-all font-mono">SHA-256 {info.expectedSha256}</p>
+            </details>}
+          </> : info?.latestVersion ? <p role="status">{info.note || "当前已是最新版本"}</p> : <p>尚未完成检查，请重新检查更新。</p>}
+        {linkError && <p role="alert" className="select-text break-all text-xs text-[var(--warn)]">无法打开浏览器，请复制地址访问 {link}</p>}
       </div>
-    </div>
-  );
+      {(!busy || cancellable) && <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-[var(--border-hairline)] px-5 py-3 text-xs">
+        {!busy && <button type="button" className="apple-press mr-auto inline-flex items-center gap-1 font-medium text-[var(--accent)]"
+          onClick={() => void Browser.OpenURL(link).catch(() => setLinkError(true))}><ExternalLink size={13}/>GitHub 发布页</button>}
+        {cancellable && <button type="button" className={secondary} onClick={onCancelUpdate} disabled={!!action}>
+          {action === "cancelling" ? "正在取消…" : "取消更新"}</button>}
+        {!busy && !checking && <button type="button" className={secondary} onClick={onCheckAgain}>重新检查</button>}
+        {!busy && ready ? <button type="button" onClick={onStartUpdate} className="apple-press rounded-full bg-[var(--accent-fill)] px-4 py-1.5 font-semibold text-white">更新并重启</button>
+          : !busy && <button type="button" className={secondary} onClick={onClose}>关闭</button>}
+      </footer>}
+    </section>
+  </Sheet>;
 }
