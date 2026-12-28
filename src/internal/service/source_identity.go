@@ -77,10 +77,15 @@ func independentlyKnownSource(app model.AppEntry) model.SourceInfo {
 		}
 	}
 	candidate := app
-	candidate.Source = model.SourceInfo{}
+	// Keep a registration website as evidence for the same product rules
+	// used by the scanner. Dropping a conflicting site would let an AI
+	// suggestion pass a check that the next scan would reject.
+	if !metadataWebsiteOnly(src) || sourceIsUnconfirmedAI(src) {
+		candidate.Source = model.SourceInfo{}
+	}
 	applyVerifiedSource(&candidate)
 	scanner.ApplyProductCatalog(&candidate)
-	if !hasSource(candidate.Source) {
+	if !hasSource(candidate.Source) || metadataWebsiteOnly(candidate.Source) {
 		scanner.ApplyKnownOfficialSource(candidate, &candidate.Source)
 	}
 	if !sourceIsUnconfirmedAI(src) && !metadataWebsiteOnly(src) &&

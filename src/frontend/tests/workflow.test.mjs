@@ -5,7 +5,7 @@ import {
   afterUninstaller, batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRefresh, comparisonRequestAction, createShareStatusLoader, downloadSource,
   includePairedDevice, inventoryCaption, matchesLocal, taskOutcome, installAction, installationOrigin, installReviewRequiresRefresh, matchesMissing, missingPriority, needsConsent,
   packageScanNotice, peerIconKey, preserveComparisonFreshness, previewRelease, productTitle, readPreference, sameInstallBatch, savePreference, selectedInstallItems,
-  pairingCode, pairingPIN, retainSelections, retrySelection, settlingInstallBatch, sourceHint, verifiedInstalledApp, working, softwareUpdateSummary, updateInventoryKey, readableVersion,
+  pairingCode, pairingPIN, retainSelections, retrySelection, settlingInstallBatch, snapshotTime, sourceHint, verifiedDeployment, verifiedInstalledApp, working, softwareUpdateSummary, updateInventoryKey, readableVersion,
 } from "../src/workflow.ts";
 
 test("show only the independently written highlights in the update dialog", () => {
@@ -34,14 +34,23 @@ test("a successful pair exposes the device menu before its inventory finishes lo
 
 test("refresh only promises a remote scan when a direct route exists", () => {
   assert.equal(comparisonRefresh("direct").live, true);
-  assert.equal(comparisonRefresh("direct").hint, "");
+  assert.match(comparisonRefresh("direct").hint, /不会实时更新.*刷新清单.*两台电脑/);
   for (const mode of ["cloud", "relay", "incoming", "saved", undefined]) {
     assert.equal(comparisonRefresh(mode).live, false);
     assert.equal(comparisonRefresh(mode).label, "刷新本机");
+    assert.match(comparisonRefresh(mode).hint, /已保存在本机，不会实时更新.*只扫描这台电脑/);
   }
+  assert.match(comparisonRefresh("saved").hint, /重新配对/);
+  assert.doesNotMatch(comparisonRefresh(undefined).hint, /重新配对/);
   assert.match(comparisonRefresh("relay").hint, /公网配对码/);
   assert.match(comparisonRefresh("incoming").hint, /对方开启共享/);
   assert.match(comparisonRefresh("cloud").hint, /同步云仓/);
+});
+
+test("local and peer snapshots show an unambiguous date or an explicit unknown time", () => {
+  assert.match(snapshotTime("2026-12-24T00:03:00"), /2026.*12.*24.*00:03/);
+  assert.match(snapshotTime("2025-01-01T22:15:00"), /2025.*1.*1.*22:15/);
+  for (const invalid of ["", "bad date", undefined]) assert.equal(snapshotTime(invalid), "时间未知");
 });
 
 test("package coverage distinguishes both sides and clears after recovery", () => {
@@ -283,6 +292,34 @@ test("download recommendations are distinct from original installation evidence"
   assert.match(channelLabel({...missing,installChannel:"lan_peer"}, false),/局域网/);
   assert.match(channelLabel(missing, true), /GitHub/);
 });
+test("Git catalog matches, WinGet directories and unavailable sources never imply how an app was installed", () => {
+  const git = {displayName:"Git", installKind:"installer", sourceStatus:"identified", exactSignals:["builtin_catalog"],
+    source:{kind:"github_release", resolvedBy:"builtin_catalog", githubRepo:"git-for-windows/git"}};
+  assert.equal(installationOrigin(git), "未记录");
+  assert.equal(downloadSource(git).prefix, "下载候选");
+  assert.equal(inventoryCaption(git), "安装版 · GitHub 候选仓库 · git-for-windows/git");
+  assert.equal(inventoryCaption({...git,source:{resolvedBy:"winget_catalog",wingetId:"Vendor.App"}}), "安装版 · WinGet 候选包 · Vendor.App");
+  assert.equal(inventoryCaption({...git,source:{resolvedBy:"product_catalog",wingetId:"Vendor.App"}}), "安装版 · 厂商安装包候选 · Vendor.App");
+  assert.equal(inventoryCaption({...git,source:{kind:"unknown"}}), "安装版 · 下载来源未知");
+  assert.equal(inventoryCaption({...git,installKind:"unknown",source:{kind:"unknown"}}), "安装方式待确认 · 下载来源未知");
+  assert.equal(inventoryCaption({...git,installKind:"msix",source:{kind:"msix",msixFamily:"Family"}}), "Windows 应用包");
+  assert.equal(inventoryCaption({...git,installKind:"unknown",source:{kind:"official_web",homepageUrl:"https://example.org/"}}), "安装方式待确认 · 产品网站 · example.org");
+  assert.match(inventoryCaption({...git,source:{...git.source,resolvedBy:"ai_engine"}}), /^安装版 · AI 建议，待确认/);
+  assert.match(inventoryCaption({...git,source:{...git.source,resolvedBy:"manual_user"}}), /^安装版 · 手动指定 · GitHub/);
+});
+test("current build receipts distinguish installs, upgrades and legacy evidence even after a source edit", () => {
+  const base = {installKind:"installer", source:{kind:"github_release",githubRepo:"new/source",resolvedBy:"manual_user"}};
+  const legacy = {...base,exactSignals:["verified_deployment:github_release"]};
+  const upgrade = {...base,exactSignals:[...legacy.exactSignals, "deployment_operation:update", "deployment_package:old/source"]};
+  assert.deepEqual(verifiedDeployment(upgrade), {action:"经 AppSync 更新",channel:"GitHub Releases",packageId:"old/source"});
+  assert.equal(inventoryCaption(upgrade), "安装版 · 经 AppSync 更新 · GitHub Releases");
+  assert.equal(installationOrigin(upgrade), "未记录");
+  assert.equal(downloadSource(upgrade).label, "GitHub · new/source");
+  assert.equal(inventoryCaption(legacy), "安装版 · AppSync 已核验 · GitHub Releases");
+  assert.equal(inventoryCaption({...base,exactSignals:["verified_deployment:lan_peer","deployment_operation:install"]}), "安装版 · 经 AppSync 安装 · 配对电脑");
+  assert.equal(verifiedDeployment({...base,exactSignals:["deployment_operation:install"]}), undefined);
+  assert.equal(verifiedDeployment({...base,exactSignals:["verified_deployment:constructor"]}), undefined);
+});
 test("manual steps and cancellations are terminal but cannot be counted as verified", () => {
   const tasks = ["done","opened_browser","unverified","cancelled","failed"].map(status=>({status}));
   assert.equal(tasks.some(working), false);
@@ -300,16 +337,19 @@ test("inventory changes queue behind a live refresh and switching devices stays 
   assert.equal(comparisonRequestAction(null, "laptop", "inventory"), "start");
 });
 
-test("reconciling installed apps retains the live result or fallback warning for the same peer snapshot", () => {
+test("a local rescan never claims a live refresh and keeps a failure only for the same saved snapshot", () => {
   const cached = { remoteMachineId: "laptop", remoteUpdatedAt: "2026-12-26", freshness: "cached", items: [] };
   const live = { ...cached, freshness: "live", items: [{ appId: "newly-installed" }] };
-  assert.deepEqual(preserveComparisonFreshness(cached, live), { ...cached, freshness: "live", refreshError: undefined });
+  assert.equal(preserveComparisonFreshness(cached, live), cached);
   const fallback = { ...cached, refreshError: "peer offline" };
   assert.deepEqual(preserveComparisonFreshness(cached, fallback), fallback);
+  assert.equal(preserveComparisonFreshness(live, fallback), live);
+  const nextError = {...cached,refreshError:"different error"};
+  assert.equal(preserveComparisonFreshness(nextError, fallback), nextError);
   const anotherDevice = { ...cached, remoteMachineId: "desktop" };
   const anotherSnapshot = { ...cached, remoteUpdatedAt: "2026-12-27" };
-  assert.equal(preserveComparisonFreshness(anotherDevice, live), anotherDevice);
-  assert.equal(preserveComparisonFreshness(anotherSnapshot, live), anotherSnapshot);
+  assert.equal(preserveComparisonFreshness(anotherDevice, fallback), anotherDevice);
+  assert.equal(preserveComparisonFreshness(anotherSnapshot, fallback), anotherSnapshot);
 });
 
 test("closing LAN share invalidates a pending status poll", async () => {
@@ -376,7 +416,7 @@ test("Store and manual pages are explicit handoffs and never batch actions", () 
 test("list captions show the installation type, hide link details and preserve useful search terms", () => {
   const sample = {displayName:"A",installKind:"portable",publisher:"Vendor",source:{kind:"official_web",homepageUrl:"https://www.example.org/download?campaign=hidden"}};
   assert.equal(inventoryCaption(sample),"便携版 · 产品网站 · example.org");
-  assert.equal(inventoryCaption({...sample,installKind:"pkg_manager",source:{wingetId:"brew:obsidian"}}),"包管理器 · Homebrew · obsidian");
+  assert.equal(inventoryCaption({...sample,installKind:"pkg_manager",source:{wingetId:"brew:obsidian"}}),"包管理器 · Homebrew 候选包 · obsidian");
   assert.ok(matchesLocal(sample," EXAMPLE.org "));
   assert.ok(matchesMissing({...missing,remoteApp:sample},"EXAMPLE.ORG"));
   assert.match(inventoryCaption({...sample,source:{kind:"app_store",msixFamily:"example"}}),/Mac App Store/);

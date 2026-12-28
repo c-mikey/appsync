@@ -26,5 +26,6 @@ flowchart LR
 ## 安装、更新与卸载
 
 - [安装服务](../src/internal/service/install_review.go)按来源和目标平台准备确认信息。[安装执行器](../src/internal/installer)处理可用渠道。打开网页或启动向导后仍可能需要用户操作。复扫核实入口和版本后才能确认安装成功。
+- [本机回执](../src/internal/service/deployment.go)区分安装和更新，记录实际渠道及可取得的仓库名、包 ID 和下载摘要。复扫会按入口路径、应用标识、版本和文件内容核对，文件被替换后不再展示原记录。回执不参与来源授权或设备间共享。
 - [软件更新](../src/internal/updater)检查有依据的 GitHub 来源和 Windows WinGet 来源，尊重自定义锁定。[客户端更新](../src/internal/selfupdate)单独核对 AppSync 正式版、平台附件和摘要。
 - [卸载服务](../src/internal/uninstaller)按平台和安装类型提供操作。Windows 清理时保护共享目录，注册表项需先备份。恢复能力有限，操作前请阅读[安全说明](../SECURITY.md)。

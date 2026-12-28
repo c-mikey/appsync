@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/ai"
 	"github.com/appsync-project/appsync/internal/installer"
 	"github.com/appsync-project/appsync/internal/model"
 	"github.com/appsync-project/appsync/internal/scanner"
@@ -36,7 +38,7 @@ func TestPortableBatchReusesOnlyVerifiedCurrentFiles(t *testing.T) {
 	if s.reuseVerifiedPortableScan(state) {
 		t.Fatal("skipped rescan despite missing receipt")
 	}
-	if err := s.recordDeployment(app, path, "lan_peer", ""); err != nil {
+	if err := s.recordDeployment(app, path, deploymentEvidence{Channel: "lan_peer"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(s.lastScan.Manifest.Apps[0].ExactSignals, "verified_deployment:lan_peer") || s.sourceRevision[app.AppID] != 0 {
@@ -328,6 +330,63 @@ func TestCleanupExcludesSharedDirectoriesAndOtherRegistrations(t *testing.T) {
 	}
 }
 
+func TestDeploymentRecordsOnlyTheChannelUsedAndStaysLocal(t *testing.T) {
+	request := model.SourceInfo{GitHubRepo: "prior/actual", WingetID: "Prior.Product",
+		DownloadPageURL: "https://example.test/download?key=private", ShareCode: "secret"}
+	digest := strings.Repeat("ab", 32)
+	for channel, id := range map[string]string{
+		"github_release": "prior/actual", "winget_manifest": "Prior.Product", "winget": "Prior.Product",
+		"private_vault": "", "lan_peer": "",
+	} {
+		t.Run(channel, func(t *testing.T) {
+			task := &installer.InstallTask{Channel: channel, SHA256: digest}
+			evidence := reviewedDeployment("update", request, task)
+			if evidence.PackageID != id || evidence.PackageSHA256 != digest || evidence.Channel != channel {
+				t.Fatalf("unexpected receipt: %+v", evidence)
+			}
+			app := model.AppEntry{AppID: "tool", DisplayName: "Example", ActuallyUsed: true, Version: "2",
+				Source: model.SourceInfo{Kind: "github_release", GitHubRepo: "current/candidate", ResolvedBy: "app_updater_meta"}}
+			setDeploymentSignal(&app, evidence)
+			if app.Source.GitHubRepo != "current/candidate" || !slices.Contains(app.ExactSignals, "deployment_operation:update") ||
+				slices.Contains(app.ExactSignals, "install_channel:winget") {
+				t.Fatalf("receipt changed current source or historical evidence: %+v", app)
+			}
+			shared := usedManifest(model.MachineManifest{Apps: []model.AppEntry{app}})
+			if len(shared.Apps) != 1 {
+				t.Fatal("deployment prevented sharing")
+			}
+			for _, payload := range []any{shared, ai.ToIdentifyRequest(app)} {
+				raw, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, private := range []string{"deployment", "prior/actual", "Prior.Product", digest, "secret", "key=private"} {
+					if bytes.Contains(raw, []byte(private)) {
+						t.Fatalf("local evidence disclosed: %s", private)
+					}
+				}
+			}
+		})
+	}
+	invalid := reviewedDeployment("install", model.SourceInfo{GitHubRepo: "https://example.test/key?private"},
+		&installer.InstallTask{Channel: "github_release", SHA256: strings.Repeat("x", 64)})
+	if invalid.PackageID != "" || invalid.PackageSHA256 != "" {
+		t.Fatal("invalid values retained")
+	}
+}
+
+func TestLegacyReceiptDoesNotInventAnOperation(t *testing.T) {
+	var receipt deploymentReceipt
+	if err := json.Unmarshal([]byte(`{"channel":"lan_peer","sha256":"old"}`), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	app := model.AppEntry{ExactSignals: []string{"deployment_package:old/id", "deployment_operation:update"}}
+	setDeploymentSignal(&app, receipt.deploymentEvidence)
+	if !slices.Equal(app.ExactSignals, []string{"verified_deployment:lan_peer"}) {
+		t.Fatalf("legacy receipt inferred historical details: %v", app.ExactSignals)
+	}
+}
+
 func TestReceiptBoundToVerifiedEntry(t *testing.T) {
 	s := testService(t)
 	path := filepath.Join(t.TempDir(), "entry.exe")
@@ -336,18 +395,19 @@ func TestReceiptBoundToVerifiedEntry(t *testing.T) {
 	}
 	a := model.AppEntry{AppID: "app.example", Version: "1.2"}
 	s.localMeta[a.AppID] = scanner.LocalAppMeta{RawExePath: path}
-	if err := s.recordDeployment(a, path, "github_release", strings.Repeat("0", 64)); err == nil {
+	evidence := deploymentEvidence{Channel: "github_release", Operation: "update", PackageID: "vendor/example"}
+	if err := s.recordDeployment(a, path, evidence, strings.Repeat("0", 64)); err == nil {
 		t.Fatal("accepted a replacement between staging and deployment")
 	}
 	if rows, err := s.readDeployments(); err != nil || len(rows) != 0 {
 		t.Fatal("unexpected receipt", rows, err)
 	}
-	if err := s.recordDeployment(a, path, "github_release", ""); err != nil {
+	if err := s.recordDeployment(a, path, evidence, ""); err != nil {
 		t.Fatal(err)
 	}
 	apps := []model.AppEntry{a}
 	s.applyDeployments(apps, s.localMeta)
-	if !slices.Contains(apps[0].ExactSignals, "verified_deployment:github_release") {
+	if !slices.Equal(apps[0].ExactSignals, []string{"verified_deployment:github_release", "deployment_operation:update", "deployment_package:vendor/example"}) {
 		t.Fatal("lost installation record")
 	}
 	info, err := os.Stat(path)

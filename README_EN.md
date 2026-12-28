@@ -28,15 +28,17 @@
 
 ## Choose what to install
 
+Check the local scan time and the date of the saved peer snapshot. The list does not update continuously. **刷新清单** requests a new inventory from the peer and scans this computer. **刷新本机** scans only this computer. Follow the hint to renew the snapshot by pairing again, asking the peer to refresh, or syncing the cloud repository.
+
 **Missing apps (差异清单)** shows only shared apps absent from this computer. An older local version still counts as installed. Use **可选装** to review the source, version and destination before installation. Alternative versions and previews require a separate selection. **需手动获取** opens a website, release page or Microsoft Store listing. Refresh the local list after finishing there. **暂不可安装** explains missing evidence and discontinued products. Conflicting identities are held back to prevent duplicate installs.
 
 ## Manage installed apps
 
 AppSync lists installed and portable apps. It skips known Windows inbox tools such as Calculator, Photos and Clock when scanning and comparing devices. Other Microsoft Store apps remain eligible.
 
-**Local apps (本机软件)** lists installed software. Open an app to see its original installation channel, any verified AppSync installation record and the available download source. An unknown original channel stays unrecorded. A catalog match only identifies a possible download.
+**Local apps (本机软件)** lists installed software. Open an app to see its original installation channel, any verified AppSync install or update for the current version, and suggested downloads. A GitHub repository, WinGet package or product website can help you find a download even when the original channel is unknown. Missing channel history does not affect comparison. Updates and removal depend on the available release source, executable and installation evidence.
 
-<img src="./docs/assets/local.png" alt="Rufus and SumatraPDF with their icons, publishers and versions in the local app list" width="100%" />
+<img src="./docs/assets/local.png" alt="Rufus and SumatraPDF with their icons, installation types, websites and versions in the local app list" width="100%" />
 
 *Both images replay recorded scan and pairing results in the current frontend. The local list shows Rufus and SumatraPDF from A’s test folder with icons extracted from their executables. The missing list received its icons from B.*
 

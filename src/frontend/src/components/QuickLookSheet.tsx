@@ -3,7 +3,7 @@ import { Browser } from "@wailsio/runtime";
 import { ChevronDown, Copy, ExternalLink, Loader2, Trash2, X } from "lucide-react";
 import { Sheet } from "./Sheet";
 import { AppIcon } from "./AppIcon";
-import { downloadSource, installationOrigin, productTitle, readableVersion, verifiedDeployment } from "../workflow";
+import { downloadSource, installationKind, installationOrigin, productTitle, readableVersion, verifiedDeployment } from "../workflow";
 import type { AppEntry, UpdateInfo } from "../types";
 
 interface Props {
@@ -40,9 +40,9 @@ const input = "block w-full min-w-0 rounded-lg border border-[var(--border-stron
 
 const evidence: Record<string, string> = {
   app_updater_meta: "软件内置的更新配置", electron_meta: "应用包的发布配置",
-  registry_url: "安装程序登记的网址，尚未核对", known_source: "发布者、产品名和程序入口相符",
-  builtin_catalog: "产品信息与本机目录规则相符", winget_registration: "WinGet 软件登记",
-  winget_catalog: "安装登记与 WinGet 目录相符", product_catalog: "产品信息与厂商软件包相符，安装前还需核对具体版本",
+  registry_url: "来自系统安装登记", known_source: "根据发布者、产品名和程序入口匹配",
+  builtin_catalog: "AppSync 根据产品信息匹配", winget_registration: "来自 WinGet 安装登记",
+  winget_catalog: "安装登记与 WinGet 目录相符", product_catalog: "AppSync 根据产品信息匹配",
   manual_user: "由你在本机指定", watcher_event: "手动关联的下载记录", msix: "系统登记的应用包标识",
   homebrew_cask: "本机 Homebrew 管理记录", mas_receipt: "应用包内的商店收据",
 };
@@ -129,7 +129,7 @@ function EditSource({app, save, close, isMac}: {app: AppEntry; save: Props["onSa
             placeholder="仅保存在本机" onChange={e => setCode(e.target.value)}/>
         </label>}
         <p className={quiet}>{kind === "none" ? "移除后不再用这个来源检查更新，也会清除关联的提取码。" :
-          kind === "website" ? "更换链接会清空原提取码。请勿在网址中填写登录信息。" : "本机可用此来源检查更新。安装任何版本前仍需确认。"}</p>
+          kind === "website" ? "更换链接会清空原提取码。请勿在网址中填写登录信息。" : "保存后可在详情中查看。能否检查更新取决于平台、安装方式和版本信息。"}</p>
         {(error || productChanged) && <p role="alert" className="text-xs text-[var(--danger)]">{productChanged ? "软件或来源已改变，请取消后重新核对。" : error}</p>}
       </div>
       <footer className="flex justify-end gap-2 border-t border-[var(--border-hairline)] px-5 py-3">
@@ -147,9 +147,7 @@ export function QuickLookSheet(p: Props) {
   const [error, setError] = useState("");
   const [locking, setLocking] = useState(false);
   useEffect(() => { setError(""); }, [app.appId, app.source]);
-  const kind = app.installKind === "installer" ? "安装版" : app.installKind === "portable" ? "便携版" :
-    app.installKind === "msix" ? (isMac ? "Mac App Store 应用" : "Windows 应用包") :
-    app.installKind === "pkg_manager" ? "包管理器" : "安装方式待确认";
+  const kind = installationKind(app);
   const src = app.source;
   const source = downloadSource(app);
   const deployment = verifiedDeployment(app);
@@ -164,10 +162,11 @@ export function QuickLookSheet(p: Props) {
   const canChangeSource = !app.locationUnavailable && !src.msixFamily && app.installKind !== "msix";
   const showUpgrade = updateInfo?.hasUpdate && !app.customLocked && !app.locationUnavailable;
   const info = evidence[src.resolvedBy || ""];
+  const matched = ["builtin_catalog", "known_source", "winget_catalog", "product_catalog"].includes(src.resolvedBy || "");
   return <>
     <Sheet label={app.displayName + " 软件详情"} width={524} onClose={p.onClose} busy={locking} dismissOutside={!editing}>
-      <section className="apple-glass animate-quicklook flex max-h-[88vh] flex-col overflow-hidden rounded-[20px] text-[13px]">
-        <header className="flex items-center gap-3 border-b border-[var(--border-hairline)] px-5 py-4">
+      <section className="apple-glass animate-quicklook flex max-h-[calc(100vh-48px)] flex-col overflow-hidden rounded-[20px] text-[13px]">
+        <header className="flex items-center gap-3 border-b border-[var(--border-hairline)] px-5 py-3.5">
           <AppIcon name={app.displayName} iconDataUrl={p.iconDataUrl} size="lg"/>
           <div className="min-w-0 flex-1">
             <h2 title={app.displayName} className="select-text break-words text-base font-semibold leading-snug">{productTitle(app.displayName, app.version)}</h2>
@@ -177,20 +176,21 @@ export function QuickLookSheet(p: Props) {
         </header>
         <div className="min-h-0 divide-y divide-[var(--border-hairline)] overflow-y-auto px-5">
           {app.locationUnavailable ? <p className="py-3 text-xs leading-relaxed text-[var(--warn)]">原位置的程序已移走、被替换或无法核对。请重新收录主程序，这条记录不参与安装、共享或卸载。</p> :
-            showUpgrade ? <div className="flex items-center justify-between gap-4 py-3.5">
+            showUpgrade ? <div className="flex items-center justify-between gap-4 py-3">
               <p className="font-medium">可更新至 {updateInfo.latestVersion}</p>
               <button type="button" className={primary} disabled={pending} onClick={() => p.onUpgrade(app)}>核对更新</button>
             </div> : updateInfo?.failed && !app.customLocked ? <p role="status" className="py-3 text-xs text-[var(--warn)]">检查更新失败。{updateInfo.message}</p> : null}
-          <dl className="space-y-2.5 py-4 text-[12.5px] leading-relaxed">
+          <dl className="space-y-2 py-3 text-[12.5px] leading-relaxed">
             <Detail label="发布者" value={app.publisher || "未记录"}/>
+            {!app.publisher && <Detail label="证书署名" value={app.signerSubject}/>}
             <Detail label="原安装渠道" value={installationOrigin(app)}/>
-            <Detail label="本次装入" value={deployment ? "AppSync 已核验 · " + deployment : undefined}/>
+            <Detail label="当前版本" value={deployment && [deployment.action, deployment.channel, deployment.packageId].filter(Boolean).join(" · ")}/>
             <Detail label="程序文件" value={app.exeName}/>
             <Detail label="安装位置" value={app.installPath}/>
           </dl>
-          <section className="space-y-1.5 py-3.5">
+          <section className="space-y-1.5 py-3">
             <div className="flex items-center justify-between gap-3">
-              <h3 className="font-semibold">下载来源</h3>
+              <h3 className="font-semibold">{src.msixFamily && !source.address ? "应用包信息" : "下载来源"}</h3>
               {canChangeSource && <button type="button" className={textButton} disabled={pending} onClick={() => setEditing(true)}>
                 {source.label ? "编辑来源" : "手动指定"}
               </button>}
@@ -199,10 +199,10 @@ export function QuickLookSheet(p: Props) {
               <p className="select-text break-all leading-relaxed">{source.label}</p>
               {page && page !== source.label && !src.shareCode && page !== source.address &&
                 <p className={quiet + " select-text break-all"}>{page}</p>}
-              <p className={quiet}>{source.prefix}{info && " · " + info}</p>
+              <p className={quiet}>{source.prefix}{info && " · " + info}{matched && "，无法据此确认原安装渠道。"}</p>
             </> : <p className={quiet}>{src.resolvedBy === "review_required"
               ? "更新配置无法确认公开下载来源。请核对发布者信息，再手动指定来源。"
-              : "没有找到可核对的下载来源。可以填写已确认的产品页面或软件包。"}</p>}
+              : "下载来源未知。可以手动指定已核实的产品网站或软件包。"}</p>}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               {link && <button type="button" className={textButton}
                 onClick={() => void Browser.OpenURL(link).catch(() => setError("无法打开浏览器，请复制地址后访问。"))}>
@@ -236,7 +236,8 @@ export function QuickLookSheet(p: Props) {
           </details>}
         </div>
         <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[var(--border-hairline)] px-5 py-3">
-          {blocked ? <p className={quiet}>{app.locationUnavailable ? "此记录已暂停使用。" : "缺少可靠的卸载信息，请通过系统设置或原安装程序管理。"}</p> :
+          {blocked ? <p className={quiet}>{app.locationUnavailable ? "此记录已暂停使用。" :
+            "缺少安装凭据，请通过软件自身或系统设置更新和卸载。"}</p> :
             <button type="button" className="apple-press inline-flex items-center gap-1.5 rounded-full px-1 text-xs font-medium text-[var(--danger)]"
               disabled={pending} onClick={() => p.onUninstall(app)}><Trash2 size={14}/>卸载软件…</button>}
           <button type="button" onClick={p.onClose} disabled={locking} className={button}>完成</button>

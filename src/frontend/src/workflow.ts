@@ -123,6 +123,14 @@ export function softwareUpdateSummary(result: CheckAllUpdatesResult) {
   return {failures, completed, message: parts.join("，")};
 }
 
+export function installationKind(app: AppEntry) {
+  if (app.installKind === "msix" || app.source.msixFamily)
+    return app.source.kind === "app_store" || app.source.resolvedBy === "mas_receipt" ? "Mac App Store 应用" : "Windows 应用包";
+  if (app.installKind === "portable") return "便携版";
+  if (app.installKind === "installer") return "安装版";
+  return app.installKind === "pkg_manager" ? "包管理器" : "安装方式待确认";
+}
+
 export function installationOrigin(app: AppEntry) {
   const signals = app.exactSignals || [];
   if (signals.includes("install_channel:winget")) return "WinGet";
@@ -138,8 +146,12 @@ export function verifiedDeployment(app: AppEntry) {
   const channels: Record<string,string> = {
     github_release: "GitHub Releases", winget: "WinGet", winget_manifest: "厂商安装包", lan_peer: "配对电脑", private_vault: "私有备份"
   };
-  const signal = app.exactSignals?.find(s => s.startsWith("verified_deployment:"));
-  return signal && channels[signal.slice("verified_deployment:".length)];
+  const signal = (prefix: string) => app.exactSignals?.find(s => s.startsWith(prefix))?.slice(prefix.length);
+  const key = signal("verified_deployment:");
+  if (!key || !Object.hasOwn(channels, key)) return;
+  const operation = signal("deployment_operation:");
+  const action = operation === "update" ? "经 AppSync 更新" : operation === "install" ? "经 AppSync 安装" : "AppSync 已核验";
+  return { action, channel: channels[key], packageId: signal("deployment_package:") };
 }
 
 export function downloadSource(app: AppEntry) {
@@ -151,7 +163,7 @@ export function downloadSource(app: AppEntry) {
   const prefix = s.kind === "metadata_web" ? "登记网站，待核验"
     : candidate ? "AI 建议，待确认" : s.resolvedBy?.startsWith("manual") ? "手动指定"
     : s.resolvedBy === "product_catalog" ? "厂商安装包候选"
-    : s.githubRepo || s.wingetId ? "可核对的来源"
+    : s.githubRepo || s.wingetId ? "下载候选"
     : s.kind === "app_store" || s.resolvedBy === "mas_receipt" ? "Mac App Store 应用"
     : s.msixFamily ? "Windows 应用包"
     : s.downloadPageUrl ? "下载页"
@@ -161,7 +173,7 @@ export function downloadSource(app: AppEntry) {
     s.wingetId || s.downloadPageUrl || s.homepageUrl || "";
   const label = s.githubRepo ? "GitHub · " + s.githubRepo :
     s.wingetId?.startsWith("brew:") ? "Homebrew · " + s.wingetId.slice(5) :
-    s.wingetId && !s.wingetId.startsWith("brew:") ? "WinGet · " + s.wingetId : address || s.msixFamily || "";
+    s.wingetId ? (s.resolvedBy === "product_catalog" ? "WinGet 目录 · " : "WinGet · ") + s.wingetId : address || s.msixFamily || "";
   return { prefix, address, label };
 }
 
@@ -170,17 +182,22 @@ export function downloadSource(app: AppEntry) {
 export function inventoryCaption(app: AppEntry) {
   if (app.locationUnavailable) return "原位置失效 · 请核对程序路径";
   const s = app.source;
-  const kind = app.installKind === "portable" ? "便携版" : app.installKind === "installer" ? "安装版"
-    : app.installKind === "pkg_manager" ? "包管理器" : "安装方式待确认";
+  const kind = installationKind(app);
   const deployment = verifiedDeployment(app);
-  if (deployment) return kind + " · 由 AppSync 安装 · " + deployment;
-  if (s.msixFamily) return [s.kind === "app_store" ? "Mac App Store 应用" : "Windows 应用包", app.publisher].filter(Boolean).join(" · ");
+  if (deployment) return [kind, deployment.action, deployment.channel].join(" · ");
+  if (s.msixFamily || app.installKind === "msix") return [kind, app.publisher].filter(Boolean).join(" · ");
   if (s.shareCode || s.kind === "cloud_share") return kind + " · 网盘来源，详见软件详情";
   const download = downloadSource(app);
   if (s.kind === "metadata_web" || s.resolvedBy === "review_required" || /^ai/i.test(s.resolvedBy?.trim() || "")) {
-    return [download.prefix === "获取方式" || s.resolvedBy === "review_required" ? "下载来源待确认" : download.prefix, app.publisher].filter(Boolean).join(" · ");
+    return [kind, s.resolvedBy === "review_required" ? "下载来源待确认" : download.prefix, app.publisher].filter(Boolean).join(" · ");
   }
-  if (s.githubRepo || s.wingetId) return kind + " · " + download.label;
+  if (s.githubRepo || s.wingetId) {
+    if (s.resolvedBy?.startsWith("manual")) return kind + " · 手动指定 · " + download.label;
+    if (s.githubRepo) return kind + " · GitHub 候选仓库 · " + s.githubRepo;
+    if (s.wingetId?.startsWith("brew:")) return kind + " · Homebrew 候选包 · " + s.wingetId.slice(5);
+    if (s.resolvedBy === "product_catalog") return kind + " · 厂商安装包候选 · " + s.wingetId;
+    return kind + " · WinGet 候选包 · " + s.wingetId;
+  }
   const address = s.downloadPageUrl || s.homepageUrl;
   if (address) {
     try {
@@ -189,15 +206,17 @@ export function inventoryCaption(app: AppEntry) {
         return [kind, download.prefix, url.hostname.replace(/^www\./i, "")].join(" · ");
     } catch { /* Keep unverified text out of the list. */ }
   }
-  return ["下载来源待确认", app.publisher || app.signerSubject].filter(Boolean).join(" · ");
+  const publisher = app.publisher || (app.signerSubject && "证书署名 " + app.signerSubject);
+  return [kind, "下载来源未知", publisher].filter(Boolean).join(" · ");
 }
 
 export function sourceHint(app: AppEntry) {
-  if (app.source?.kind === "metadata_web") return "登记网站待核验";
-  if (app.sourceStatus !== "identified") return "下载来源待确认";
   const s = app.source;
+  if (s?.kind === "metadata_web") return "登记网站待核验";
+  if (s?.resolvedBy?.startsWith("manual")) return "手动指定只改变下载来源";
+  if (app.sourceStatus !== "identified") return "可在软件详情中核对或指定下载来源";
   if (s.msixFamily) return "已识别应用包，原安装渠道见详情";
-  if (s.githubRepo || s.wingetId) return "已有候选来源，需核对具体版本和安装包";
+  if (s.githubRepo || s.wingetId) return "候选来源用于下载或更新，原安装渠道见详情";
   return "仅有网站信息，需前往网站核对";
 }
 
@@ -306,13 +325,25 @@ export function includePairedDevice(devices: MachineSummary[], peer: PeerConnect
 
 export function comparisonRefresh(mode: MachineSummary["refreshMode"]) {
   if (mode === "direct") return {
-    live: true, label: "刷新清单", title: "重新扫描本机，并向对方电脑获取最新清单", hint: "",
+    live: true, label: "刷新清单", title: "重新扫描本机，并向对方电脑获取最新清单",
+    hint: "快照不会实时更新。点击「刷新清单」可重新扫描两台电脑。",
   };
-  const hint = mode === "relay" ? "跨网络只交换一次清单。要获取新清单，请在「配对与共享」使用新的公网配对码。"
-    : mode === "cloud" ? "对方清单来自云仓。请对方先同步，再点击「同步云仓」。"
-    : mode === "incoming" ? "暂时只能接收对方的清单。请对方开启共享并刷新清单，即可双向刷新。"
-    : "这是已保存的清单。要获取对方的新清单，请重新配对。";
-  return { live: false, label: "刷新本机", title: "重新扫描本机，与已保存的对方清单比较", hint };
+  const renew = mode === "relay" ? "请在「配对与共享」使用新的公网配对码。"
+    : mode === "cloud" ? "请对方先同步到云仓，再点击「同步云仓」。"
+    : mode === "incoming" ? "请对方开启共享并刷新清单。"
+    : mode === "saved" ? "请重新配对。" : "请在「配对与共享」核对连接。";
+  return {
+    live: false, label: "刷新本机", title: "只扫描本机，与已保存的对方清单比较",
+    hint: "对方快照已保存在本机，不会实时更新。「刷新本机」只扫描这台电脑。要获取对方的新清单，" + renew,
+  };
+}
+
+export function snapshotTime(value?: string) {
+  const date = value ? new Date(value) : null;
+  if (!date || !Number.isFinite(date.getTime())) return "时间未知";
+  return date.toLocaleString("zh-CN", {
+    year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
 }
 
 export function packageScanNotice(local: boolean, remote: boolean) {
@@ -322,10 +353,12 @@ export function packageScanNotice(local: boolean, remote: boolean) {
 }
 
 export function preserveComparisonFreshness(next: DiffResult, previous: DiffResult | null): DiffResult {
-  if (!previous || previous.remoteMachineId !== next.remoteMachineId || previous.remoteUpdatedAt !== next.remoteUpdatedAt) {
+  if (!previous?.refreshError || next.refreshError || next.freshness === "live" ||
+      !next.remoteUpdatedAt || previous.remoteMachineId !== next.remoteMachineId || previous.remoteUpdatedAt !== next.remoteUpdatedAt) {
     return next;
   }
-  return { ...next, freshness: previous.freshness, refreshError: previous.refreshError };
+  // A local rescan does not fetch a new remote list or resolve a failed refresh.
+  return { ...next, refreshError: previous.refreshError };
 }
 
 export function createShareStatusLoader(read: () => Promise<ShareStatus>, publish: (status: ShareStatus) => void) {

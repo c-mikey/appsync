@@ -43,6 +43,40 @@ func TestLookupUsesIndependentProductInsteadOfMetadataSite(t *testing.T) {
 	}
 }
 
+func TestLookupRespectsRegisteredWebsiteWhenMatchingCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		name, site string
+		adopt      bool
+	}{
+		{"conflicting site", "https://unrelated.example/", false},
+		{"matching site", "https://gitforwindows.org/", true},
+		{"no site", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := model.AppEntry{AppID: "git", DisplayName: "Git", PEProductName: "Git", ExeName: "git.exe",
+				DiscoverySource: "registry", InstallKind: model.InstallKindInstaller, Publisher: "The Git Development Community"}
+			if tc.site != "" {
+				app.Source = model.SourceInfo{Kind: scanner.MetadataWebsiteKind, ResolvedBy: "registry_url", HomepageURL: tc.site}
+			}
+			s := testService(t, app)
+			result, err := s.identifyAppWithProvider(t.Context(), app.AppID, identifyStub{result: ai.IdentifyResult{
+				GitHubRepo: "git-for-windows/git", Confidence: .99,
+			}})
+			if err != nil || result.Adopted != tc.adopt {
+				t.Fatalf("catalog and AI lookup disagree: %+v %v", result, err)
+			}
+			if !tc.adopt {
+				if result.SafetyLevel == ai.SafetyGreen || s.lastScan.Manifest.Apps[0].Source != app.Source {
+					t.Fatal("conflicting suggestion replaced local evidence")
+				}
+				if _, err := os.Stat(s.overridesPath()); !os.IsNotExist(err) {
+					t.Fatal("conflicting suggestion was persisted")
+				}
+			}
+		})
+	}
+}
+
 func TestLateLookupWithReusedIdentityRejected(t *testing.T) {
 	a := model.AppEntry{AppID: "tool", DisplayName: "Product", ExeName: "product.exe", Version: "1", Source: model.SourceInfo{Kind: "github_release", ResolvedBy: "app_updater_meta", GitHubRepo: "vendor/product"}}
 	s := testService(t, a)

@@ -179,10 +179,11 @@ func (s *AppService) reuseVerifiedPortableScan(state installer.InstallBatchState
 			return false
 		}
 		app := &next.Manifest.Apps[idx]
-		if task.Channel == "" || verifiedDeploymentChannel(rows, *app, task.TargetPath) != task.Channel {
+		evidence := verifiedDeployment(rows, *app, task.TargetPath)
+		if task.Channel == "" || evidence.Channel != task.Channel {
 			return false
 		}
-		setDeploymentSignal(app, task.Channel)
+		setDeploymentSignal(app, evidence)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -299,7 +300,7 @@ func (s *AppService) startReviewedBatch(p *installPlan, appIDs []string) (instal
 		return nil
 	}
 	verify := func(ctx context.Context, app model.AppEntry, task *installer.InstallTask) error {
-		return s.verifyDeployment(ctx, app, task, "", p.catalog[app.AppID])
+		return s.verifyDeployment(ctx, app, task, "install", "", p.catalog[app.AppID])
 	}
 	var pairedPeer *peer.PairedPeerInfo
 	if s.peerMgr != nil {
@@ -478,7 +479,7 @@ func (s *AppService) upgradeLocalApp(appID string, p *installPlan) (installer.In
 		return validateTarget(s.localMeta[appID])
 	}
 	verify := func(ctx context.Context, app model.AppEntry, task *installer.InstallTask) error {
-		return s.verifyDeployment(ctx, app, task, local.RawExePath, p.catalog[appID])
+		return s.verifyDeployment(ctx, app, task, "update", local.RawExePath, p.catalog[appID])
 	}
 	app.BackupAsset = nil
 	if err := s.lockCleanup(); err != nil {
@@ -624,7 +625,7 @@ func findDeployedEntry(ctx context.Context, apps []model.AppEntry, metadata map[
 	return verified, verifiedPath, nil
 }
 
-func (s *AppService) verifyDeployment(ctx context.Context, want model.AppEntry, task *installer.InstallTask, originalEntry string, pkg installer.CatalogPackage) error {
+func (s *AppService) verifyDeployment(ctx context.Context, want model.AppEntry, task *installer.InstallTask, operation, originalEntry string, pkg installer.CatalogPackage) error {
 	if task.ExpectedVersion == "" {
 		return errors.New("没有可核对的目标版本")
 	}
@@ -650,7 +651,8 @@ func (s *AppService) verifyDeployment(ctx context.Context, want model.AppEntry, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.recordDeployment(verified, path, task.Channel, task.EntrySHA256); err != nil {
+	evidence := reviewedDeployment(operation, want.Source, task)
+	if err := s.recordDeployment(verified, path, evidence, task.EntrySHA256); err != nil {
 		return err
 	}
 	task.VerifiedAppID, task.TargetPath = verified.AppID, path

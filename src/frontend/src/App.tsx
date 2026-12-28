@@ -36,7 +36,7 @@ import { ActionReview, type Review } from "./components/ActionReview";
 import {
   batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRequestAction, inventoryCaption, matchesLocal, matchesMissing,
   comparisonRefresh, includePairedDevice, missingPriority, packageScanNotice, pairingCode, peerIconKey, preserveComparisonFreshness, productTitle, readableVersion, readPreference, retainSelections, retrySelection, sameInstallBatch, savePreference, settlingInstallBatch,
-  softwareUpdateSummary, sourceHint, taskOutcome, updateInventoryKey, verifiedInstalledApp, working, type ComparisonMode,
+  snapshotTime, softwareUpdateSummary, sourceHint, taskOutcome, updateInventoryKey, verifiedInstalledApp, working, type ComparisonMode,
 } from "./workflow";
 import { AppIcon } from "./components/AppIcon";
 import { CircularProgress } from "./components/CircularProgress";
@@ -803,7 +803,7 @@ export default function App() {
         if (readFailed) showToast("err", "本机清单读取失败，请重试后再安装");
         else if (result.freshness === "live" && (localIncomplete || result.remoteStoreScanIncomplete)) showToast("err", "清单已刷新，部分 Windows 应用未能读取");
         else if (result.freshness === "live") showToast("ok", "已从对方电脑取得最新清单");
-        else showToast("err", result.refreshError || "无法取得实时清单，当前使用已保存的快照");
+        else showToast("err", result.refreshError || "无法取得对方的新清单，当前使用已保存的快照");
       }
     } catch (e) {
       if (request !== compareID.current) return;
@@ -842,7 +842,7 @@ export default function App() {
       cfg.activeAiProvider === "custom_cli" ? cfg.customCliCmd : providers.find(v => v.kind === cfg.activeAiProvider)?.name || cfg.activeAiProvider.replace("_cli", " CLI");
     setReview({
       title: app ? "查找「" + app.displayName + "」的下载来源？" : "查找 " + count + " 款软件的下载来源？",
-      details: "将向 " + providerName + " 提交软件名、程序文件名、版本、发布者、签名主体和安装类型。服务可能联网并使用账户额度。\n\n只有与软件更新配置或已核对的产品信息一致的结果才会保存。",
+      details: "将向 " + providerName + " 提交软件名、产品名、程序文件名、版本、发布者、证书署名和安装类型。服务可能联网并使用账户额度。\n\n只保存与本机证据一致的下载来源，不会改写原安装渠道。",
       confirm: "开始查找",
       execute: async () => { if (app) void handleIdentify(app); else void handleStartBatchIdentify(); },
     });
@@ -859,7 +859,7 @@ export default function App() {
       if (res.adopted) {
         await readInventory();
         reconcileComparison();
-        showToast("ok", "已核对并保存来源");
+        showToast("ok", "已核对并保存下载来源");
       } else if (res.safetyLevel === "red") {
         showToast("err", "未找到可信来源，已保留原记录");
       } else {
@@ -941,7 +941,7 @@ export default function App() {
       );
       publishInventory(updated);
       reconcileComparison();
-      showToast("ok", `已保存「${app.displayName}」的来源档案`);
+      showToast("ok", `已更新「${app.displayName}」的下载来源`);
     } catch (e: unknown) {
       throw e;
     }
@@ -1096,7 +1096,7 @@ export default function App() {
       : app?.customLocked ? "对方锁定了自定义来源，不会用其他版本覆盖。"
       : app?.installKind === "msix" ? ""
       : item.localApp ? "请查看本机的软件详情，核对版本和安装方式。"
-      : "请在对方电脑打开「本机软件」，点击软件名称，在「下载来源」旁选择「手动指定」或「编辑来源」，填入核实过的下载页。保存后在这台电脑刷新差异清单。";
+      : "请在对方电脑打开「本机软件」，点击软件名称，在「下载来源」旁选择「手动指定」或「编辑来源」，填入核实过的下载页。保存后，请重新获取对方的清单。";
     setReview({
       title: productTitle(item.displayName, item.remoteVersion) + " · 如何处理",
       details: [identity, item.installBlockedReason, help].filter(Boolean).join("\n\n"),
@@ -1882,7 +1882,7 @@ export default function App() {
             {stage === "sync" && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
                 <span className="min-w-0 flex-1 truncate text-[var(--ink-secondary)]">
-                  {diff ? "来自「" + diff.remoteMachineName + "」· 本机未安装" : "配对后可选装本机缺少的软件"}
+                  {diff ? "本机未安装 · 来自「" + diff.remoteMachineName + "」的快照" : "配对后可选装本机缺少的软件"}
                 </span>
                 <div className="flex items-center gap-2">
                   {hiddenCount > 0 && <button onClick={resetMissingFilter} className="font-medium text-[var(--accent)]">
@@ -2206,14 +2206,13 @@ export default function App() {
                             {g.label} {g.count}
                           </button>)}
                       </div> : <span>{groups.map(g => g.label + " " + g.count).join("")}</span>}
-                      <span className="text-[11px]">
-                        {scan?.summary.scannedAt && "本机 " + new Date(scan.summary.scannedAt).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) + " · "}
-                        {diff.freshness === "live" && refreshRoute.live ? "对方实时清单" : "对方快照"}
-                        {diff.remoteUpdatedAt && " " + new Date(diff.remoteUpdatedAt).toLocaleString([], {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}
+                      <span className="flex flex-wrap gap-x-3 text-[11.5px] tabular-nums">
+                        <span>本机扫描 {snapshotTime(scan?.summary.scannedAt)}</span>
+                        <span>对方快照 {snapshotTime(diff.remoteUpdatedAt)}</span>
                       </span>
                     </div>
-                    {activeRemoteMachine?.refreshMode && refreshRoute.hint && <p className="mt-1">{refreshRoute.hint}</p>}
-                    {refreshRoute.live && diff.refreshError && <p className="break-words text-[var(--warn)]">刷新失败，已保留上次的清单。{diff.refreshError}</p>}
+                    <p className="mt-1">{refreshRoute.hint}</p>
+                    {diff.refreshError && <p className="break-words text-[var(--warn)]">未能刷新对方清单，仍在使用上次的快照。{diff.refreshError}</p>}
                     {packageNotice && <p className="text-[var(--warn)]">{packageNotice}</p>}
                     {diff.ambiguousCount > 0 && <p className="text-[var(--warn)]">
                       另有 {diff.ambiguousCount} 项无法确认是否已安装，暂未列入。请刷新本机软件后核对。
