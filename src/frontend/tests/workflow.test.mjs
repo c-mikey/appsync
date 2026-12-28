@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { updateHighlights } from "../src/updateNotes.ts";
 import {
   afterUninstaller, batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRefresh, comparisonRequestAction, createShareStatusLoader, downloadSource,
-  includePairedDevice, inventoryCaption, matchesLocal, taskOutcome, installAction, installationOrigin, installReviewRequiresRefresh, matchesMissing, missingPriority, needsConsent,
+  includePairedDevice, inventoryCaption, matchesLocal, taskOutcome, installAction, installActionNotice, installationOrigin, installReviewRequiresRefresh, matchesMissing, missingPriority, needsConsent,
   packageScanNotice, peerIconKey, preserveComparisonFreshness, previewRelease, productTitle, readPreference, sameInstallBatch, savePreference, selectedInstallItems,
   pairingCode, pairingPIN, retainSelections, retrySelection, settlingInstallBatch, snapshotTime, sourceHint, verifiedDeployment, verifiedInstalledApp, working, softwareUpdateSummary, updateInventoryKey, readableVersion,
 } from "../src/workflow.ts";
@@ -378,6 +378,15 @@ test("closing LAN share invalidates a pending status poll", async () => {
   finishPoll(closed);
   await laterPoll;
   assert.deepEqual(published, [closed, closed]);
+});
+
+test("management waits for native reconciliation even when every requested product is verified", () => {
+  const verified = {status:"done", verifiedAppId:"local", progress:100};
+  const settling = {running:true, total:1, completed:1, succeeded:1, tasks:[verified]};
+  assert.match(installActionNotice(settling), /刷新本机清单/);
+  assert.match(installActionNotice({...settling, total:2, tasks:[verified, {status:"installing"}]}), /安装或更新/);
+  assert.equal(installActionNotice({...settling, running:false}), "");
+  assert.equal(installActionNotice(null), "");
 });
 
 test("completed task rows can precede batch cleanup and unchanged polls preserve the previous state", () => {

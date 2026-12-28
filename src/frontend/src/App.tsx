@@ -34,7 +34,7 @@ import { InstallReviewModal, type InstallRequest } from "./components/InstallRev
 import { Feedback, type Notice } from "./components/Sheet";
 import { ActionReview, type Review } from "./components/ActionReview";
 import {
-  batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRequestAction, inventoryCaption, matchesLocal, matchesMissing,
+  batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRequestAction, installActionNotice, inventoryCaption, matchesLocal, matchesMissing,
   comparisonRefresh, includePairedDevice, missingPriority, packageScanNotice, pairingCode, peerIconKey, preserveComparisonFreshness, productTitle, readableVersion, readPreference, retainSelections, retrySelection, sameInstallBatch, savePreference, settlingInstallBatch,
   snapshotTime, softwareUpdateSummary, sourceHint, taskOutcome, updateInventoryKey, verifiedInstalledApp, working, type ComparisonMode,
 } from "./workflow";
@@ -2323,6 +2323,7 @@ export default function App() {
           app={quickLookApp}
           iconDataUrl={icons[quickLookApp.appId]}
           updateInfo={updatesRes?.results?.[quickLookApp.appId]}
+          installNotice={installActionNotice(installBatch)}
           identifying={identifyingId === quickLookApp.appId}
           backingUp={backingUpId === quickLookApp.appId}
           onClose={closeQuickLook}

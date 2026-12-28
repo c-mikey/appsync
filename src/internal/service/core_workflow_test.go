@@ -4,6 +4,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -284,6 +285,40 @@ func TestCleanupSurvivesRescanWithoutAuthorizingNewUninstaller(t *testing.T) {
 	if _, err := s.cleanupMeta("old"); err == nil {
 		t.Fatal("session did not expire")
 	}
+}
+
+func TestCleanupDistinguishesActiveWorkFromFinishingABatch(t *testing.T) {
+	s := testService(t)
+	s.installMgr = installer.NewManager(t.TempDir())
+	preflight, finishing := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	_, err := s.installMgr.StartBatchWithOptions([]model.AppEntry{{AppID: "fixture"}}, "", nil, "", installer.BatchOptions{
+		BeforeBatch: func(ctx context.Context) error {
+			close(preflight)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		OnFinished: func() { close(finishing); <-release },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.installMgr.Cancel()
+	assertBlocked := func(reason string) {
+		t.Helper()
+		if err := s.lockCleanup(); err == nil {
+			s.cleanupMu.Unlock()
+			t.Fatal("cleanup overlapped an active batch")
+		} else if !strings.Contains(err.Error(), reason) {
+			t.Fatalf("expected %q, got %v", reason, err)
+		}
+	}
+	awaitSignal(t, preflight)
+	assertBlocked("正在安装软件")
+	s.installMgr.Cancel()
+	awaitSignal(t, finishing)
+	assertBlocked("正在结束安装任务")
 }
 
 func TestCleanupRequiresAnActiveSessionAndPreview(t *testing.T) {

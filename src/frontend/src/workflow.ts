@@ -390,6 +390,13 @@ export function settlingInstallBatch(batch: InstallBatchState) {
   return batch.running && batch.completed === batch.total;
 }
 
+// A row can be verified while the native batch still owns the installation
+// lock. Wait for the final inventory before offering actions on its results.
+export function installActionNotice(batch: InstallBatchState | null) {
+  if (!batch?.running) return "";
+  return settlingInstallBatch(batch) ? "正在刷新本机清单，请稍候。" : "请等待当前安装或更新任务结束。";
+}
+
 export function sameInstallBatch(previous: InstallBatchState | null, next: InstallBatchState) {
   return !!previous && previous.startedAt === next.startedAt && previous.finishedAt === next.finishedAt &&
     previous.running === next.running && previous.total === next.total && previous.completed === next.completed &&

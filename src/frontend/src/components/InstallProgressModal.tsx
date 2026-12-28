@@ -133,7 +133,7 @@ export function InstallProgressModal({ initialState, stopping, progressDelayed, 
         <div className="min-h-0 flex-1 space-y-2.5 overflow-auto px-5 py-4">
           {(refreshError || state.refreshError) && <p role="alert" className="select-text text-xs leading-relaxed text-[var(--danger)]">未能核对本机结果。{refreshError || state.refreshError}</p>}
           {state.tasks.map((t) => (
-            <TaskRow key={t.appId} task={t} refreshed={refreshed} viewingId={refreshing ? "" : viewingId} onView={view} />
+            <TaskRow key={t.appId} task={t} refreshed={refreshed} viewingId={refreshing ? "" : viewingId} onView={state.running ? undefined : view} />
           ))}
         </div>
 
@@ -210,7 +210,7 @@ function TaskRow({ task, refreshed, viewingId, onView }: {
   refreshed: boolean;
   task: InstallTask;
   viewingId: string | null;
-  onView: (task: InstallTask) => Promise<void>;
+  onView?: (task: InstallTask) => Promise<void>;
 }) {
   const [error, setError] = useState("");
   const isDone = task.status === "done";
@@ -277,7 +277,7 @@ function TaskRow({ task, refreshed, viewingId, onView }: {
         {task.expectedVersion && <div>{isBrowser ? "对方版本" : "目标版本"} {task.expectedVersion}</div>}
         {task.targetPath && <div className="break-all">目标位置 {task.targetPath}</div>}
       </div>
-      {(isDone || detected) && <div className="mt-2 space-y-1">
+      {onView && (isDone || detected) && <div className="mt-2 space-y-1">
         {isDone && task.unpacked && task.targetPath && <p>已解压到上方位置，无需运行安装向导。</p>}
         <div className="flex gap-4 font-semibold" style={{color:"var(--accent)"}}>
           {(task.verifiedAppId || detected) && <button disabled={viewingId !== null} className="apple-press px-1 disabled:opacity-50"

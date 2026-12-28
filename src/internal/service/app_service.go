@@ -467,9 +467,14 @@ func (s *AppService) lockCleanup() error {
 	if !s.cleanupMu.TryLock() {
 		return errors.New("正在执行备份、卸载或清理，请等待当前操作完成")
 	}
-	if s.installMgr != nil && s.installMgr.GetState().Running {
-		s.cleanupMu.Unlock()
-		return errors.New("正在安装软件，请在安装完成后重新核对")
+	if s.installMgr != nil {
+		if batch := s.installMgr.GetState(); batch.Running {
+			s.cleanupMu.Unlock()
+			if batch.Completed == batch.Total {
+				return errors.New("正在结束安装任务，请稍后重新核对")
+			}
+			return errors.New("正在安装软件，请在安装完成后重新核对")
+		}
 	}
 	if s.selfUpdMgr != nil {
 		switch s.selfUpdMgr.GetState().Stage {

@@ -11,6 +11,7 @@ interface Props {
   app: AppEntry;
   iconDataUrl?: string;
   updateInfo?: UpdateInfo;
+  installNotice: string;
   identifying: boolean;
   backingUp: boolean;
   onClose: () => void;
@@ -158,6 +159,7 @@ export function QuickLookSheet(p: Props) {
   const pageVerified = ["product_catalog", "builtin_catalog", "known_source", "manual_user"].includes(src.resolvedBy || "");
   const link = repoLink || (pageVerified && safeWebsite(page) ? page : "");
   const pending = identifying || backingUp || locking;
+  const managementBusy = pending || !!p.installNotice;
   const blocked = app.locationUnavailable || app.installKind === "unknown" || app.discoverySource === "manual_enrolled";
   const canChangeSource = !app.locationUnavailable && !src.msixFamily && app.installKind !== "msix";
   const showUpgrade = updateInfo?.hasUpdate && !app.customLocked && !app.locationUnavailable;
@@ -178,7 +180,7 @@ export function QuickLookSheet(p: Props) {
           {app.locationUnavailable ? <p className="py-3 text-xs leading-relaxed text-[var(--warn)]">原位置的程序已移走、被替换或无法核对。请重新收录主程序，这条记录不参与安装、共享或卸载。</p> :
             showUpgrade ? <div className="flex items-center justify-between gap-4 py-3">
               <p className="font-medium">可更新至 {updateInfo.latestVersion}</p>
-              <button type="button" className={primary} disabled={pending} onClick={() => p.onUpgrade(app)}>核对更新</button>
+              <button type="button" className={primary} disabled={managementBusy} onClick={() => p.onUpgrade(app)}>核对更新</button>
             </div> : updateInfo?.failed && !app.customLocked ? <p role="status" className="py-3 text-xs text-[var(--warn)]">检查更新失败。{updateInfo.message}</p> : null}
           <dl className="space-y-2 py-3 text-[12.5px] leading-relaxed">
             <Detail label="发布者" value={app.publisher || "未记录"}/>
@@ -231,15 +233,16 @@ export function QuickLookSheet(p: Props) {
             </div>
             {!isMac && !blocked && app.installKind === "portable" && <div className="flex items-center justify-between gap-3 py-2">
               <p className={quiet}>{app.backupAsset ? "已备份 " + app.backupAsset.assetName : "把独立目录中的程序文件备份到 GitHub 私有仓库。"}</p>
-              <button type="button" className={button} disabled={pending} onClick={() => p.onBackup(app)}>{backingUp ? "备份中…" : "私有备份…"}</button>
+              <button type="button" className={button} disabled={managementBusy} onClick={() => p.onBackup(app)}>{backingUp ? "备份中…" : "私有备份…"}</button>
             </div>}
           </details>}
         </div>
         <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[var(--border-hairline)] px-5 py-3">
           {blocked ? <p className={quiet}>{app.locationUnavailable ? "此记录已暂停使用。" :
             "缺少安装凭据，请通过软件自身或系统设置更新和卸载。"}</p> :
-            <button type="button" className="apple-press inline-flex items-center gap-1.5 rounded-full px-1 text-xs font-medium text-[var(--danger)]"
-              disabled={pending} onClick={() => p.onUninstall(app)}><Trash2 size={14}/>卸载软件…</button>}
+            <button type="button" className="apple-press inline-flex shrink-0 items-center gap-1.5 rounded-full px-1 text-xs font-medium text-[var(--danger)] disabled:opacity-50"
+              disabled={managementBusy} onClick={() => p.onUninstall(app)}><Trash2 size={14}/>卸载软件…</button>}
+          {!blocked && p.installNotice && <p role="status" className={quiet}>{p.installNotice}</p>}
           <button type="button" onClick={p.onClose} disabled={locking} className={button}>完成</button>
         </footer>
       </section>
