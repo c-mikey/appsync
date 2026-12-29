@@ -154,6 +154,15 @@ export function verifiedDeployment(app: AppEntry) {
   return { action, channel: channels[key], packageId: signal("deployment_package:") };
 }
 
+export function sourceRemoved(app: AppEntry) {
+  return app.source?.resolvedBy === "manual_user" && app.source.kind === "unknown";
+}
+
+export function canBatchIdentify(app: AppEntry) {
+  return !app.customLocked && !app.locationUnavailable && app.sourceStatus !== "identified" &&
+    app.source?.resolvedBy !== "manual_user";
+}
+
 export function downloadSource(app: AppEntry) {
   const s = app.source;
   if (s.resolvedBy === "product_catalog" && s.wingetId === "Tencent.TIM") {
@@ -186,6 +195,7 @@ export function inventoryCaption(app: AppEntry) {
   const deployment = verifiedDeployment(app);
   if (deployment) return [kind, deployment.action, deployment.channel].join(" · ");
   if (s.msixFamily || app.installKind === "msix") return [kind, app.publisher].filter(Boolean).join(" · ");
+  if (sourceRemoved(app)) return kind + " · 已移除下载来源";
   if (s.shareCode || s.kind === "cloud_share") return kind + " · 网盘来源，详见软件详情";
   const download = downloadSource(app);
   if (s.kind === "metadata_web" || s.resolvedBy === "review_required" || /^ai/i.test(s.resolvedBy?.trim() || "")) {
@@ -212,6 +222,7 @@ export function inventoryCaption(app: AppEntry) {
 
 export function sourceHint(app: AppEntry) {
   const s = app.source;
+  if (sourceRemoved(app)) return "批量查源会跳过此软件，可在详情中重新指定来源";
   if (s?.kind === "metadata_web") return "登记网站待核验";
   if (s?.resolvedBy?.startsWith("manual")) return "手动指定只改变下载来源";
   if (app.sourceStatus !== "identified") return "可在软件详情中核对或指定下载来源";
@@ -352,13 +363,23 @@ export function packageScanNotice(local: boolean, remote: boolean) {
   return who + "未能读取 Windows 打包应用，差异清单可能不完整。请在对应电脑重新扫描。";
 }
 
-export function preserveComparisonFreshness(next: DiffResult, previous: DiffResult | null): DiffResult {
-  if (!previous?.refreshError || next.refreshError || next.freshness === "live" ||
-      !next.remoteUpdatedAt || previous.remoteMachineId !== next.remoteMachineId || previous.remoteUpdatedAt !== next.remoteUpdatedAt) {
-    return next;
+// Keep only the failure for each device's current snapshot, never its app list.
+// Reopening the device and rescanning locally both reuse the saved snapshot.
+export type SnapshotFailure = { updatedAt: string; message: string };
+
+export function trackSnapshotRefresh(next: DiffResult, failures: Map<string, SnapshotFailure>): DiffResult {
+  const { remoteMachineId: id, remoteUpdatedAt: updatedAt, refreshError } = next;
+  const previous = failures.get(id);
+  if (next.freshness === "live" || !updatedAt) {
+    failures.delete(id);
+  } else if (refreshError) {
+    failures.set(id, { updatedAt, message: refreshError });
+  } else if (previous?.updatedAt === updatedAt) {
+    return { ...next, refreshError: previous.message };
+  } else {
+    failures.delete(id);
   }
-  // A local rescan does not fetch a new remote list or resolve a failed refresh.
-  return { ...next, refreshError: previous.refreshError };
+  return next;
 }
 
 export function createShareStatusLoader(read: () => Promise<ShareStatus>, publish: (status: ShareStatus) => void) {

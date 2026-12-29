@@ -13,6 +13,8 @@ import (
 var errUninstallTargetChanged = errors.New("安装目标已变化，请重新核对卸载方案")
 var errUninstallConfirmationExpired = errors.New("卸载确认已失效，请重新核对卸载方案")
 
+const cleanupPreviewTTL = 15 * time.Minute
+
 type uninstallConfirmation struct {
 	id       string
 	meta     scanner.LocalAppMeta
@@ -126,7 +128,7 @@ func (s *AppService) startCleanupReview(meta scanner.LocalAppMeta, result *unins
 			result.Message = err.Error()
 		}
 	}
-	s.cleanup = cleanupSession{id: meta.AppID, meta: meta, expires: time.Now().Add(15 * time.Minute)}
+	s.cleanup = cleanupSession{id: meta.AppID, meta: meta, expires: time.Now().Add(cleanupPreviewTTL)}
 }
 
 // A submitted preview cannot be replayed, including after partial failure.

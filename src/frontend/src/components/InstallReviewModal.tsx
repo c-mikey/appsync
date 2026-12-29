@@ -83,7 +83,7 @@ export function InstallReviewModal({ request, close, started, isMac, onDirectory
       }
       setFolderReview({
         title: "将这个文件夹加入扫描范围？",
-        details: path + "\n\nAppSync 会在这里为每款便携软件创建独立文件夹。以后刷新列表时，也会扫描这里已有的软件。可在「设置」中移除此位置，移除不会删除文件。",
+        details: path + "\n\nAppSync 会先核对该位置能否用于扫描和清理。添加后，每款便携软件会有独立的存放文件夹。以后可在「设置」中移除此位置，文件会保留。",
         confirm: "添加并重新核对",
         execute: async () => {
           const cfg = await api.addPortableDirectory(path);

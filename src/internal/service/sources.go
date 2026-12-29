@@ -16,8 +16,9 @@ import (
 )
 
 var (
-	gitHubRepoPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
-	packageIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$`)
+	gitHubRepoPattern         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+	packageIDPattern          = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$`)
+	errBatchSourceUnavailable = errors.New("当前软件已不符合批量查源条件")
 )
 
 func sourceURL(raw string) bool {
@@ -66,6 +67,10 @@ func (s *AppService) IdentifyAppWithAI(ctx context.Context, appID string) (*ai.I
 }
 
 func (s *AppService) identifyAppWithProvider(ctx context.Context, appID string, provider ai.Provider) (*ai.IdentifyResult, error) {
+	return s.lookupAppSource(ctx, appID, provider, false)
+}
+
+func (s *AppService) lookupAppSource(ctx context.Context, appID string, provider ai.Provider, batch bool) (*ai.IdentifyResult, error) {
 	s.mu.RLock()
 	idx := s.appIndexLocked(appID)
 	if idx < 0 {
@@ -76,6 +81,9 @@ func (s *AppService) identifyAppWithProvider(ctx context.Context, appID string, 
 	path := s.localMeta[appID].RawExePath
 	revision := s.sourceRevision[appID]
 	s.mu.RUnlock()
+	if batch && !batchSourceEligible(request) {
+		return nil, errBatchSourceUnavailable
+	}
 	if request.CustomLocked || request.LocationUnavailable {
 		return nil, errors.New("软件已锁定或本地位置已失效")
 	}
@@ -246,15 +254,14 @@ func (s *AppService) persistAppOverrideLocked(app model.AppEntry, updateSource b
 	id := savedIdentity(app)
 	ov.Identity = &id
 	ov.CustomLocked, ov.BackupAsset = app.CustomLocked, app.BackupAsset
-	if updateSource {
+	if updateSource || sourceIsManual(app.Source) {
 		ov.Source, ov.SourceStatus, ov.PedigreeTier = &app.Source, app.SourceStatus, app.PedigreeTier
 	}
-	// Keep an executable alias for rediscovery under a different scanner ID.
-	// A name-only alias could carry a source or lock over to an unrelated app.
-	overrides[app.AppID] = ov
+	key := app.AppID
 	if path != "" {
-		overrides["exe:"+path] = ov
+		key = "exe:" + path
 	}
+	overrides[key] = ov
 	if err := writePrivateJSON(s.overridesPath(), overrides); err != nil {
 		return fmt.Errorf("保存软件来源设置失败: %w", err)
 	}
@@ -317,12 +324,12 @@ func (s *AppService) StartBatchIdentifyForApps(appIDs []string) (BatchIdentifySt
 	return s.startBatchIdentify(0, wanted)
 }
 
+func batchSourceEligible(app model.AppEntry) bool {
+	return !app.LocationUnavailable && !app.CustomLocked && app.SourceStatus != model.SourceIdentified && !sourceIsManual(app.Source)
+}
+
 func (s *AppService) startBatchIdentify(maxCount int, wanted map[string]bool) (BatchIdentifyState, error) {
 	cfg, err := s.store.Load()
-	if err != nil {
-		return BatchIdentifyState{}, err
-	}
-	provider, err := s.buildProvider(cfg, cfg.ActiveAIProvider)
 	if err != nil {
 		return BatchIdentifyState{}, err
 	}
@@ -336,7 +343,7 @@ func (s *AppService) startBatchIdentify(maxCount int, wanted map[string]bool) (B
 	}
 	var pending []model.AppEntry
 	for _, app := range s.lastScan.Manifest.Apps {
-		if app.LocationUnavailable || app.CustomLocked || app.SourceStatus == model.SourceIdentified {
+		if !batchSourceEligible(app) {
 			continue
 		}
 		if (wanted == nil && app.ActuallyUsed) || wanted[app.AppID] {
@@ -345,6 +352,10 @@ func (s *AppService) startBatchIdentify(maxCount int, wanted map[string]bool) (B
 	}
 	if len(pending) == 0 {
 		return BatchIdentifyState{}, errors.New("没有符合条件的待查源软件")
+	}
+	provider, err := s.buildProvider(cfg, cfg.ActiveAIProvider)
+	if err != nil {
+		return BatchIdentifyState{}, err
 	}
 	if maxCount > 0 && len(pending) > maxCount {
 		pending = pending[:maxCount]
@@ -369,7 +380,7 @@ func (s *AppService) runBatchIdentify(ctx context.Context, cancel context.Cancel
 		s.batchAIState.CurrentApp = app.DisplayName
 		s.mu.Unlock()
 
-		res, err := s.identifyAppWithProvider(ctx, app.AppID, provider)
+		res, err := s.lookupAppSource(ctx, app.AppID, provider, true)
 		s.mu.Lock()
 		if ctx.Err() != nil {
 			s.mu.Unlock()
@@ -378,6 +389,9 @@ func (s *AppService) runBatchIdentify(ctx context.Context, cancel context.Cancel
 		s.batchAIState.Completed++
 		var line string
 		switch {
+		case errors.Is(err, errBatchSourceUnavailable):
+			s.batchAIState.Skipped++
+			line = fmt.Sprintf("%s · %s", app.DisplayName, err)
 		case err != nil:
 			s.batchAIState.Failed++
 			s.batchAIState.LastError = err.Error()

@@ -45,5 +45,5 @@ status: active
 
 ## 当前阶段
 
-- 本轮迭代为 **v0.5.6**（2026-12-28），重点是下载来源、安装与更新记录、差异快照和应用内更新说明。当前正式版以 [GitHub 发布页](https://github.com/c-mikey/appsync/releases/latest) 为准。持续验证重点见[产品路线图](../docs/roadmap.md)。
+- 本轮迭代为 **v0.5.7**（2026-12-29），重点是多副本来源与锁定、便携安装目录、差异清单、批量查源和卸载后清理。当前正式版以 [GitHub 发布页](https://github.com/c-mikey/appsync/releases/latest) 为准。持续验证重点见[产品路线图](../docs/roadmap.md)。
 - 本轮在 Windows 隔离目录验证了受管便携软件的选择性补装、联网升级、卸载和复扫。不同厂商的安装向导、系统应用包及跨平台行为仍需按场景验收。

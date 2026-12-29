@@ -90,7 +90,7 @@ func desktopCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, muiCa
 	seenRoots := make(map[string]bool, len(allRoots))
 	for _, root := range allRoots {
 		key := windowsPathKey(root)
-		if !filepath.IsAbs(root) || isNonAppDirectory(root) || seenRoots[key] {
+		if !ScansPortableDirectory(root) || seenRoots[key] {
 			continue
 		}
 		seenRoots[key] = true
@@ -102,7 +102,7 @@ func desktopCandidates(registryApps []rawRegApp, shortcuts []shortcutItem, muiCa
 			sub := filepath.Join(root, entry.Name())
 			if entry.Type().IsRegular() {
 				addExecutable(sub, "", "portable_dir")
-			} else if entry.IsDir() && !isNonAppDirectory(sub) {
+			} else if entry.IsDir() && ScansPortableDirectory(sub) {
 				mainExe := declaredPortableEntry(sub)
 				if mainExe == "" {
 					mainExe = findMainExeInDir(sub, entry.Name())
@@ -373,6 +373,10 @@ func isScopedInstallDir(dir string) bool {
 		}
 	}
 	return key != windowsPathKey(filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs"))
+}
+
+func ScansPortableDirectory(path string) bool {
+	return filepath.IsAbs(path) && !isNonAppDirectory(path)
 }
 
 func isNonAppDirectory(path string) bool {

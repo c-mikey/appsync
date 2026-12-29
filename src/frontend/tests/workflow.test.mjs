@@ -4,7 +4,7 @@ import { updateHighlights } from "../src/updateNotes.ts";
 import {
   afterUninstaller, batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRefresh, comparisonRequestAction, createShareStatusLoader, downloadSource,
   includePairedDevice, inventoryCaption, matchesLocal, taskOutcome, installAction, installActionNotice, installationOrigin, installReviewRequiresRefresh, matchesMissing, missingPriority, needsConsent,
-  packageScanNotice, peerIconKey, preserveComparisonFreshness, previewRelease, productTitle, readPreference, sameInstallBatch, savePreference, selectedInstallItems,
+  packageScanNotice, peerIconKey, canBatchIdentify, sourceRemoved, trackSnapshotRefresh, previewRelease, productTitle, readPreference, sameInstallBatch, savePreference, selectedInstallItems,
   pairingCode, pairingPIN, retainSelections, retrySelection, settlingInstallBatch, snapshotTime, sourceHint, verifiedDeployment, verifiedInstalledApp, working, softwareUpdateSummary, updateInventoryKey, readableVersion,
 } from "../src/workflow.ts";
 
@@ -60,7 +60,9 @@ test("package coverage distinguishes both sides and clears after recovery", () =
   assert.match(packageScanNotice(true, true), /^两台电脑.*不完整/);
   const partial = {remoteMachineId:"test",remoteUpdatedAt:"now",remoteStoreScanIncomplete:true,freshness:"live"};
   const complete = {...partial, remoteStoreScanIncomplete:false, freshness:"cached"};
-  assert.equal(preserveComparisonFreshness(complete, partial).remoteStoreScanIncomplete, false);
+  const failures = new Map();
+  trackSnapshotRefresh(partial, failures);
+  assert.equal(trackSnapshotRefresh(complete, failures).remoteStoreScanIncomplete, false);
 });
 
 test("product labels show the recorded version once without losing an edition or architecture", () => {
@@ -337,19 +339,44 @@ test("inventory changes queue behind a live refresh and switching devices stays 
   assert.equal(comparisonRequestAction(null, "laptop", "inventory"), "start");
 });
 
-test("a local rescan never claims a live refresh and keeps a failure only for the same saved snapshot", () => {
+test("a removed source is explicit and excluded from the batch lookup count", () => {
+  const unknown = { installKind: "installer", sourceStatus: "unresolved", source: {kind:"unknown"} };
+  const removed = { ...unknown, source: {kind:"unknown", resolvedBy:"manual_user"} };
+  assert.equal(sourceRemoved(removed), true);
+  assert.equal(sourceRemoved(unknown), false);
+  assert.equal(sourceRemoved({source:{kind:"github_release",resolvedBy:"manual_user"}}), false);
+  assert.equal(inventoryCaption(removed), "安装版 · 已移除下载来源");
+  assert.match(sourceHint(removed), /批量查源会跳过/);
+  const list = [unknown, removed, {...unknown,customLocked:true}, {...unknown,locationUnavailable:true}, {...unknown,sourceStatus:"identified"}];
+  assert.deepEqual(list.filter(canBatchIdentify), [unknown]);
+});
+
+test("switching devices and local scans keep failures scoped to the same saved snapshot", () => {
+  const failures = new Map();
+  const read = next => trackSnapshotRefresh(next, failures);
   const cached = { remoteMachineId: "laptop", remoteUpdatedAt: "2026-12-26", freshness: "cached", items: [] };
   const live = { ...cached, freshness: "live", items: [{ appId: "newly-installed" }] };
-  assert.equal(preserveComparisonFreshness(cached, live), cached);
+  assert.equal(read(live), live);
+  assert.equal(read(cached), cached);
   const fallback = { ...cached, refreshError: "peer offline" };
-  assert.deepEqual(preserveComparisonFreshness(cached, fallback), fallback);
-  assert.equal(preserveComparisonFreshness(live, fallback), live);
-  const nextError = {...cached,refreshError:"different error"};
-  assert.equal(preserveComparisonFreshness(nextError, fallback), nextError);
+  assert.equal(read(fallback), fallback);
   const anotherDevice = { ...cached, remoteMachineId: "desktop" };
+  assert.equal(read(anotherDevice), anotherDevice);
+  read({...anotherDevice,refreshError:"timeout"});
+  assert.deepEqual(read(cached), fallback);
+  const nextError = {...cached,refreshError:"different error"};
+  assert.equal(read(nextError), nextError);
+  assert.deepEqual(read(cached), nextError);
+  assert.equal(read(live), live);
+  assert.equal(read(cached), cached);
+  assert.equal(read(anotherDevice).refreshError, "timeout");
+  read(fallback);
   const anotherSnapshot = { ...cached, remoteUpdatedAt: "2026-12-27" };
-  assert.equal(preserveComparisonFreshness(anotherDevice, fallback), anotherDevice);
-  assert.equal(preserveComparisonFreshness(anotherSnapshot, fallback), anotherSnapshot);
+  assert.equal(read(anotherSnapshot), anotherSnapshot);
+  assert.equal(read(cached), cached);
+  read({...anotherDevice,remoteUpdatedAt:""});
+  assert.equal(failures.size,0);
+  assert.equal(cached.refreshError, undefined);
 });
 
 test("closing LAN share invalidates a pending status poll", async () => {

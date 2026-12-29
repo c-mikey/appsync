@@ -1,6 +1,7 @@
 package service
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 
@@ -47,15 +48,32 @@ func (old overrideIdentity) matches(app model.AppEntry) bool {
 }
 
 func overrideFor(app model.AppEntry, path string, overrides map[string]AppOverride) (AppOverride, bool) {
-	// Legacy edits without identity evidence are valid only under the exact
-	// original ID. Never adopt a legacy path alias alone.
-	if ov, ok := overrides[app.AppID]; ok && (ov.Identity == nil || ov.Identity.matches(app)) {
-		return ov, true
+	byID, hasID := overrides[app.AppID]
+	if path != "" {
+		if byPath, ok := overrides["exe:"+path]; ok {
+			if byPath.Identity != nil && byPath.Identity.matches(app) ||
+				byPath.Identity == nil && hasID && reflect.DeepEqual(byPath, byID) {
+				return byPath, true
+			}
+			return AppOverride{}, false
+		}
 	}
-	if ov, ok := overrides["exe:"+path]; ok && path != "" && ov.Identity != nil && ov.Identity.matches(app) {
-		return ov, true
+	if !hasID || byID.Identity != nil && !byID.Identity.matches(app) {
+		return AppOverride{}, false
 	}
-	return AppOverride{}, false
+
+	// Older builds also stored a copy under the scanner ID. Once a path
+	// record exists for this product, the ID alone cannot identify a copy.
+	for key, saved := range overrides {
+		if !strings.HasPrefix(key, "exe:") {
+			continue
+		}
+		if saved.Identity != nil && saved.Identity.matches(app) ||
+			saved.Identity == nil && reflect.DeepEqual(saved, byID) {
+			return AppOverride{}, false
+		}
+	}
+	return byID, true
 }
 
 // Require independent evidence, even when a previous model suggested the

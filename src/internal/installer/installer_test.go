@@ -395,12 +395,8 @@ func TestPortableZIPLeavesOldEntryOnConflict(t *testing.T) {
 func TestGitHubZIPOnlyDeploysConfirmedPortableEntry(t *testing.T) {
 	for _, name := range []string{"SipSetup.exe", "installer.exe", "Sip.msi", "Sip.exe"} {
 		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			mgr := NewManager(root)
-			mgr.state.Tasks = []InstallTask{{}}
-			job := installJob{ctx: t.Context(), manager: mgr, root: root, app: model.AppEntry{ExeName: "Sip.exe", DisplayName: "Sip"}}
+			job, dest, root := testPortableDeployment(t)
 			result := job.installArchive("github_release", makeZIP(t, root, map[string][]byte{name: testExecutable("synthetic test file")}))
-			dest := PortableInstallDirectory(root, "Sip")
 			if name == "Sip.exe" {
 				if !result.needsVerification {
 					t.Fatalf("portable deployment failed: %+v", result)

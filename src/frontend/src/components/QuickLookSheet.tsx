@@ -3,7 +3,7 @@ import { Browser } from "@wailsio/runtime";
 import { ChevronDown, Copy, ExternalLink, Loader2, Trash2, X } from "lucide-react";
 import { Sheet } from "./Sheet";
 import { AppIcon } from "./AppIcon";
-import { downloadSource, installationKind, installationOrigin, productTitle, readableVersion, verifiedDeployment } from "../workflow";
+import { downloadSource, installationKind, installationOrigin, productTitle, readableVersion, sourceRemoved, verifiedDeployment } from "../workflow";
 import type { AppEntry, UpdateInfo } from "../types";
 
 interface Props {
@@ -202,7 +202,9 @@ export function QuickLookSheet(p: Props) {
               {page && page !== source.label && !src.shareCode && page !== source.address &&
                 <p className={quiet + " select-text break-all"}>{page}</p>}
               <p className={quiet}>{source.prefix}{info && " · " + info}{matched && "，无法据此确认原安装渠道。"}</p>
-            </> : <p className={quiet}>{src.resolvedBy === "review_required"
+            </> : <p className={quiet}>{sourceRemoved(app)
+              ? "你已移除下载来源。批量查源会跳过这款软件。"
+              : src.resolvedBy === "review_required"
               ? "更新配置无法确认公开下载来源。请核对发布者信息，再手动指定来源。"
               : "下载来源未知。可以手动指定已核实的产品网站或软件包。"}</p>}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">

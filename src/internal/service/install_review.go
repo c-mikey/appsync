@@ -369,7 +369,7 @@ func preparePackage(ctx context.Context, row *InstallReviewItem, item model.Diff
 	if runtime.GOOS == "windows" && row.Kind == "portable" && row.Target == "" && row.Reason == "" {
 		row.ChooseRoot = true
 		row.Target = installer.PortableInstallDirectory(root, app.DisplayName)
-		if e := installer.ValidatePortableRoot(root); e != nil {
+		if e := installer.ValidatePortableInstallDirectory(row.Target); e != nil {
 			row.Reason = e.Error()
 		} else if !strings.EqualFold(filepath.Ext(app.ExeName), ".exe") || filepath.Base(app.ExeName) != app.ExeName {
 			row.Reason = "清单中没有可核实的主程序名称，请在对方刷新后重试"

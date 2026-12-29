@@ -27,3 +27,16 @@ func ValidatePortableRoot(root string) error {
 	}
 	return nil
 }
+
+// ValidatePortableInstallRoot checks a prospective child, since only app
+// folders are eligible for cleanup. The selected root itself is protected.
+func ValidatePortableInstallRoot(root string) error {
+	return ValidatePortableInstallDirectory(filepath.Join(root, "AppSync-Portable-App"))
+}
+
+func ValidatePortableInstallDirectory(dir string) error {
+	if err := ValidatePortableRoot(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	return validatePortableManagementPath(dir)
+}

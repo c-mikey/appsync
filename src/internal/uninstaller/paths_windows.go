@@ -44,6 +44,34 @@ func IsSafeDeletablePath(target string, protectedRoots []string) bool {
 	return resolved == "" || policy.allows(resolved, LeftoverFile)
 }
 
+// PortableDestinationPath checks the cleanup boundary before the new app
+// folder exists. Expand existing ancestors so aliases cannot bypass protection.
+func PortableDestinationPath(target string) string {
+	policy := cleanupPathPolicy(nil)
+	if !policy.allows(target, LeftoverDir) {
+		return ""
+	}
+	for parent := filepath.Dir(target); ; parent = filepath.Dir(parent) {
+		info, err := os.Lstat(parent)
+		if os.IsNotExist(err) && parent != filepath.Dir(parent) {
+			continue
+		}
+		if err != nil || !info.IsDir() || !hasPlainExistingPath(parent) {
+			return ""
+		}
+		resolved := longWindowsPath(parent)
+		relative, err := filepath.Rel(parent, target)
+		if err != nil || resolved == "" {
+			return ""
+		}
+		resolved = filepath.Join(resolved, relative)
+		if !policy.allows(resolved, LeftoverDir) {
+			return ""
+		}
+		return resolved
+	}
+}
+
 type windowsCleanupPaths struct {
 	protected     []string
 	system        []string

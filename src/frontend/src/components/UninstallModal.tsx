@@ -112,6 +112,8 @@ export function UninstallModal({ app, isMac, onRefresh, onClose, onCompleted }: 
   async function scanCleanup(note?: string, confirmationId?: string) {
     if (!canScanLeftovers) return;
     if (confirmationId && plan) setPlan({ ...plan, confirmationId: undefined });
+    setScanResult(null);
+    setSelected({});
     setStatusNote(note ?? "");
     setErrorMsg("");
     setStage("scanning");
@@ -683,7 +685,7 @@ export function UninstallModal({ app, isMac, onRefresh, onClose, onCompleted }: 
               <button onClick={dismiss} className="px-3 py-1.5 text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
                 暂不清理
               </button>
-              <button onClick={() => scanCleanup(statusNote)} className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold text-white" style={{ background: "var(--accent-fill)" }}>
+              <button onClick={() => portable ? refreshReview() : scanCleanup()} className="apple-press rounded-full px-4 py-1.5 text-xs font-semibold text-white" style={{ background: "var(--accent-fill)" }}>
                 重新核对
               </button>
             </div>

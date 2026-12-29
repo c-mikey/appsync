@@ -11,6 +11,29 @@ import (
 	"github.com/appsync-project/appsync/internal/model"
 )
 
+func TestWindowsPortableInstallRefusesUnsupportedDestination(t *testing.T) {
+	job, _, root := testPortableDeployment(t)
+	profile := filepath.Join(root, "Profile")
+	t.Setenv("USERPROFILE", profile)
+	archive := makeZIP(t, root, map[string][]byte{"Sip.exe": testExecutable("new")})
+	for _, fixture := range []struct{ folder, reason string }{
+		{"Downloads", "扫描器会跳过"},
+		{"Documents", "个人目录保护"},
+		{"Program Files", "用于安装版软件"},
+	} {
+		t.Run(fixture.folder, func(t *testing.T) {
+			job.root = filepath.Join(profile, fixture.folder, "Portable")
+			result := job.installArchive("lan_peer", archive)
+			if result.status != StatusFailed || !strings.Contains(result.message, fixture.reason) {
+				t.Fatalf("unexpected deployment outcome: %+v", result)
+			}
+			if _, err := os.Lstat(job.root); !os.IsNotExist(err) {
+				t.Fatalf("installation touched the rejected directory: %v", err)
+			}
+		})
+	}
+}
+
 func TestWindowsPortableUpdateStopsAfterLocalChange(t *testing.T) {
 	job, dest, root := testPortableDeployment(t)
 	archive := makeZIP(t, root, map[string][]byte{"Sip.exe": testExecutable("new")})
@@ -203,10 +226,10 @@ func TestWindowsPortableReceiptDistinguishesReleasedAndModifiedFiles(t *testing.
 
 func testPortableDeployment(t *testing.T) (installJob, string, string) {
 	t.Helper()
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "data", "portable-apps")
 	dest := filepath.Join(root, "Sip")
 	downloads := filepath.Join(root, "downloads")
-	if err := os.Mkdir(downloads, 0o700); err != nil {
+	if err := os.MkdirAll(downloads, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	manager := NewManager(downloads)

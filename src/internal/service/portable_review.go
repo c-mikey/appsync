@@ -15,7 +15,7 @@ import (
 // AddPortableDirectory is used only after the user chooses to include this
 // folder in future scans. A subsequent review binds the new destination.
 func (s *AppService) AddPortableDirectory(path string) (*config.PublicConfig, error) {
-	if err := installer.ValidatePortableRoot(path); err != nil {
+	if err := installer.ValidatePortableInstallRoot(path); err != nil {
 		return nil, err
 	}
 	pub, err := s.store.AppendPortableDirectory(path, s.defaultPortableRoot())

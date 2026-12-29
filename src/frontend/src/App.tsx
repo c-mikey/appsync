@@ -34,9 +34,9 @@ import { InstallReviewModal, type InstallRequest } from "./components/InstallRev
 import { Feedback, type Notice } from "./components/Sheet";
 import { ActionReview, type Review } from "./components/ActionReview";
 import {
-  batchSummary, canBatchInstall, canInstall, channelLabel, comparisonRequestAction, installActionNotice, inventoryCaption, matchesLocal, matchesMissing,
-  comparisonRefresh, includePairedDevice, missingPriority, packageScanNotice, pairingCode, peerIconKey, preserveComparisonFreshness, productTitle, readableVersion, readPreference, retainSelections, retrySelection, sameInstallBatch, savePreference, settlingInstallBatch,
-  snapshotTime, softwareUpdateSummary, sourceHint, taskOutcome, updateInventoryKey, verifiedInstalledApp, working, type ComparisonMode,
+  batchSummary, canBatchIdentify, canBatchInstall, canInstall, channelLabel, comparisonRequestAction, installActionNotice, inventoryCaption, matchesLocal, matchesMissing,
+  comparisonRefresh, includePairedDevice, missingPriority, packageScanNotice, pairingCode, peerIconKey, productTitle, readableVersion, readPreference, retainSelections, retrySelection, sameInstallBatch, savePreference, settlingInstallBatch,
+  snapshotTime, softwareUpdateSummary, sourceHint, sourceRemoved, taskOutcome, trackSnapshotRefresh, updateInventoryKey, verifiedInstalledApp, working, type ComparisonMode, type SnapshotFailure,
 } from "./workflow";
 import { AppIcon } from "./components/AppIcon";
 import { CircularProgress } from "./components/CircularProgress";
@@ -169,6 +169,7 @@ export default function App() {
   const [comparing, setComparing] = useState(false);
   const [compareError, setCompareError] = useState("");
   const compareID = useRef(0);
+  const snapshotFailures = useRef(new Map<string, SnapshotFailure>());
   const selectedID = useRef("");
   const pendingComparison = useRef<{ machineId: string; mode: ComparisonMode; reconcile: boolean } | null>(null);
 
@@ -454,6 +455,7 @@ export default function App() {
     setShowPeerSheet(false);
     setPeerInput("");
     setIncoming(null);
+    snapshotFailures.current.delete(event.machineId);
     void handleCompare(event.machineId);
     setStage("sync");
     showToast("ok", `已收到「${event.machineName}」的清单，共 ${event.appCount} 款软件`);
@@ -797,7 +799,7 @@ export default function App() {
       }
       if (request !== compareID.current) return;
       setChosen(items => retainSelections(items, result.items || []));
-      setDiff(previous => refresh ? result : preserveComparisonFreshness(result, previous));
+      setDiff(trackSnapshotRefresh(result, snapshotFailures.current));
       savePreference("appsync_remote", machineId);
       if (refresh) {
         if (readFailed) showToast("err", "本机清单读取失败，请重试后再安装");
@@ -821,6 +823,7 @@ export default function App() {
   }
 
   function handlePairedSuccess(res: PeerConnectResult) {
+    snapshotFailures.current.delete(res.machineId);
     setIncoming(event => event?.machineId === res.machineId ? null : event);
     showToast("ok", res.message);
     setMachines(current => includePairedDevice(current, res));
@@ -842,7 +845,8 @@ export default function App() {
       cfg.activeAiProvider === "custom_cli" ? cfg.customCliCmd : providers.find(v => v.kind === cfg.activeAiProvider)?.name || cfg.activeAiProvider.replace("_cli", " CLI");
     setReview({
       title: app ? "查找「" + app.displayName + "」的下载来源？" : "查找 " + count + " 款软件的下载来源？",
-      details: "将向 " + providerName + " 提交软件名、产品名、程序文件名、版本、发布者、证书署名和安装类型。服务可能联网并使用账户额度。\n\n只保存与本机证据一致的下载来源，不会改写原安装渠道。",
+      details: "将向 " + providerName + " 提交软件名、产品名、程序文件名、版本、发布者、证书署名和安装类型。服务可能联网并使用账户额度。\n\n" +
+        (app && sourceRemoved(app) ? "你已移除下载来源。本次只查看建议，不会自动保存。" : "只保存与本机证据一致的下载来源，不会改写原安装渠道。"),
       confirm: "开始查找",
       execute: async () => { if (app) void handleIdentify(app); else void handleStartBatchIdentify(); },
     });
@@ -941,7 +945,8 @@ export default function App() {
       );
       publishInventory(updated);
       reconcileComparison();
-      showToast("ok", `已更新「${app.displayName}」的下载来源`);
+      const removed = updated.manifest.apps.some(a => a.appId === app.appId && sourceRemoved(a));
+      showToast("ok", `已${removed ? "移除" : "更新"}「${app.displayName}」的下载来源`);
     } catch (e: unknown) {
       throw e;
     }
@@ -1132,6 +1137,7 @@ export default function App() {
     });
     applyConfig(updated);
     if (cfg.syncRepoUrl !== updated.syncRepoUrl) {
+      snapshotFailures.current.clear();
       const current = selectedID.current;
       ++compareID.current;
       pendingComparison.current = null;
@@ -1399,7 +1405,7 @@ export default function App() {
   }, [quickLookApp, quickLookAppId, scan, showSettings, uninstallTarget, installRequest, review]);
 
   const remoteMachines = machines.filter((m) => !m.isCurrent);
-  const pendingAI = filteredApps.filter(app => !app.customLocked && !app.locationUnavailable && app.sourceStatus !== "identified");
+  const pendingAI = filteredApps.filter(canBatchIdentify);
   const pendingAICount = pendingAI.length;
 
   return (
@@ -2484,7 +2490,9 @@ export default function App() {
           setShowInstallModal(true);
           if (!state.running) finishInstall(state, true);
         }}/>}
-      {review && <ActionReview review={review} close={() => setReview(null)} />}
+      {/* A fast lookup may open its suggestion before the confirmation finishes closing. */}
+      {review && <ActionReview key={review.title} review={review}
+        close={() => setReview(current => current === review ? null : current)} />}
 
       {showSelfUpdateModal && (
         <SelfUpdateModal

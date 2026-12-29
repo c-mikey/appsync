@@ -187,6 +187,7 @@ func hasSource(source model.SourceInfo) bool {
 func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppMeta, manual []watcher.ManualEnrollRecord, overrides map[string]AppOverride) {
 	byPath := make(map[string]int)
 	byID := make(map[string]bool)
+	manualAliases := make(map[int]watcher.ManualEnrollRecord)
 	apps := res.Manifest.Apps
 	for i, app := range apps {
 		local := meta[app.AppID]
@@ -217,9 +218,7 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 			if !hasSource(auto.Source) && sourceIsManual(app.Source) && hasSource(app.Source) {
 				auto.Source, auto.SourceStatus, auto.PedigreeTier = app.Source, app.SourceStatus, app.PedigreeTier
 			}
-			if ov, hasOverride := overrides[app.AppID]; hasOverride && app.AppID != auto.AppID && ov.Identity != nil {
-				applyOverride(auto, ov)
-			}
+			manualAliases[existing] = record
 			continue
 		}
 		app.LocationUnavailable = app.LocationUnavailable || !entryAvailable(local.RawExePath)
@@ -237,6 +236,7 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 		}
 		byID[app.AppID] = true
 		apps = append(apps, app)
+		manualAliases[len(apps)-1] = record
 		if !app.LocationUnavailable {
 			local.AppID = app.AppID
 			meta[app.AppID] = local
@@ -247,7 +247,17 @@ func mergeManualRecords(res *model.ScanResult, meta map[string]scanner.LocalAppM
 		app := &apps[i]
 		applyVerifiedSource(app)
 		path := localPathKey(meta[app.AppID].RawExePath)
-		if ov, ok := overrideFor(*app, path, overrides); ok {
+		record, manualMatch := manualAliases[i]
+		if path == "" && manualMatch {
+			path = localPathKey(record.Meta.RawExePath)
+		}
+		ov, ok := overrideFor(*app, path, overrides)
+		if !ok && manualMatch {
+			original := *app
+			original.AppID = record.Entry.AppID
+			ov, ok = overrideFor(original, localPathKey(record.Meta.RawExePath), overrides)
+		}
+		if ok {
 			applyOverride(app, ov)
 		}
 		if runtime.GOOS == "windows" {

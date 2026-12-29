@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,102 @@ func TestUninstallReviewCanWaitForOriginalProgramToDisappear(t *testing.T) {
 	}
 	if _, err := s.consumeUninstallConfirmation(meta.AppID, "", false); err == nil {
 		t.Fatal("cleanup review granted permission to start the uninstaller")
+	}
+}
+
+func TestStandardCleanupRechecksAfterPreviewExpires(t *testing.T) {
+	s := testService(t)
+	const name = "LifecycleQAExpiredCleanup"
+	root := filepath.Join(t.TempDir(), "data", "portable-apps")
+	dir := filepath.Join(root, name)
+	exe := filepath.Join(dir, name+".exe")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	remaining := filepath.Join(dir, "settings.txt")
+	if err := os.WriteFile(remaining, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta := scanner.LocalAppMeta{AppID: "removed-fixture", DisplayName: name, InstallKind: model.InstallKindInstaller, RawInstallDir: dir, RawExePath: exe}
+	s.localMeta[meta.AppID] = meta
+	result := uninstaller.StandardUninstallResult{Success: true}
+	s.startCleanupReview(meta, &result)
+	if !result.Success {
+		t.Fatalf("fixture was not recognized as removed: %+v", result)
+	}
+	preview := func() uninstaller.LeftoverItem {
+		t.Helper()
+		res, err := s.ScanAppLeftovers(meta.AppID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range res.Items {
+			if item.Path == dir && item.Kind == uninstaller.LeftoverDir && !item.PreSelected {
+				return item
+			}
+		}
+		t.Fatalf("missing unchecked fixture folder in %+v", res.Items)
+		return uninstaller.LeftoverItem{}
+	}
+	old := preview()
+	if _, err := s.getMeta(meta.AppID); err == nil {
+		t.Fatal("the inventory still marks the uninstalled app as present")
+	}
+	assertRejectedSelection := func(item uninstaller.LeftoverItem) {
+		t.Helper()
+		refresh := func() (*model.ScanResult, error) {
+			t.Fatal("unauthorized cleanup got past the preview check")
+			return nil, nil
+		}
+		if _, err := s.cleanAppLeftovers(meta.AppID, []uninstaller.LeftoverItem{item}, refresh, nil); err == nil {
+			t.Fatal("unauthorized cleanup was accepted")
+		}
+	}
+	s.cleanup.expires = time.Now().Add(-time.Second)
+	assertRejectedSelection(old)
+	latest := preview()
+	if latest.ID == old.ID || !time.Now().Before(s.cleanup.expires) {
+		t.Fatal("the recheck did not issue a new preview")
+	}
+	assertRejectedSelection(old)
+	expireDuringRefresh := func() (*model.ScanResult, error) {
+		s.cleanup.expires = time.Now().Add(-time.Second)
+		return &model.ScanResult{}, nil
+	}
+	if _, err := s.cleanAppLeftovers(meta.AppID, []uninstaller.LeftoverItem{latest}, expireDuringRefresh, nil); err == nil {
+		t.Fatal("cleanup proceeded after the preview expired during inventory refresh")
+	}
+	old, latest = latest, preview()
+	assertRejectedSelection(old)
+
+	if err := os.WriteFile(exe, []byte("new program fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.cleanup.expires = time.Now().Add(-time.Second)
+	if _, err := s.ScanAppLeftovers(meta.AppID, ""); err == nil || !strings.Contains(err.Error(), "主程序仍存在") {
+		t.Fatalf("original path was reinstalled: %v", err)
+	}
+	assertRejectedSelection(latest)
+	if err := os.Remove(exe); err != nil {
+		t.Fatal(err)
+	}
+
+	replacementRoot := filepath.Join(root, "Replacement")
+	if err := os.MkdirAll(replacementRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddPortableDirectory(replacementRoot); err != nil {
+		t.Fatal(err)
+	}
+	writeManagedLifecycleFixture(t, filepath.Join(replacementRoot, name), filepath.Base(exe))
+	if _, err := s.ScanAppLeftovers(meta.AppID, ""); err == nil || !strings.Contains(err.Error(), "重新安装") {
+		t.Fatalf("new installation elsewhere was treated as removed: %v", err)
+	}
+	if s.cleanup.preview != nil || time.Now().Before(s.cleanup.expires) {
+		t.Fatal("a failed review renewed cleanup authorization")
+	}
+	if contents, err := os.ReadFile(remaining); err != nil || string(contents) != "fixture" {
+		t.Fatalf("rechecking touched remaining files: %q, %v", contents, err)
 	}
 }
 

@@ -507,26 +507,31 @@ func (s *AppService) RunStandardUninstall(appID, confirmationID string) (*uninst
 	return &res, nil
 }
 
-// Called with cleanupMu held. A tray refresh can drop the removed app from the
-// inventory while the session still holds the metadata needed for review.
 func (s *AppService) cleanupMeta(id string) (scanner.LocalAppMeta, error) {
+	if err := s.checkCleanupContext(id, false); err != nil {
+		return scanner.LocalAppMeta{}, err
+	}
+	return s.cleanup.meta, nil
+}
+
+// Called with cleanupMu held. A standard uninstall leaves review context even
+// after the app disappears from inventory. Only a fresh preview can authorize cleanup.
+func (s *AppService) checkCleanupContext(id string, newPreview bool) error {
 	session := s.cleanup
-	if session.id == "" || session.id != id || !time.Now().Before(session.expires) {
-		return scanner.LocalAppMeta{}, errors.New("清理确认已失效，请重新核对卸载状态")
+	if session.id == "" || session.id != id || ((!newPreview || session.portable) && !time.Now().Before(session.expires)) {
+		return errors.New("清理确认已失效，请重新核对卸载状态")
 	}
 	s.mu.RLock()
 	current, exists := s.localMeta[id]
 	replacement := s.hasCleanupReplacementLocked(session)
 	s.mu.RUnlock()
 	if replacement || (exists && !sameUninstallContext(current, session.meta)) || (session.portable && !exists) {
-		return scanner.LocalAppMeta{}, errors.New("程序入口已变化，请刷新后重新核对")
+		return errors.New("检测到软件已重新安装或安装信息已变化，请核对当前安装状态")
 	}
 	if !session.portable {
-		if err := uninstaller.VerifyRemoved(session.meta); err != nil {
-			return scanner.LocalAppMeta{}, err
-		}
+		return uninstaller.VerifyRemoved(session.meta)
 	}
-	return session.meta, nil
+	return nil
 }
 
 // ScanAppLeftovers prepares a fresh, single-use cleanup preview.
@@ -540,25 +545,30 @@ func (s *AppService) ScanAppLeftovers(appID, confirmationID string) (*uninstalle
 		if err != nil {
 			return nil, err
 		}
-		s.cleanup = cleanupSession{id: appID, meta: confirmation.meta, expires: time.Now().Add(15 * time.Minute), portable: true, target: confirmation.target}
+		s.cleanup = cleanupSession{id: appID, meta: confirmation.meta, expires: time.Now().Add(cleanupPreviewTTL), portable: true, target: confirmation.target}
 	} else if s.cleanup.id != appID {
 		return nil, errors.New("请先完成并确认此软件的卸载")
+	}
+	s.cleanup.preview = nil
+	if !s.cleanup.portable {
+		if _, err := s.ScanLocalApps(); err != nil {
+			return nil, err
+		}
 	}
 	root, dirs, err := s.cleanupRoots()
 	if err != nil {
 		return nil, err
 	}
-	s.cleanup.preview = nil
-	meta, err := s.cleanupMeta(appID)
-	if err != nil {
+	if err := s.checkCleanupContext(appID, true); err != nil {
 		return nil, err
 	}
+	meta := s.cleanup.meta
 	if s.cleanup.portable && !s.cleanup.target.MatchesPortable(meta, root, dirs) {
 		s.cleanup = cleanupSession{}
 		return nil, errUninstallTargetChanged
 	}
 	res := s.scanCleanupTargets(meta, root, dirs)
-	if _, err := s.cleanupMeta(appID); err != nil {
+	if err := s.checkCleanupContext(appID, true); err != nil {
 		return nil, err
 	}
 	previewID := rand.Text()
@@ -566,6 +576,9 @@ func (s *AppService) ScanAppLeftovers(appID, confirmationID string) (*uninstalle
 		res.Items[i].ID = fmt.Sprintf("%s-%d", previewID, i)
 	}
 	s.cleanup.preview = append([]uninstaller.LeftoverItem(nil), res.Items...)
+	if !s.cleanup.portable {
+		s.cleanup.expires = time.Now().Add(cleanupPreviewTTL)
+	}
 	return &res, nil
 }
 
@@ -597,7 +610,9 @@ func (s *AppService) cleanAppLeftovers(appID string, items []uninstaller.Leftove
 		return nil, err
 	}
 	if _, err := s.cleanupMeta(appID); err != nil {
-		s.cleanup = cleanupSession{}
+		if s.cleanup.portable {
+			s.cleanup = cleanupSession{}
+		}
 		return nil, err
 	}
 	current := s.scanCleanupTargets(meta, root, dirs)

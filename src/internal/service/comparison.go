@@ -506,6 +506,9 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 			app.SourceStatus = model.SourceIdentified
 		}
 	}
+	if runtime.GOOS == "windows" && remote.OS == "windows" {
+		remote.Apps = compactLegacyFeishuRecommendation(remote.Apps)
+	}
 	remote = syncer.ShareableManifest(remote)
 	if remote.OS == "windows" {
 		for i, app := range remote.Apps {
@@ -620,6 +623,7 @@ func (s *AppService) planComparisonLocked(remote model.MachineManifest) model.Di
 			item.InstallTargetPath = "浏览器打开来源页面，由你确认并安装"
 		}
 	}
+	blockConflictingWinGetTargets(diff.Items)
 	return diff
 }
 

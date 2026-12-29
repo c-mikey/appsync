@@ -179,7 +179,13 @@ func (j installJob) installArchive(channel, file string) installResult {
 		}
 	}
 	parent := filepath.Dir(dest)
-	if err := ValidatePortableRoot(parent); err != nil {
+	validateDestination := func() error {
+		if j.targetDir == "" {
+			return ValidatePortableInstallDirectory(dest)
+		}
+		return ValidatePortableRoot(parent)
+	}
+	if err := validateDestination(); err != nil {
 		return failedInstallation(err)
 	}
 	if err := os.MkdirAll(parent, 0o755); err != nil {
@@ -240,8 +246,11 @@ func (j installJob) installArchive(channel, file string) installResult {
 	if result := j.checkAuthorization(); result.status != "" {
 		return result
 	}
-	if current, err := os.Lstat(parent); err != nil || !os.SameFile(current, parentInfo) || ValidatePortableRoot(parent) != nil {
+	if current, err := os.Lstat(parent); err != nil || !os.SameFile(current, parentInfo) {
 		return installResult{status: StatusUnverified, message: "安装目录已改变，请重新选择目标文件夹"}
+	}
+	if err := validateDestination(); err != nil {
+		return installResult{status: StatusUnverified, message: err.Error()}
 	}
 	if err := j.beginApply(); err != nil {
 		return failedInstallation(err)
