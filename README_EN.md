@@ -16,7 +16,6 @@
 <p>
   <a href="https://github.com/c-mikey/appsync/releases/latest"><img src="https://img.shields.io/github/v/release/c-mikey/appsync?style=flat-square&color=0071e3" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-111319?style=flat-square&logo=apple&logoColor=white" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/License-MIT-248a3d?style=flat-square" alt="MIT License" />
 </p>
 
@@ -45,11 +44,13 @@ AppSync lists installed and portable apps. It skips known Windows inbox tools su
 - **Updates** come from supported GitHub releases and, on Windows, WinGet or selected vendor installers. Lock a custom version to exclude it from updates. Check for AppSync itself in Settings.
 - **Uninstall** from the app details. Check the version and installation scope on Windows. Each confirmation applies only to the installation you reviewed. Review leftovers after removal. Managed portable apps can be removed from their dedicated folders. Back up important data first.
 
-## Quick Start (Windows & macOS)
+## Quick Start (Windows x64)
 
 ### Download a release
 
-Check the files available on [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest) against `SHA256SUMS.txt`. On Windows x64, use the EXE and keep its data folder when upgrading. On macOS, use the arm64 DMG for Apple Silicon or amd64 for Intel. Mac builds are ad hoc signed and have no Apple notarization.
+AppSync supports **Windows 10 and 11 x64 only**. Download the file ending in `windows-amd64.exe` from [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest), verify it against `SHA256SUMS.txt`, and run it from a dedicated folder.
+
+To update, open **设置 → 通用 → 检查 AppSync 更新**. For a manual upgrade, exit AppSync from the system tray before replacing the executable and keep the existing `data` folder.
 
 In **Local apps**, refresh the list and select **仅看共享清单** to review the apps being shared. Open **配对与共享** in **Missing apps**.
 
@@ -70,14 +71,6 @@ Prerequisites: Node.js 22.6+, Wails v3 CLI, Go 1.26+ (matching [src/go.mod](./sr
 # Run all Go unit test suites
 cd src
 go test -v ./...
-```
-
-```bash
-# macOS (Apple Silicon / Intel)
-cd src/frontend && npm ci && npm run build
-cd ..
-tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*') &&
-  CGO_ENABLED=1 go build -ldflags "-s -w -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=$tag" -o ../bin/appsync .
 ```
 
 ---

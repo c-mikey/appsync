@@ -1,6 +1,6 @@
 # 架构概览
 
-AppSync 是 Windows 和 macOS 桌面应用。Wails 连接 [React 界面](../src/frontend/src/App.tsx)与 [Go 服务](../src/internal/service)。扫描、对比和安装流程可在未配置 AI 的情况下使用。
+AppSync 仅支持 Windows 10 / 11 x64。Wails 连接 [React 界面](../src/frontend/src/App.tsx)与 [Go 服务](../src/internal/service)。扫描、对比和安装流程可在未配置 AI 的情况下使用。
 
 ```mermaid
 flowchart LR

@@ -16,7 +16,6 @@
 <p>
   <a href="https://github.com/c-mikey/appsync/releases/latest"><img src="https://img.shields.io/github/v/release/c-mikey/appsync?style=flat-square&color=0071e3" alt="最新正式版" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-111319?style=flat-square&logo=apple&logoColor=white" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/License-MIT-248a3d?style=flat-square" alt="MIT License" />
 </p>
 
@@ -53,15 +52,9 @@
 
 ### 下载发布版
 
-打开 [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest)，按实际发布的附件选择平台。可对照同一版本的 `SHA256SUMS.txt` 检查文件。
+AppSync 仅支持 **Windows 10 / 11 x64**。从 [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest) 下载文件名以 `windows-amd64.exe` 结尾的程序，对照 `SHA256SUMS.txt` 校验后，放入独立文件夹运行。
 
-| 平台 | 文件名结尾 | 使用方法 |
-| --- | --- | --- |
-| Windows 10 / 11 x64 | `windows-amd64.exe` | 放进独立目录运行。手动升级先从托盘退出，保留同目录的 data 文件夹。 |
-| macOS Apple Silicon | `darwin-arm64.dmg` | 将 AppSync 拖到应用程序文件夹。 |
-| macOS Intel | `darwin-amd64.dmg` | 同上。两种架构的 ZIP 用于应用内升级。 |
-
-macOS 版本使用临时签名，未经 Apple 公证。请核对下载来源与摘要，再决定是否运行。
+已有用户可在「设置 → 通用 → 检查 AppSync 更新」中升级。手动替换程序前请先从托盘退出，保留同目录的 `data` 文件夹。
 
 ### 连接两台电脑
 
@@ -85,14 +78,6 @@ macOS 版本使用临时签名，未经 Apple 公证。请核对下载来源与�
 # 运行全部 Go 自动化测试
 cd src
 go test -v ./...
-```
-
-```bash
-# macOS (Apple Silicon / Intel): 构建前端并编译原生二进制
-cd src/frontend && npm ci && npm run build
-cd ..
-tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*') &&
-  CGO_ENABLED=1 go build -ldflags "-s -w -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=$tag" -o ../bin/appsync .
 ```
 
 ---

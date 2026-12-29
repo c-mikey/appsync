@@ -1,4 +1,4 @@
-name: Release Windows & macOS Binaries
+name: Release Windows x64
 
 on:
   push:
@@ -9,11 +9,13 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
+  release-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -36,7 +38,9 @@ jobs:
         working-directory: src/frontend
         run: |
           npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run build
 
       - name: Check the tagged summary in the update dialog
@@ -55,147 +59,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           ./scripts/compile-windows.ps1 -Version $env:GITHUB_REF_NAME -OutputPath "./dist/AppSync-$env:GITHUB_REF_NAME-windows-amd64.exe"
 
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-windows
-          path: dist/AppSync-${{ github.ref_name }}-windows-amd64.exe
-
-  build-macos:
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: src/frontend/package-lock.json
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: "src/go.mod"
-          cache-dependency-path: src/go.sum
-
-      - name: Build frontend
-        working-directory: src/frontend
-        run: |
-          npm ci
-          npm test
-          npm run build
-
-      - name: Run Go tests
-        working-directory: src
-        run: go test ./...
-
-      - name: Generate AppSync.icns icon
-        run: |
-          mkdir -p /tmp/AppSync.iconset
-          sips -z 16 16     src/build/appicon.png --out /tmp/AppSync.iconset/icon_16x16.png
-          sips -z 32 32     src/build/appicon.png --out /tmp/AppSync.iconset/icon_16x16@2x.png
-          sips -z 32 32     src/build/appicon.png --out /tmp/AppSync.iconset/icon_32x32.png
-          sips -z 64 64     src/build/appicon.png --out /tmp/AppSync.iconset/icon_32x32@2x.png
-          sips -z 128 128   src/build/appicon.png --out /tmp/AppSync.iconset/icon_128x128.png
-          sips -z 256 256   src/build/appicon.png --out /tmp/AppSync.iconset/icon_128x128@2x.png
-          sips -z 256 256   src/build/appicon.png --out /tmp/AppSync.iconset/icon_256x256.png
-          sips -z 512 512   src/build/appicon.png --out /tmp/AppSync.iconset/icon_256x256@2x.png
-          sips -z 512 512   src/build/appicon.png --out /tmp/AppSync.iconset/icon_512x512.png
-          sips -z 1024 1024 src/build/appicon.png --out /tmp/AppSync.iconset/icon_512x512@2x.png
-          iconutil -c icns /tmp/AppSync.iconset -o /tmp/AppSync.icns
-
-      - name: Build macOS arm64 & amd64 .app bundles, .zip and .dmg
+      - name: Generate Windows checksum and detailed release notes
+        shell: bash
         run: |
           set -euo pipefail
-          TAG="${{ github.ref_name }}"
-          VER="${TAG#v}"
-          mkdir -p dist
-
-          for ARCH in arm64 amd64; do
-            BUNDLE_ROOT="/tmp/bundle-${ARCH}"
-            DMG_STAGE="/tmp/dmg-stage-${ARCH}"
-            rm -rf "${BUNDLE_ROOT}" "${DMG_STAGE}"
-            mkdir -p "${BUNDLE_ROOT}/AppSync.app/Contents/MacOS" "${BUNDLE_ROOT}/AppSync.app/Contents/Resources"
-
-            pushd src
-            CGO_ENABLED=1 GOOS=darwin GOARCH="${ARCH}" go build -ldflags "-s -w -X github.com/appsync-project/appsync/internal/selfupdate.CurrentVersion=${TAG}" -o "${BUNDLE_ROOT}/AppSync.app/Contents/MacOS/appsync" .
-            popd
-
-            cp /tmp/AppSync.icns "${BUNDLE_ROOT}/AppSync.app/Contents/Resources/AppSync.icns"
-            cat > "${BUNDLE_ROOT}/AppSync.app/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key>
-            <string>AppSync</string>
-            <key>CFBundleDisplayName</key>
-            <string>AppSync</string>
-            <key>CFBundleIdentifier</key>
-            <string>com.appsync.app</string>
-            <key>CFBundleVersion</key>
-            <string>${VER}</string>
-            <key>CFBundleShortVersionString</key>
-            <string>${VER}</string>
-            <key>CFBundleExecutable</key>
-            <string>appsync</string>
-            <key>CFBundleIconFile</key>
-            <string>AppSync</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>12.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-
-            codesign --force --deep --sign - "${BUNDLE_ROOT}/AppSync.app"
-            codesign --verify --deep --strict "${BUNDLE_ROOT}/AppSync.app"
-
-            ZIP_NAME="AppSync-${TAG}-darwin-${ARCH}.zip"
-            DMG_NAME="AppSync-${TAG}-darwin-${ARCH}.dmg"
-            ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_ROOT}/AppSync.app" "dist/${ZIP_NAME}"
-
-            mkdir -p "${DMG_STAGE}"
-            cp -R "${BUNDLE_ROOT}/AppSync.app" "${DMG_STAGE}/"
-            ln -s /Applications "${DMG_STAGE}/Applications"
-            hdiutil create -volname "AppSync ${TAG}" -srcfolder "${DMG_STAGE}" -ov -format UDZO "dist/${DMG_NAME}"
-          done
-
-      - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: dist-macos
-          path: |
-            dist/AppSync-${{ github.ref_name }}-darwin-*.zip
-            dist/AppSync-${{ github.ref_name }}-darwin-*.dmg
-
-  publish-release:
-    needs: [build-windows, build-macos]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Download all built artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Generate package checksums and detailed release notes
-        run: |
           cd dist
-          set -euo pipefail
-          prefix="AppSync-${GITHUB_REF_NAME}"
-          for package in "$prefix-windows-amd64.exe" "$prefix"-darwin-{amd64,arm64}.{zip,dmg}; do
-            test -s "$package"
-          done
-          sha256sum AppSync-* | tee SHA256SUMS.txt
+          package="AppSync-${GITHUB_REF_NAME}-windows-amd64.exe"
+          test -s "$package"
+          sha256sum "$package" | tee SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
           # Legacy clients display the whole release body. Keep the full
@@ -208,8 +79,8 @@ jobs:
           cat >> RELEASE_NOTES.md <<'HEADER'
           ## 使用说明
 
-          - Windows x64 下载 `windows-amd64.exe`。替换旧版时请先从托盘退出，保留原数据目录。
-          - macOS Apple Silicon 选择 `darwin-arm64.dmg`，Intel 选择 `darwin-amd64.dmg`。ZIP 供更新使用。应用使用临时签名，未通过 Apple 公证。
+          - 仅支持 Windows 10 / 11 x64。首次使用请下载文件名以 `windows-amd64.exe` 结尾的程序，放入独立文件夹运行。
+          - 已安装 AppSync 时，打开「设置 → 通用 → 检查 AppSync 更新」即可升级。手动替换程序前请先从托盘退出，保留原有的 `data` 文件夹。
           - 建议双方升级到同一版本。局域网双向刷新需双方开启共享，重启后需重新开启。公网配对通过 ntfy.sh 交换加密快照。
           - 便携软件备份仅包含符合条件的程序文件。请另行备份配置和个人数据。安装结果以本机复扫为准。
 
@@ -226,6 +97,6 @@ jobs:
           fail_on_unmatched_files: true
           make_latest: true
           files: |
-            dist/AppSync-*
+            dist/AppSync-${{ github.ref_name }}-windows-amd64.exe
             dist/SHA256SUMS.txt
             dist/RELEASE_NOTES.md
