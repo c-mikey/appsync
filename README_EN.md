@@ -50,7 +50,9 @@ AppSync lists installed and portable apps. It skips known Windows inbox tools su
 
 AppSync supports **Windows 10 and 11 x64 only**. Download the file ending in `windows-amd64.exe` from [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest), verify it against `SHA256SUMS.txt`, and run it from a dedicated folder.
 
-To update, open **设置 → 通用 → 检查 AppSync 更新**. For a manual upgrade, exit AppSync from the system tray before replacing the executable and keep the existing `data` folder.
+To update, open **设置 → 通用 → 检查 AppSync 更新**. If the official download filename still contains an older version number after an update, AppSync renames the executable to `AppSync.exe` and keeps that name for future updates. It preserves custom names and never overwrites an existing `AppSync.exe` during the rename. If a shortcut stops working, point it to `AppSync.exe` in the same folder.
+
+For a manual upgrade, exit AppSync from the system tray before replacing the executable and keep the existing `data` folder.
 
 In **Local apps**, refresh the list and select **仅看共享清单** to review the apps being shared. Open **配对与共享** in **Missing apps**.
 

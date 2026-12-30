@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/appfile"
 	"github.com/appsync-project/appsync/internal/config"
 	"github.com/appsync-project/appsync/internal/selfupdate"
 	"github.com/appsync-project/appsync/internal/service"
@@ -208,6 +209,9 @@ func updateWebviewPath(exe, dataDir, version string) string {
 	// in-place update. Wails ignores WEBVIEW2_USER_DATA_FOLDER on Windows.
 	local := filepath.Join(dataDir, "webview")
 	if _, err := os.Lstat(local); os.IsNotExist(err) {
+		if profile := appfile.LegacyProfile(dataDir); profile != "" {
+			return profile
+		}
 		if roaming := os.Getenv("APPDATA"); filepath.IsAbs(roaming) {
 			legacy := filepath.Join(roaming, filepath.Base(exe), "EBWebView")
 			if info, err := os.Stat(legacy); err == nil && info.IsDir() {

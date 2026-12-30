@@ -5,14 +5,14 @@ package autostart
 import (
 	"errors"
 	"fmt"
-	"os"
 
+	"github.com/appsync-project/appsync/internal/appfile"
 	"golang.org/x/sys/windows/registry"
 )
 
 const (
-	runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
-	valueName  = "AppSync"
+	runKeyPath = appfile.RunKeyPath
+	valueName  = appfile.RunValueName
 )
 
 // IsEnabled 检查是否已开启当前用户的 Windows 开机静默自启（免管理员权限）
@@ -44,10 +44,10 @@ func SetEnabled(enable bool) error {
 		return err
 	}
 
-	exePath, err := os.Executable()
-	if err != nil {
-		return err
-	}
+	return appfile.WithExecutable(enableAt)
+}
+
+func enableAt(exePath string) error {
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKeyPath, registry.SET_VALUE)
 	if err != nil {
 		return err

@@ -13,11 +13,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/appfile"
 	"github.com/appsync-project/appsync/internal/scanner"
 	"golang.org/x/sys/windows/registry"
 )
 
-const contextMenuKeyPath = `Software\Classes\exefile\shell\AppSyncEnroll`
+const contextMenuKeyPath = appfile.MenuKeyPath
 
 // PickExeDialog 调用 Windows 原生文件选择框让用户点选要收录的软件 .exe
 func PickExeDialog(ctx context.Context) (string, error) {
@@ -78,11 +79,7 @@ func IsContextMenuInstalled() bool {
 
 func InstallContextMenu(exePath string) error {
 	if exePath == "" {
-		var err error
-		exePath, err = os.Executable()
-		if err != nil {
-			return err
-		}
+		return appfile.WithExecutable(InstallContextMenu)
 	}
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, contextMenuKeyPath, registry.SET_VALUE)
 	if err != nil {

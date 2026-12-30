@@ -54,7 +54,9 @@
 
 AppSync 仅支持 **Windows 10 / 11 x64**。从 [GitHub Releases](https://github.com/c-mikey/appsync/releases/latest) 下载文件名以 `windows-amd64.exe` 结尾的程序，对照 `SHA256SUMS.txt` 校验后，放入独立文件夹运行。
 
-已有用户可在「设置 → 通用 → 检查 AppSync 更新」中升级。手动替换程序前请先从托盘退出，保留同目录的 `data` 文件夹。
+已有用户可在「设置 → 通用 → 检查 AppSync 更新」中升级。升级后，带旧版本号的官方下载文件会改名为 `AppSync.exe`，后续升级沿用这个名称。自定义文件名保持不变，已有的同名文件不会被覆盖。若原快捷方式失效，请将目标改为同目录的 `AppSync.exe`。
+
+手动替换程序前请先从托盘退出，保留同目录的 `data` 文件夹。
 
 ### 连接两台电脑
 

@@ -3,10 +3,10 @@
 package service
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/appsync-project/appsync/internal/appfile"
 	"github.com/appsync-project/appsync/internal/scanner"
 	"github.com/appsync-project/appsync/internal/uninstaller"
 )
@@ -42,7 +42,7 @@ func (s *AppService) excludeSharedLeftovers(id string, res *uninstaller.Leftover
 	if len(res.Items) == 0 {
 		return
 	}
-	exe, _ := os.Executable()
+	exe, _ := appfile.Executable()
 	selfExe, dataDir := localPathKey(exe), localPathKey(s.store.DataDir())
 	managedRoot := localPathKey(s.defaultPortableRoot())
 	var paths []string

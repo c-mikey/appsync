@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/appsync-project/appsync/internal/appfile"
 	"github.com/appsync-project/appsync/internal/model"
 	"golang.org/x/sys/windows/registry"
 )
@@ -98,11 +100,33 @@ func (m *Manager) GetState() SelfUpdateState {
 }
 
 func CleanupOldBinary() {
-	cleanupPreviousUpdate(runningUpdateTarget(), os.Remove)
+	target := runningUpdateTarget()
+	if target == "" {
+		return
+	}
+	// The outgoing helper uses the original path until it sees the ready
+	// marker. Never rename an unconfirmed replacement or its recovery files.
+	h := restartLaunch()
+	confirmed := false
+	if h.target != "" {
+		st, err := os.Lstat(h.ready())
+		confirmed = err == nil && st.Mode().IsRegular()
+	}
+	cleanupPreviousUpdate(target, os.Remove)
+	if !confirmed {
+		for _, suffix := range []string{".update-pending", ".old"} {
+			if _, err := os.Lstat(target + suffix); !os.IsNotExist(err) {
+				return
+			}
+		}
+	}
+	if err := appfile.NormalizeAfterUpdate(target, CurrentVersion); err != nil {
+		log.Printf("AppSync 已启动，未能整理程序文件名：%v", err)
+	}
 }
 
 func runningUpdateTarget() string {
-	exePath, err := os.Executable()
+	exePath, err := appfile.Executable()
 	if err != nil {
 		return ""
 	}

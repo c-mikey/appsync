@@ -76,3 +76,30 @@ func TestUpdateWebviewProfileOnlyForPendingCleanup(t *testing.T) {
 		t.Fatalf("existing portable profile lost preference to unrelated roaming data: %s", got)
 	}
 }
+
+func TestRenamedReleaseReopensItsExistingWebViewProfile(t *testing.T) {
+	root := t.TempDir()
+	data := filepath.Join(root, "data")
+	exe := filepath.Join(root, "AppSync.exe")
+	roaming := filepath.Join(root, "roaming")
+	t.Setenv("APPDATA", roaming)
+	const original = "AppSync-v0.4.0-windows-amd64.exe"
+	profile := filepath.Join(roaming, original)
+	for _, dir := range []string{data, filepath.Join(profile, "EBWebView"), filepath.Join(root, "other", "EBWebView")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(data, "webview-origin.txt")
+	for _, tc := range []struct{ value, want string }{
+		{original, profile},
+		{"../other", filepath.Join(data, "webview")},
+	} {
+		if err := os.WriteFile(marker, []byte(tc.value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := updateWebviewPath(exe, data, "v0.5.9"); got != tc.want {
+			t.Errorf("profile for %q = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+}

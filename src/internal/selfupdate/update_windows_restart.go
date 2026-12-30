@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"syscall"
 
+	"github.com/appsync-project/appsync/internal/appfile"
 	"golang.org/x/sys/windows"
 )
 
@@ -112,24 +113,12 @@ func startWindowsRestart(h updateHandoff, priorSHA, nextSHA string) error {
 	return startRestartHelper(cmd)
 }
 
-func moveUpdateFile(source, target string) error {
-	from, err := windows.UTF16PtrFromString(`\\?\` + source)
-	if err != nil {
-		return err
-	}
-	to, err := windows.UTF16PtrFromString(`\\?\` + target)
-	if err != nil {
-		return err
-	}
-	return windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH)
-}
-
 func applyWindowsReplacement(h updateHandoff, staged string) error {
-	if err := moveUpdateFile(h.target, h.backup()); err != nil {
+	if err := appfile.MoveFile(h.target, h.backup()); err != nil {
 		return fmt.Errorf("无法保留旧版：%w", err)
 	}
-	if err := moveUpdateFile(staged, h.target); err != nil {
-		if restoreErr := moveUpdateFile(h.backup(), h.target); restoreErr != nil {
+	if err := appfile.MoveFile(staged, h.target); err != nil {
+		if restoreErr := appfile.MoveFile(h.backup(), h.target); restoreErr != nil {
 			return fmt.Errorf("替换和恢复均未完成，旧版保存在 %s：%w", h.backup(), restoreErr)
 		}
 		return fmt.Errorf("替换未完成，已恢复旧版：%w", err)
@@ -138,11 +127,11 @@ func applyWindowsReplacement(h updateHandoff, staged string) error {
 }
 
 func restoreWindowsReplacement(h updateHandoff, staged string) error {
-	if err := moveUpdateFile(h.target, staged); err != nil {
+	if err := appfile.MoveFile(h.target, staged); err != nil {
 		return err
 	}
-	if err := moveUpdateFile(h.backup(), h.target); err != nil {
-		if resumeErr := moveUpdateFile(staged, h.target); resumeErr != nil {
+	if err := appfile.MoveFile(h.backup(), h.target); err != nil {
+		if resumeErr := appfile.MoveFile(staged, h.target); resumeErr != nil {
 			return fmt.Errorf("新版暂存在 %s，无法恢复启动路径：%w", staged, errors.Join(err, resumeErr))
 		}
 		return err
