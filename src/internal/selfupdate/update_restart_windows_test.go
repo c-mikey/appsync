@@ -24,13 +24,14 @@ import (
 
 const fixtureTrailer = "\r\nAppSync isolated replacement fixture\r\n"
 const fixtureName = "AppSync no-op fixture.exe"
+const legacyFixtureName = "AppSync-v0.4.0-windows-amd64.exe"
 
 func TestMain(m *testing.M) {
 	switch os.Getenv("APPSYNC_SELFUPDATE_TEST_ROLE") {
 	case "outgoing", "replacement":
 		code := runRestartFixture()
 		if code != 0 {
-			if exe, err := os.Executable(); err == nil && filepath.Base(exe) == fixtureName {
+			if exe, err := os.Executable(); err == nil && strings.EqualFold(filepath.Dir(exe), os.Getenv("APPSYNC_SELFUPDATE_TEST_DIR")) {
 				_ = os.WriteFile(filepath.Join(filepath.Dir(exe), "fixture-exit"), []byte(strconv.Itoa(code)), 0600)
 			}
 		}
@@ -43,7 +44,7 @@ func TestMain(m *testing.M) {
 func runRestartFixture() int {
 	path := runningUpdateTarget()
 	root := filepath.Dir(path)
-	if filepath.Base(path) != fixtureName || !strings.EqualFold(root, os.Getenv("APPSYNC_SELFUPDATE_TEST_DIR")) {
+	if (filepath.Base(path) != fixtureName && filepath.Base(path) != legacyFixtureName) || !strings.EqualFold(root, os.Getenv("APPSYNC_SELFUPDATE_TEST_DIR")) {
 		return 90
 	}
 	if os.Getenv("APPSYNC_SELFUPDATE_TEST_ROLE") == "replacement" {
@@ -85,7 +86,12 @@ func runRestartFixture() int {
 			_ = os.WriteFile(filepath.Join(root, "unconfirmed"), []byte(strconv.Itoa(os.Getpid())), 0600)
 			return 0
 		}
+		CurrentVersion = "v0.5.9"
 		MarkRestartReady()
+		CleanupOldBinary()
+		if err := os.WriteFile(filepath.Join(root, "next-target"), []byte(filepath.Base(runningUpdateTarget())), 0600); err != nil {
+			return 83
+		}
 		_ = os.WriteFile(filepath.Join(root, "started"), []byte(strconv.Itoa(os.Getpid())), 0600)
 		return 0
 	}
@@ -164,13 +170,14 @@ func TestWindowsRestartFromLoopbackKeepsOrRestoresTheCorrectBinary(t *testing.T)
 	}
 	replacement := append(bytes.Clone(previous), []byte(fixtureTrailer)...)
 	for _, tc := range []struct {
-		name, marker, crash, cancel string
-		want                        []byte
+		name, marker, crash, cancel, initial, final string
+		want                                        []byte
 	}{
-		{"ready", "started", "false", "false", replacement},
-		{"launch failure", "restored", "true", "false", previous},
-		{"canceled download", "canceled", "false", "true", previous},
-		{"exit without readiness", "unconfirmed", "unconfirmed", "false", replacement},
+		{"ready", "started", "false", "false", fixtureName, fixtureName, replacement},
+		{"stale release filename", "started", "false", "false", legacyFixtureName, "AppSync.exe", replacement},
+		{"launch failure", "restored", "true", "false", legacyFixtureName, legacyFixtureName, previous},
+		{"canceled download", "canceled", "false", "true", legacyFixtureName, legacyFixtureName, previous},
+		{"exit without readiness", "unconfirmed", "unconfirmed", "false", legacyFixtureName, legacyFixtureName, replacement},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// runningUpdateTarget resolves the executable, including DOS short names.
@@ -199,7 +206,7 @@ func TestWindowsRestartFromLoopbackKeepsOrRestoresTheCorrectBinary(t *testing.T)
 					time.Sleep(50 * time.Millisecond)
 				}
 			})
-			active := filepath.Join(root, fixtureName)
+			active := filepath.Join(root, tc.initial)
 			if err := os.WriteFile(active, previous, 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -234,7 +241,19 @@ func TestWindowsRestartFromLoopbackKeepsOrRestoresTheCorrectBinary(t *testing.T)
 					if bytes.Equal(pid, []byte(strconv.Itoa(cmd.Process.Pid))) {
 						t.Fatal("the outgoing process wrote the startup marker")
 					}
-					got, err := os.ReadFile(active)
+					target := filepath.Join(root, tc.final)
+					if tc.marker == "started" {
+						next, err := os.ReadFile(filepath.Join(root, "next-target"))
+						if err != nil || string(next) != tc.final {
+							t.Fatalf("next update targets %q, want %q", next, tc.final)
+						}
+					}
+					if active != target {
+						if _, err := os.Lstat(active); !os.IsNotExist(err) {
+							t.Fatal("the old release filename remains")
+						}
+					}
+					got, err := os.ReadFile(target)
 					if err != nil || !bytes.Equal(got, tc.want) {
 						t.Fatalf("active fixture differs from the expected image: %v", err)
 					}
